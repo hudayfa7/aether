@@ -1,0 +1,34 @@
+# ROS 2 colcon build artifacts
+build/
+install/
+log/
+
+# Rust
+src/aether_core/target/
+**/*.rs.bk
+
+# CUDA
+*.o
+*.a
+*.so
+*.cubin
+*.fatbin
+*.ptx
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.cache/
+compile_commands.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude Code auto-memory (personal, don't commit)
+.claude/
+CLAUDE.local.md
+TODO.local.md

@@ -1,0 +1,27 @@
+[package]
+name = "aether_core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "AETHER exploration planner core: graph routing, voxel grid, CUDA bridge"
+repository = "https://github.com/hudayfa7/aether"
+readme = "../../README.md"
+keywords = ["robotics", "ros2", "exploration", "drone", "cuda"]
+categories = ["science::robotics"]
+
+[lib]
+# staticlib produces a .a that CMake can link directly
+crate-type = ["staticlib"]
+
+[dependencies]
+# Phase 5: Zenoh for swarm P2P (uncomment when needed)
+# zenoh = "1.0"
+
+[build-dependencies]
+# Nothing yet — NVCC invocation added in Phase 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"        # Link-time optimization
+codegen-units = 1   # Single codegen unit for max optimization
+strip = "symbols"   # Smaller binary for Jetson

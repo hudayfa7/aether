@@ -1,0 +1,33 @@
+# AETHER Planner Parameters
+# Load via: ros2 launch aether_ros_bridge explore.launch.py
+
+aether_exploration:
+  ros__parameters:
+    # ----- Voxel Grid -----
+    voxel_resolution: 0.2          # meters per voxel side
+    local_grid_x: 100              # voxels in X dimension (= 20m physical)
+    local_grid_y: 100              # voxels in Y dimension (= 20m physical)
+    local_grid_z: 50               # voxels in Z dimension (= 10m physical)
+
+    # ----- Candidate Sampling -----
+    num_candidates: 500            # poses sampled per planning cycle
+    num_rays: 64                   # rays per candidate for gain estimation
+    sample_radius: 8.0             # meters (1.6x node spacing)
+
+    # ----- Mode Switching -----
+    gain_threshold: 50             # unknown voxels — below this, switch to GLOBAL
+    hysteresis_k: 3                # consecutive low-gain cycles before switching
+
+    # ----- Topological Graph -----
+    node_spacing: 5.0              # meters between graph nodes
+    edge_max_length: 15.0          # meters — max distance for direct edge
+
+    # ----- Swarm Coordination -----
+    swarm_penalty: 0.5             # gain reduction for cells near other drones
+    pheromone_decay_sec: 30.0      # seconds before a pheromone claim expires
+
+    # ----- Safety -----
+    min_altitude: 1.0              # meters above ground
+    max_altitude: 10.0             # meters above ground
+    obstacle_clearance: 0.5        # meters — min distance from occupied voxels
+    max_velocity: 2.0              # m/s — velocity cap for PX4 offboard
