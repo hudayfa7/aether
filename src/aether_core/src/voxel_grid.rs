@@ -72,6 +72,7 @@ impl VoxelGrid {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn grid_to_world(&self, ix: usize, iy: usize, iz: usize) -> (f32, f32, f32) {
         let wx = self.origin_x + (ix as f32 + 0.5) * self.resolution;
         let wy = self.origin_y + (iy as f32 + 0.5) * self.resolution;
@@ -95,6 +96,10 @@ impl VoxelGrid {
 
     pub fn resolution(&self) -> f32 {
         self.resolution
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
     }
 
     fn world_to_grid_signed(&self, wx: f32, wy: f32, wz: f32) -> (isize, isize, isize) {
@@ -207,9 +212,12 @@ impl VoxelGrid {
         let extent_y = self.origin_y + self.dim_y as f32 * self.resolution;
         let extent_z = self.origin_z + self.dim_z as f32 * self.resolution;
 
-        (wx - self.origin_x) < margin_x || (extent_x - wx) < margin_x
-            || (wy - self.origin_y) < margin_y || (extent_y - wy) < margin_y
-            || (wz - self.origin_z) < margin_z || (extent_z - wz) < margin_z
+        (wx - self.origin_x) < margin_x
+            || (extent_x - wx) < margin_x
+            || (wy - self.origin_y) < margin_y
+            || (extent_y - wy) < margin_y
+            || (wz - self.origin_z) < margin_z
+            || (extent_z - wz) < margin_z
     }
 
     pub fn recenter(&mut self, cx: f32, cy: f32, cz: f32) {

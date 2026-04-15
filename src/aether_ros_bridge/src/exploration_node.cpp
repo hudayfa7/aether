@@ -2,15 +2,28 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include <chrono>
+#include <algorithm>
 
 extern "C" {
 #include "aether_ros_bridge/aether_core_ffi.h"
+}
+
+using namespace std::chrono_literals;
+
+namespace {
+constexpr size_t MAX_VIZ_CANDIDATES = 2000;
+constexpr size_t MAX_VIZ_GRID_VOXELS = 1'000'000;
+constexpr const char * WORLD_FRAME = "map";
 }
 
 class ExplorationNode : public rclcpp::Node {
@@ -39,6 +52,22 @@ public:
 
         target_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
             "/aether/target", 10);
+
+        auto viz_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+
+        viz_grid_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+            "/aether/viz/voxel_grid", viz_qos);
+        viz_candidates_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+            "/aether/viz/candidates", viz_qos);
+        viz_target_pub_ = create_publisher<visualization_msgs::msg::Marker>(
+            "/aether/viz/target", viz_qos);
+
+        grid_buffer_.resize(MAX_VIZ_GRID_VOXELS);
+        candidate_buffer_.resize(MAX_VIZ_CANDIDATES * 3);
+        gain_buffer_.resize(MAX_VIZ_CANDIDATES);
+
+        viz_timer_ = create_wall_timer(
+            200ms, [this]() { publish_visualization(); });
 
         RCLCPP_INFO(get_logger(), "AETHER ready. Waiting for /odom and /cloud...");
     }
@@ -92,7 +121,7 @@ private:
 
         geometry_msgs::msg::PoseStamped target_msg;
         target_msg.header.stamp = now();
-        target_msg.header.frame_id = "map";
+        target_msg.header.frame_id = WORLD_FRAME;
         target_msg.pose.position.x = target[0];
         target_msg.pose.position.y = target[1];
         target_msg.pose.position.z = target[2];
@@ -106,12 +135,206 @@ private:
         target_pub_->publish(target_msg);
     }
 
+    void publish_visualization() {
+        publish_voxel_grid();
+        publish_candidates();
+        publish_target();
+    }
+
+    void publish_voxel_grid() {
+        float origin[3] = {0};
+        uint32_t dims[3] = {0};
+        float res = 0.0f;
+
+        int rc = aether_get_grid_state(
+            grid_buffer_.data(), grid_buffer_.size(),
+            origin, dims, &res);
+        if (rc != 0) {
+            return;
+        }
+
+        const size_t total = static_cast<size_t>(dims[0]) * dims[1] * dims[2];
+        if (total == 0) {
+            return;
+        }
+
+        size_t visible = 0;
+        for (size_t i = 0; i < total; ++i) {
+            if (grid_buffer_[i] != UNKNOWN) {
+                ++visible;
+            }
+        }
+
+        sensor_msgs::msg::PointCloud2 cloud;
+        cloud.header.stamp = now();
+        cloud.header.frame_id = WORLD_FRAME;
+        cloud.height = 1;
+        cloud.width = static_cast<uint32_t>(visible);
+        cloud.is_dense = true;
+        cloud.is_bigendian = false;
+
+        sensor_msgs::PointCloud2Modifier modifier(cloud);
+        modifier.setPointCloud2Fields(
+            4,
+            "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "z", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "rgb", 1, sensor_msgs::msg::PointField::FLOAT32);
+        modifier.resize(visible);
+
+        sensor_msgs::PointCloud2Iterator<float> iter_x(cloud, "x");
+        sensor_msgs::PointCloud2Iterator<float> iter_y(cloud, "y");
+        sensor_msgs::PointCloud2Iterator<float> iter_z(cloud, "z");
+        sensor_msgs::PointCloud2Iterator<float> iter_rgb(cloud, "rgb");
+
+        const uint32_t dx = dims[0];
+        const uint32_t dy = dims[1];
+        const uint32_t dz = dims[2];
+
+        for (uint32_t iz = 0; iz < dz; ++iz) {
+            for (uint32_t iy = 0; iy < dy; ++iy) {
+                for (uint32_t ix = 0; ix < dx; ++ix) {
+                    const size_t idx = (size_t)iz * dy * dx + (size_t)iy * dx + ix;
+                    const uint8_t v = grid_buffer_[idx];
+                    if (v == UNKNOWN) {
+                        continue;
+                    }
+                    *iter_x = origin[0] + (static_cast<float>(ix) + 0.5f) * res;
+                    *iter_y = origin[1] + (static_cast<float>(iy) + 0.5f) * res;
+                    *iter_z = origin[2] + (static_cast<float>(iz) + 0.5f) * res;
+
+                    uint32_t rgb;
+                    if (v == OCCUPIED) {
+                        rgb = (255u << 16);
+                    } else {
+                        rgb = (0u << 16) | (200u << 8);
+                    }
+                    float rgb_f;
+                    std::memcpy(&rgb_f, &rgb, sizeof(float));
+                    *iter_rgb = rgb_f;
+
+                    ++iter_x; ++iter_y; ++iter_z; ++iter_rgb;
+                }
+            }
+        }
+
+        viz_grid_pub_->publish(cloud);
+    }
+
+    void publish_candidates() {
+        uint32_t cand_count = 0;
+        uint32_t gain_count = 0;
+
+        int rc = aether_get_candidates(
+            candidate_buffer_.data(), candidate_buffer_.size(), &cand_count);
+        if (rc != 0) {
+            return;
+        }
+        rc = aether_get_gains(
+            gain_buffer_.data(), gain_buffer_.size(), &gain_count);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::MarkerArray arr;
+
+        visualization_msgs::msg::Marker clear_marker;
+        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.stamp = now();
+        clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        arr.markers.push_back(clear_marker);
+
+        const uint32_t n = std::min(cand_count, gain_count);
+        if (n > 0) {
+            uint32_t gmax = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                gmax = std::max(gmax, gain_buffer_[i]);
+            }
+            const float gmax_f = std::max(1.0f, static_cast<float>(gmax));
+
+            arr.markers.reserve(n + 1);
+            for (uint32_t i = 0; i < n; ++i) {
+                visualization_msgs::msg::Marker m;
+                m.header.frame_id = WORLD_FRAME;
+                m.header.stamp = now();
+                m.ns = "aether_candidates";
+                m.id = static_cast<int>(i);
+                m.type = visualization_msgs::msg::Marker::SPHERE;
+                m.action = visualization_msgs::msg::Marker::ADD;
+                m.pose.position.x = candidate_buffer_[i * 3 + 0];
+                m.pose.position.y = candidate_buffer_[i * 3 + 1];
+                m.pose.position.z = candidate_buffer_[i * 3 + 2];
+                m.pose.orientation.w = 1.0;
+                m.scale.x = 0.15;
+                m.scale.y = 0.15;
+                m.scale.z = 0.15;
+
+                const float g = static_cast<float>(gain_buffer_[i]) / gmax_f;
+                m.color.r = g;
+                m.color.g = 0.0f;
+                m.color.b = 1.0f - g;
+                m.color.a = 0.85f;
+
+                arr.markers.push_back(m);
+            }
+        }
+
+        viz_candidates_pub_->publish(arr);
+    }
+
+    void publish_target() {
+        float target[4] = {0};
+        float drone_pos[3] = {0};
+        int rc = aether_get_last_target(target, drone_pos);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::Marker arrow;
+        arrow.header.frame_id = WORLD_FRAME;
+        arrow.header.stamp = now();
+        arrow.ns = "aether_target";
+        arrow.id = 0;
+        arrow.type = visualization_msgs::msg::Marker::ARROW;
+        arrow.action = visualization_msgs::msg::Marker::ADD;
+
+        geometry_msgs::msg::Point p_start;
+        p_start.x = drone_pos[0];
+        p_start.y = drone_pos[1];
+        p_start.z = drone_pos[2];
+        geometry_msgs::msg::Point p_end;
+        p_end.x = target[0];
+        p_end.y = target[1];
+        p_end.z = target[2];
+        arrow.points.push_back(p_start);
+        arrow.points.push_back(p_end);
+
+        arrow.scale.x = 0.1;
+        arrow.scale.y = 0.2;
+        arrow.scale.z = 0.3;
+        arrow.color.r = 0.0f;
+        arrow.color.g = 1.0f;
+        arrow.color.b = 0.0f;
+        arrow.color.a = 1.0f;
+
+        viz_target_pub_->publish(arrow);
+    }
+
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
 
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr viz_grid_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_candidates_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr viz_target_pub_;
+    rclcpp::TimerBase::SharedPtr viz_timer_;
+
     nav_msgs::msg::Odometry latest_odom_;
     bool odom_received_ = false;
+
+    std::vector<uint8_t> grid_buffer_;
+    std::vector<float> candidate_buffer_;
+    std::vector<uint32_t> gain_buffer_;
 };
 
 int main(int argc, char** argv) {

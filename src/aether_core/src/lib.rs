@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod cuda_bridge;
 mod planner;
+mod sampler;
 mod voxel_grid;
 
 /// # Safety
@@ -30,4 +32,95 @@ pub extern "C" fn aether_planner_init() -> i32 {
 #[no_mangle]
 pub extern "C" fn aether_planner_shutdown() {
     planner::shutdown();
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_grid_state(
+    buffer: *mut u8,
+    buffer_len: usize,
+    origin_out: *mut f32,
+    dims_out: *mut u32,
+    res_out: *mut f32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let buf = std::slice::from_raw_parts_mut(buffer, buffer_len);
+    match planner::get_grid_state(buf) {
+        Some((origin, dims, res)) => {
+            // SAFETY: upheld by the caller's contract.
+            let origin_slice = std::slice::from_raw_parts_mut(origin_out, 3);
+            origin_slice[0] = origin.0;
+            origin_slice[1] = origin.1;
+            origin_slice[2] = origin.2;
+            // SAFETY: upheld by the caller's contract.
+            let dims_slice = std::slice::from_raw_parts_mut(dims_out, 3);
+            dims_slice[0] = dims.0;
+            dims_slice[1] = dims.1;
+            dims_slice[2] = dims.2;
+            // SAFETY: upheld by the caller's contract.
+            *res_out = res;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_candidates(
+    buffer: *mut f32,
+    buffer_len: usize,
+    count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let buf = std::slice::from_raw_parts_mut(buffer, buffer_len);
+    match planner::get_candidates(buf) {
+        Some(n) => {
+            *count_out = n as u32;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_gains(
+    buffer: *mut u32,
+    buffer_len: usize,
+    count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let buf = std::slice::from_raw_parts_mut(buffer, buffer_len);
+    match planner::get_gains(buf) {
+        Some(n) => {
+            *count_out = n as u32;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_last_target(
+    target_out: *mut f32,
+    drone_pos_out: *mut f32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let target_slice = std::slice::from_raw_parts_mut(target_out, 4);
+    let drone_slice = std::slice::from_raw_parts_mut(drone_pos_out, 3);
+    let mut target_arr = [0.0f32; 4];
+    let mut drone_arr = [0.0f32; 3];
+    if planner::get_last_target(&mut target_arr, &mut drone_arr) {
+        target_slice.copy_from_slice(&target_arr);
+        drone_slice.copy_from_slice(&drone_arr);
+        0
+    } else {
+        -1
+    }
 }

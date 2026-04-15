@@ -6,6 +6,14 @@ style = "both"
 
 [export]
 include = []
+# Filter out extern "C" imports we declare for linking (cudart bindings and
+# the kernel wrapper). These are inputs to the Rust crate, not parts of the
+# public FFI surface that the C++ shell should call.
+exclude = [
+    "cudaMallocManaged",
+    "cudaFree",
+    "aether_launch_raycast",
+]
 
 [parse]
 parse_deps = false

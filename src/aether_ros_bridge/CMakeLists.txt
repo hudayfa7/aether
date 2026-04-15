@@ -9,6 +9,23 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+
+# CUDA runtime — libaether_core.a bundles the raycast kernel .o plus the
+# Rust wrappers in cuda_bridge.rs, both of which call into libcudart. When
+# consumed as a staticlib, build.rs's rustc-link-lib directives don't flow
+# through to this CMake link step, so we resolve cudart ourselves.
+find_package(CUDAToolkit QUIET)
+if(NOT CUDAToolkit_FOUND)
+    if(EXISTS "/usr/local/cuda/lib64/libcudart.so")
+        set(CUDA_RUNTIME_LIB "/usr/local/cuda/lib64/libcudart.so")
+    else()
+        message(FATAL_ERROR
+            "CUDA runtime not found. Install cuda-toolkit or set CUDAToolkit_ROOT.")
+    endif()
+else()
+    set(CUDA_RUNTIME_LIB CUDA::cudart)
+endif()
 
 # ============================================================
 # Step 1: Build the Rust crate via Cargo (produces libaether_core.a)
@@ -25,6 +42,11 @@ add_custom_command(
     DEPENDS
         ${AETHER_CORE_DIR}/src/lib.rs
         ${AETHER_CORE_DIR}/src/planner.rs
+        ${AETHER_CORE_DIR}/src/voxel_grid.rs
+        ${AETHER_CORE_DIR}/src/sampler.rs
+        ${AETHER_CORE_DIR}/src/cuda_bridge.rs
+        ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
+        ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml
         ${AETHER_CORE_DIR}/build.rs
 )
@@ -46,6 +68,8 @@ target_include_directories(exploration_node PRIVATE
 
 target_link_libraries(exploration_node
     ${RUST_LIB}
+    ${CUDA_RUNTIME_LIB}
+    stdc++
     pthread
     dl
     m
@@ -56,6 +80,7 @@ ament_target_dependencies(exploration_node
     sensor_msgs
     nav_msgs
     geometry_msgs
+    visualization_msgs
 )
 
 # ============================================================
