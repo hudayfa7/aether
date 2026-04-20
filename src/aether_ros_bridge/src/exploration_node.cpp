@@ -23,6 +23,9 @@ using namespace std::chrono_literals;
 namespace {
 constexpr size_t MAX_VIZ_CANDIDATES = 2000;
 constexpr size_t MAX_VIZ_GRID_VOXELS = 1'000'000;
+constexpr size_t MAX_VIZ_GRAPH_NODES = 1024;
+constexpr size_t MAX_VIZ_GRAPH_EDGES = 4096;
+constexpr size_t MAX_VIZ_PATH_WAYPOINTS = 256;
 constexpr const char * WORLD_FRAME = "map";
 }
 
@@ -61,10 +64,20 @@ public:
             "/aether/viz/candidates", viz_qos);
         viz_target_pub_ = create_publisher<visualization_msgs::msg::Marker>(
             "/aether/viz/target", viz_qos);
+        viz_graph_nodes_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+            "/aether/viz/graph_nodes", viz_qos);
+        viz_graph_edges_pub_ = create_publisher<visualization_msgs::msg::Marker>(
+            "/aether/viz/graph_edges", viz_qos);
+        viz_global_path_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+            "/aether/viz/global_path", viz_qos);
 
         grid_buffer_.resize(MAX_VIZ_GRID_VOXELS);
         candidate_buffer_.resize(MAX_VIZ_CANDIDATES * 3);
         gain_buffer_.resize(MAX_VIZ_CANDIDATES);
+        graph_pos_buffer_.resize(MAX_VIZ_GRAPH_NODES * 3);
+        graph_frontier_buffer_.resize(MAX_VIZ_GRAPH_NODES);
+        graph_edge_buffer_.resize(MAX_VIZ_GRAPH_EDGES * 6);
+        path_buffer_.resize(MAX_VIZ_PATH_WAYPOINTS * 3);
 
         viz_timer_ = create_wall_timer(
             200ms, [this]() { publish_visualization(); });
@@ -139,6 +152,9 @@ private:
         publish_voxel_grid();
         publish_candidates();
         publish_target();
+        publish_graph_nodes();
+        publish_graph_edges();
+        publish_global_path();
     }
 
     void publish_voxel_grid() {
@@ -320,6 +336,170 @@ private:
         viz_target_pub_->publish(arrow);
     }
 
+    void publish_graph_nodes() {
+        uint32_t count = 0;
+        int rc = aether_get_graph_nodes(
+            graph_pos_buffer_.data(), graph_pos_buffer_.size(),
+            graph_frontier_buffer_.data(), graph_frontier_buffer_.size(),
+            &count);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::MarkerArray arr;
+        visualization_msgs::msg::Marker clear_marker;
+        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.stamp = now();
+        clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        arr.markers.push_back(clear_marker);
+
+        arr.markers.reserve(count + 1);
+        for (uint32_t i = 0; i < count; ++i) {
+            visualization_msgs::msg::Marker m;
+            m.header.frame_id = WORLD_FRAME;
+            m.header.stamp = now();
+            m.ns = "aether_graph_nodes";
+            m.id = static_cast<int>(i);
+            m.type = visualization_msgs::msg::Marker::SPHERE;
+            m.action = visualization_msgs::msg::Marker::ADD;
+            m.pose.position.x = graph_pos_buffer_[i * 3 + 0];
+            m.pose.position.y = graph_pos_buffer_[i * 3 + 1];
+            m.pose.position.z = graph_pos_buffer_[i * 3 + 2];
+            m.pose.orientation.w = 1.0;
+            m.scale.x = 0.30;
+            m.scale.y = 0.30;
+            m.scale.z = 0.30;
+            if (graph_frontier_buffer_[i] != 0) {
+                m.color.r = 1.0f;
+                m.color.g = 1.0f;
+                m.color.b = 0.0f;
+            } else {
+                m.color.r = 1.0f;
+                m.color.g = 1.0f;
+                m.color.b = 1.0f;
+            }
+            m.color.a = 0.9f;
+            arr.markers.push_back(m);
+        }
+
+        viz_graph_nodes_pub_->publish(arr);
+    }
+
+    void publish_graph_edges() {
+        uint32_t edge_count = 0;
+        int rc = aether_get_graph_edges(
+            graph_edge_buffer_.data(), graph_edge_buffer_.size(), &edge_count);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::Marker m;
+        m.header.frame_id = WORLD_FRAME;
+        m.header.stamp = now();
+        m.ns = "aether_graph_edges";
+        m.id = 0;
+        m.type = visualization_msgs::msg::Marker::LINE_LIST;
+        m.action = visualization_msgs::msg::Marker::ADD;
+        m.pose.orientation.w = 1.0;
+        m.scale.x = 0.05;
+        m.color.r = 0.0f;
+        m.color.g = 0.9f;
+        m.color.b = 1.0f;
+        m.color.a = 0.7f;
+
+        m.points.reserve(edge_count * 2);
+        for (uint32_t e = 0; e < edge_count; ++e) {
+            geometry_msgs::msg::Point a;
+            a.x = graph_edge_buffer_[e * 6 + 0];
+            a.y = graph_edge_buffer_[e * 6 + 1];
+            a.z = graph_edge_buffer_[e * 6 + 2];
+            geometry_msgs::msg::Point b;
+            b.x = graph_edge_buffer_[e * 6 + 3];
+            b.y = graph_edge_buffer_[e * 6 + 4];
+            b.z = graph_edge_buffer_[e * 6 + 5];
+            m.points.push_back(a);
+            m.points.push_back(b);
+        }
+
+        viz_graph_edges_pub_->publish(m);
+    }
+
+    void publish_global_path() {
+        uint8_t mode = 0;
+        uint32_t streak = 0;
+        uint32_t wp_count = 0;
+        int rc = aether_get_mode_and_path(
+            path_buffer_.data(), path_buffer_.size(),
+            &mode, &streak, &wp_count);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::MarkerArray arr;
+        visualization_msgs::msg::Marker clear_marker;
+        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.stamp = now();
+        clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        arr.markers.push_back(clear_marker);
+
+        if (wp_count >= 2) {
+            visualization_msgs::msg::Marker strip;
+            strip.header.frame_id = WORLD_FRAME;
+            strip.header.stamp = now();
+            strip.ns = "aether_global_path";
+            strip.id = 0;
+            strip.type = visualization_msgs::msg::Marker::LINE_STRIP;
+            strip.action = visualization_msgs::msg::Marker::ADD;
+            strip.pose.orientation.w = 1.0;
+            strip.scale.x = 0.12;
+            strip.color.r = 1.0f;
+            strip.color.g = 0.5f;
+            strip.color.b = 0.0f;
+            strip.color.a = 0.95f;
+            strip.points.reserve(wp_count);
+            for (uint32_t i = 0; i < wp_count; ++i) {
+                geometry_msgs::msg::Point p;
+                p.x = path_buffer_[i * 3 + 0];
+                p.y = path_buffer_[i * 3 + 1];
+                p.z = path_buffer_[i * 3 + 2];
+                strip.points.push_back(p);
+            }
+            arr.markers.push_back(strip);
+        }
+
+        float drone_target[4] = {0};
+        float drone_pos[3] = {0};
+        (void)aether_get_last_target(drone_target, drone_pos);
+
+        visualization_msgs::msg::Marker text;
+        text.header.frame_id = WORLD_FRAME;
+        text.header.stamp = now();
+        text.ns = "aether_mode_label";
+        text.id = 0;
+        text.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        text.action = visualization_msgs::msg::Marker::ADD;
+        text.pose.position.x = drone_pos[0];
+        text.pose.position.y = drone_pos[1];
+        text.pose.position.z = drone_pos[2] + 1.0;
+        text.pose.orientation.w = 1.0;
+        text.scale.z = 0.5;
+        if (mode == 1) {
+            text.color.r = 1.0f;
+            text.color.g = 0.5f;
+            text.color.b = 0.0f;
+            text.text = "GLOBAL streak=" + std::to_string(streak);
+        } else {
+            text.color.r = 0.2f;
+            text.color.g = 1.0f;
+            text.color.b = 0.2f;
+            text.text = "LOCAL streak=" + std::to_string(streak);
+        }
+        text.color.a = 1.0f;
+        arr.markers.push_back(text);
+
+        viz_global_path_pub_->publish(arr);
+    }
+
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
@@ -327,6 +507,9 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr viz_grid_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_candidates_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr viz_target_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_graph_nodes_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr viz_graph_edges_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_global_path_pub_;
     rclcpp::TimerBase::SharedPtr viz_timer_;
 
     nav_msgs::msg::Odometry latest_odom_;
@@ -335,6 +518,10 @@ private:
     std::vector<uint8_t> grid_buffer_;
     std::vector<float> candidate_buffer_;
     std::vector<uint32_t> gain_buffer_;
+    std::vector<float> graph_pos_buffer_;
+    std::vector<uint8_t> graph_frontier_buffer_;
+    std::vector<float> graph_edge_buffer_;
+    std::vector<float> path_buffer_;
 };
 
 int main(int argc, char** argv) {

@@ -43,4 +43,26 @@ int32_t aether_get_gains(uint32_t *buffer, uintptr_t buffer_len, uint32_t *count
 /// The caller must uphold this function's pointer and length contracts.
 int32_t aether_get_last_target(float *target_out, float *drone_pos_out);
 
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_graph_nodes(float *positions_buffer,
+                               uintptr_t positions_len,
+                               uint8_t *frontier_buffer,
+                               uintptr_t frontier_len,
+                               uint32_t *count_out);
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_graph_edges(float *endpoints_buffer,
+                               uintptr_t endpoints_len,
+                               uint32_t *count_out);
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_mode_and_path(float *path_buffer,
+                                 uintptr_t path_len,
+                                 uint8_t *mode_out,
+                                 uint32_t *streak_out,
+                                 uint32_t *path_count_out);
+
 #endif

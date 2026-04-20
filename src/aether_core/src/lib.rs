@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod cuda_bridge;
+mod graph;
 mod planner;
 mod sampler;
 mod voxel_grid;
@@ -122,5 +123,72 @@ pub unsafe extern "C" fn aether_get_last_target(
         0
     } else {
         -1
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_graph_nodes(
+    positions_buffer: *mut f32,
+    positions_len: usize,
+    frontier_buffer: *mut u8,
+    frontier_len: usize,
+    count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let pos_buf = std::slice::from_raw_parts_mut(positions_buffer, positions_len);
+    // SAFETY: upheld by the caller's contract.
+    let frontier_buf = std::slice::from_raw_parts_mut(frontier_buffer, frontier_len);
+    match planner::get_graph_nodes(pos_buf, frontier_buf) {
+        Some(n) => {
+            *count_out = n as u32;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_graph_edges(
+    endpoints_buffer: *mut f32,
+    endpoints_len: usize,
+    count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let buf = std::slice::from_raw_parts_mut(endpoints_buffer, endpoints_len);
+    match planner::get_graph_edges(buf) {
+        Some(n) => {
+            *count_out = n as u32;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_mode_and_path(
+    path_buffer: *mut f32,
+    path_len: usize,
+    mode_out: *mut u8,
+    streak_out: *mut u32,
+    path_count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let path_buf = std::slice::from_raw_parts_mut(path_buffer, path_len);
+    let mut mode = 0u8;
+    let mut streak = 0u32;
+    match planner::get_mode_and_path(path_buf, &mut mode, &mut streak) {
+        Some(n) => {
+            *mode_out = mode;
+            *streak_out = streak;
+            *path_count_out = n as u32;
+            0
+        }
+        None => -1,
     }
 }

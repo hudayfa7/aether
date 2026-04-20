@@ -110,9 +110,15 @@ impl VoxelGrid {
     }
 
     pub fn insert_cloud(&mut self, cloud: &[f32], origin: &[f32; 3]) {
+        if !origin[0].is_finite() || !origin[1].is_finite() || !origin[2].is_finite() {
+            return;
+        }
         let (ox, oy, oz) = self.world_to_grid_signed(origin[0], origin[1], origin[2]);
 
         for point in cloud.chunks_exact(3) {
+            if !point[0].is_finite() || !point[1].is_finite() || !point[2].is_finite() {
+                continue;
+            }
             let (px, py, pz) = self.world_to_grid_signed(point[0], point[1], point[2]);
             self.trace_ray(ox, oy, oz, px, py, pz);
         }
@@ -201,6 +207,102 @@ impl VoxelGrid {
             return;
         }
         self.set_voxel(x as usize, y as usize, z as usize, value);
+    }
+
+    fn is_occupied_signed(&self, x: isize, y: isize, z: isize) -> bool {
+        if x < 0 || y < 0 || z < 0 {
+            return false;
+        }
+        let (ix, iy, iz) = (x as usize, y as usize, z as usize);
+        if !self.in_bounds(ix, iy, iz) {
+            return false;
+        }
+        self.data[self.index(ix, iy, iz)] == OCCUPIED
+    }
+
+    pub fn line_of_sight(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        let (x0, y0, z0) = self.world_to_grid_signed(a[0], a[1], a[2]);
+        let (x1, y1, z1) = self.world_to_grid_signed(b[0], b[1], b[2]);
+
+        let dx = (x1 - x0).abs();
+        let dy = (y1 - y0).abs();
+        let dz = (z1 - z0).abs();
+
+        if dx == 0 && dy == 0 && dz == 0 {
+            return true;
+        }
+
+        let sx: isize = if x0 < x1 { 1 } else { -1 };
+        let sy: isize = if y0 < y1 { 1 } else { -1 };
+        let sz: isize = if z0 < z1 { 1 } else { -1 };
+
+        let mut x = x0;
+        let mut y = y0;
+        let mut z = z0;
+
+        if dx >= dy && dx >= dz {
+            let mut ey = 2 * dy - dx;
+            let mut ez = 2 * dz - dx;
+
+            for _ in 0..dx {
+                if self.is_occupied_signed(x, y, z) {
+                    return false;
+                }
+                if ey > 0 {
+                    y += sy;
+                    ey -= 2 * dx;
+                }
+                if ez > 0 {
+                    z += sz;
+                    ez -= 2 * dx;
+                }
+                ey += 2 * dy;
+                ez += 2 * dz;
+                x += sx;
+            }
+        } else if dy >= dx && dy >= dz {
+            let mut ex = 2 * dx - dy;
+            let mut ez = 2 * dz - dy;
+
+            for _ in 0..dy {
+                if self.is_occupied_signed(x, y, z) {
+                    return false;
+                }
+                if ex > 0 {
+                    x += sx;
+                    ex -= 2 * dy;
+                }
+                if ez > 0 {
+                    z += sz;
+                    ez -= 2 * dy;
+                }
+                ex += 2 * dx;
+                ez += 2 * dz;
+                y += sy;
+            }
+        } else {
+            let mut ex = 2 * dx - dz;
+            let mut ey = 2 * dy - dz;
+
+            for _ in 0..dz {
+                if self.is_occupied_signed(x, y, z) {
+                    return false;
+                }
+                if ex > 0 {
+                    x += sx;
+                    ex -= 2 * dz;
+                }
+                if ey > 0 {
+                    y += sy;
+                    ey -= 2 * dz;
+                }
+                ex += 2 * dx;
+                ey += 2 * dy;
+                z += sz;
+            }
+        }
+
+        !self.is_occupied_signed(x1, y1, z1)
     }
 
     pub fn needs_recenter(&self, wx: f32, wy: f32, wz: f32, margin_frac: f32) -> bool {
@@ -460,6 +562,55 @@ mod tests {
     }
 
     #[test]
+    fn test_insert_drops_non_finite_points() {
+        let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
+        let origin = [0.1_f32, 0.1, 0.1];
+        let cloud = [
+            0.9_f32, 0.1, 0.1,
+            f32::INFINITY, 0.1, 0.1,
+            f32::NEG_INFINITY, 0.1, 0.1,
+            f32::NAN, 0.1, 0.1,
+            0.1, f32::NAN, 0.1,
+        ];
+
+        grid.insert_cloud(&cloud, &origin);
+
+        assert_eq!(grid.get_voxel(4, 0, 0), OCCUPIED);
+        assert_eq!(grid.get_voxel(1, 0, 0), FREE);
+    }
+
+    #[test]
+    fn test_insert_all_non_finite_is_noop() {
+        let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
+        let origin = [0.1_f32, 0.1, 0.1];
+        let cloud = [
+            f32::INFINITY, f32::INFINITY, f32::INFINITY,
+            f32::NAN, f32::NAN, f32::NAN,
+        ];
+
+        grid.insert_cloud(&cloud, &origin);
+
+        for ix in 0..10 {
+            for iy in 0..10 {
+                for iz in 0..5 {
+                    assert_eq!(grid.get_voxel(ix, iy, iz), UNKNOWN);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_insert_non_finite_origin_is_noop() {
+        let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
+        let origin = [f32::NAN, 0.1, 0.1];
+        let cloud = [0.9_f32, 0.1, 0.1];
+
+        grid.insert_cloud(&cloud, &origin);
+
+        assert_eq!(grid.get_voxel(4, 0, 0), UNKNOWN);
+    }
+
+    #[test]
     fn test_insert_same_origin_and_point() {
         let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
 
@@ -532,5 +683,40 @@ mod tests {
         assert!(grid.needs_recenter(1.7, 1.0, 0.5, 0.2));
 
         assert!(!grid.needs_recenter(0.5, 1.0, 0.5, 0.2));
+    }
+
+    #[test]
+    fn test_los_clear_through_free() {
+        let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
+        for ix in 0..10 {
+            grid.set_voxel(ix, 0, 0, FREE);
+        }
+        assert!(grid.line_of_sight([0.1, 0.1, 0.1], [1.9, 0.1, 0.1]));
+    }
+
+    #[test]
+    fn test_los_passes_through_unknown() {
+        let grid = VoxelGrid::new(10, 10, 5, 0.2);
+        assert!(
+            grid.line_of_sight([0.1, 0.1, 0.1], [1.9, 0.1, 0.1]),
+            "UNKNOWN voxels must be transparent to LOS"
+        );
+    }
+
+    #[test]
+    fn test_los_blocked_by_occupied() {
+        let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
+        grid.set_voxel(5, 0, 0, OCCUPIED);
+        assert!(!grid.line_of_sight([0.1, 0.1, 0.1], [1.9, 0.1, 0.1]));
+    }
+
+    #[test]
+    fn test_los_degenerate_zero_length() {
+        let grid = VoxelGrid::new(10, 10, 5, 0.2);
+        assert!(grid.line_of_sight([0.5, 0.5, 0.1], [0.5, 0.5, 0.1]));
+
+        let mut g2 = VoxelGrid::new(10, 10, 5, 0.2);
+        g2.set_voxel(2, 2, 0, OCCUPIED);
+        assert!(g2.line_of_sight([0.5, 0.5, 0.1], [0.5, 0.5, 0.1]));
     }
 }
