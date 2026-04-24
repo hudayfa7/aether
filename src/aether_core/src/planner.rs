@@ -6,6 +6,10 @@ use std::sync::Mutex;
 use crate::cuda_bridge;
 use crate::graph::{NodeId, TopologicalGraph};
 use crate::sampler::{sample_candidates, Pcg32};
+use crate::swarm::{
+    DroneId, GraphNodeMessage, IntentMessage, PeerGraphNodes, PheromoneEntry, PheromoneMap,
+    SwarmState, Timestamp,
+};
 use crate::voxel_grid::VoxelGrid;
 
 const DEFAULT_DIM_X: usize = 100;
@@ -29,6 +33,8 @@ struct PlannerConfig {
     arrival_radius: f32,
     node_spacing: f32,
     edge_max_length: f32,
+    swarm_penalty: f32,
+    pheromone_decay_sec: f32,
 }
 
 impl Default for PlannerConfig {
@@ -42,6 +48,8 @@ impl Default for PlannerConfig {
             arrival_radius: 1.0,
             node_spacing: 5.0,
             edge_max_length: 15.0,
+            swarm_penalty: 0.5,
+            pheromone_decay_sec: 30.0,
         }
     }
 }
@@ -55,6 +63,10 @@ struct PlannerState {
     low_gain_streak: u32,
     global_path: Option<VecDeque<NodeId>>,
     global_target: Option<NodeId>,
+    drone_id: DroneId,
+    pheromones: PheromoneMap,
+    peer_graph_nodes: PeerGraphNodes,
+    swarm: Option<SwarmState>,
     last_candidates: Vec<[f32; 3]>,
     last_gains: Vec<u32>,
     last_target_idx: Option<usize>,
@@ -64,7 +76,20 @@ struct PlannerState {
 
 static PLANNER_STATE: Mutex<Option<PlannerState>> = Mutex::new(None);
 
-pub fn init() -> i32 {
+pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> i32 {
+    if !swarm_penalty.is_finite() || !(0.0..=1.0).contains(&swarm_penalty) {
+        eprintln!(
+            "[AETHER] init refused: swarm_penalty={swarm_penalty} outside [0.0, 1.0] or non-finite"
+        );
+        return -1;
+    }
+    if !pheromone_decay_sec.is_finite() || pheromone_decay_sec <= 0.0 {
+        eprintln!(
+            "[AETHER] init refused: pheromone_decay_sec={pheromone_decay_sec} not strictly positive or non-finite"
+        );
+        return -1;
+    }
+
     let mut state = PLANNER_STATE.lock().unwrap();
 
     let mut grid = VoxelGrid::new(
@@ -78,8 +103,29 @@ pub fn init() -> i32 {
     let half_z = DEFAULT_DIM_Z as f32 * DEFAULT_RESOLUTION / 2.0;
     grid.set_origin(-half_x, -half_y, -half_z);
 
-    let config = PlannerConfig::default();
+    let config = PlannerConfig {
+        swarm_penalty,
+        pheromone_decay_sec,
+        ..PlannerConfig::default()
+    };
     let graph = TopologicalGraph::new(config.node_spacing, config.edge_max_length);
+
+    let decay_nanos = (config.pheromone_decay_sec as f64 * 1.0e9) as u64;
+    let pheromones = PheromoneMap::new(decay_nanos);
+
+    let swarm = match SwarmState::new(drone_id) {
+        Ok(s) => {
+            eprintln!("[AETHER] Swarm session opened (drone_id={})", drone_id);
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!(
+                "[AETHER] WARN: Swarm session init failed ({}); continuing solo.",
+                e
+            );
+            None
+        }
+    };
 
     *state = Some(PlannerState {
         grid,
@@ -90,6 +136,10 @@ pub fn init() -> i32 {
         low_gain_streak: 0,
         global_path: None,
         global_target: None,
+        drone_id,
+        pheromones,
+        peer_graph_nodes: PeerGraphNodes::new(),
+        swarm,
         last_candidates: Vec::new(),
         last_gains: Vec::new(),
         last_target_idx: None,
@@ -97,8 +147,15 @@ pub fn init() -> i32 {
         last_target: [0.0; 4],
     });
     eprintln!(
-        "[AETHER] Planner initialized (grid: {}x{}x{} @ {}m)",
-        DEFAULT_DIM_X, DEFAULT_DIM_Y, DEFAULT_DIM_Z, DEFAULT_RESOLUTION
+        "[AETHER] Planner initialized (drone_id={}, grid: {}x{}x{} @ {}m, \
+         swarm_penalty={}, pheromone_decay_sec={})",
+        drone_id,
+        DEFAULT_DIM_X,
+        DEFAULT_DIM_Y,
+        DEFAULT_DIM_Z,
+        DEFAULT_RESOLUTION,
+        swarm_penalty,
+        pheromone_decay_sec
     );
     0
 }
@@ -109,7 +166,12 @@ pub fn shutdown() {
     eprintln!("[AETHER] Planner shut down");
 }
 
-pub fn compute_target(odom: &[f32], cloud: &[f32], target_out: &mut [f32]) -> i32 {
+pub fn compute_target(
+    odom: &[f32],
+    cloud: &[f32],
+    timestamp_nanos: Timestamp,
+    target_out: &mut [f32],
+) -> i32 {
     let mut state_guard = PLANNER_STATE.lock().unwrap();
     let state = match state_guard.as_mut() {
         Some(s) => s,
@@ -123,6 +185,23 @@ pub fn compute_target(odom: &[f32], cloud: &[f32], target_out: &mut [f32]) -> i3
     let y = odom[1];
     let z = odom[2];
 
+    let resolution = state.grid.resolution();
+    let incoming: Vec<IntentMessage> = state.swarm.as_ref().map(|s| s.drain()).unwrap_or_default();
+    ingest_intents(
+        &incoming,
+        resolution,
+        &mut state.pheromones,
+        timestamp_nanos,
+    );
+    let incoming_graph: Vec<GraphNodeMessage> = state
+        .swarm
+        .as_ref()
+        .map(|s| s.drain_graph_nodes())
+        .unwrap_or_default();
+    for msg in &incoming_graph {
+        state.peer_graph_nodes.merge(msg);
+    }
+
     if state.grid.needs_recenter(x, y, z, RECENTER_MARGIN) {
         state.grid.recenter(x, y, z);
         eprintln!("[AETHER] Grid recentered on ({:.2}, {:.2}, {:.2})", x, y, z);
@@ -130,7 +209,14 @@ pub fn compute_target(odom: &[f32], cloud: &[f32], target_out: &mut [f32]) -> i3
 
     state.grid.insert_cloud(cloud, &[x, y, z]);
 
-    state.graph.insert_node_if_needed([x, y, z], &state.grid);
+    let new_graph_node = state.graph.insert_node_if_needed([x, y, z], &state.grid);
+    maybe_publish_new_graph_node(
+        state.swarm.as_ref(),
+        state.drone_id,
+        new_graph_node,
+        [x, y, z],
+        timestamp_nanos,
+    );
 
     let candidates = sample_candidates(
         &state.grid,
@@ -157,12 +243,15 @@ pub fn compute_target(odom: &[f32], cloud: &[f32], target_out: &mut [f32]) -> i3
             }
         };
 
-    let (best_idx, best_gain_ref) = gains
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, g)| *g)
-        .expect("gains non-empty because candidates non-empty");
-    let best_gain = *best_gain_ref;
+    let (best_idx, best_gain) = select_best_candidate(
+        &candidates,
+        &gains,
+        &state.pheromones,
+        state.drone_id,
+        state.config.swarm_penalty,
+        state.grid.resolution(),
+    )
+    .expect("candidates non-empty therefore selection must succeed");
     let local_candidate = candidates[best_idx];
 
     let chosen = state.update_and_select_target([x, y, z], local_candidate, best_gain);
@@ -194,7 +283,119 @@ pub fn compute_target(odom: &[f32], cloud: &[f32], target_out: &mut [f32]) -> i3
     state.last_drone_pos = [x, y, z];
     state.last_target = chosen;
 
+    if let Some(swarm) = state.swarm.as_ref() {
+        let intent = IntentMessage {
+            drone_id: state.drone_id,
+            x: chosen[0],
+            y: chosen[1],
+            z: chosen[2],
+            timestamp: timestamp_nanos,
+        };
+        if let Err(e) = swarm.publish(&intent) {
+            eprintln!("[AETHER] WARN: intent publish failed: {}", e);
+        }
+    }
+
     0
+}
+
+fn world_to_pheromone_cell(world: [f32; 3], resolution: f32) -> Option<(i32, i32, i32)> {
+    if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
+        return None;
+    }
+    Some((
+        (world[0] / resolution).floor() as i32,
+        (world[1] / resolution).floor() as i32,
+        (world[2] / resolution).floor() as i32,
+    ))
+}
+
+fn ingest_intents(
+    intents: &[IntentMessage],
+    resolution: f32,
+    pheromones: &mut PheromoneMap,
+    now: Timestamp,
+) {
+    for msg in intents {
+        if let Some(cell) = world_to_pheromone_cell([msg.x, msg.y, msg.z], resolution) {
+            pheromones.merge(cell, PheromoneEntry::new(msg.timestamp, msg.drone_id));
+        }
+    }
+    pheromones.sweep_expired(now);
+}
+
+fn compute_effective_gain(
+    raw_gain: u32,
+    cand_world: [f32; 3],
+    pheromones: &PheromoneMap,
+    self_drone_id: DroneId,
+    swarm_penalty: f32,
+    resolution: f32,
+) -> f32 {
+    let raw = raw_gain as f32;
+    let Some(cell) = world_to_pheromone_cell(cand_world, resolution) else {
+        return raw;
+    };
+    let Some(entry) = pheromones.get(cell) else {
+        return raw;
+    };
+    if entry.drone_id == self_drone_id {
+        return raw;
+    }
+    raw * (1.0 - swarm_penalty)
+}
+
+fn select_best_candidate(
+    candidates: &[[f32; 3]],
+    raw_gains: &[u32],
+    pheromones: &PheromoneMap,
+    self_drone_id: DroneId,
+    swarm_penalty: f32,
+    resolution: f32,
+) -> Option<(usize, u32)> {
+    if candidates.is_empty() || raw_gains.len() != candidates.len() {
+        return None;
+    }
+    let mut best_idx: usize = 0;
+    let mut best_eff: f32 = f32::NEG_INFINITY;
+    for i in 0..candidates.len() {
+        let eff = compute_effective_gain(
+            raw_gains[i],
+            candidates[i],
+            pheromones,
+            self_drone_id,
+            swarm_penalty,
+            resolution,
+        );
+        if eff > best_eff {
+            best_eff = eff;
+            best_idx = i;
+        }
+    }
+    Some((best_idx, raw_gains[best_idx]))
+}
+
+fn maybe_publish_new_graph_node(
+    swarm: Option<&SwarmState>,
+    drone_id: DroneId,
+    new_node_id: Option<NodeId>,
+    world_pos: [f32; 3],
+    timestamp_nanos: Timestamp,
+) {
+    let (Some(node_id), Some(swarm)) = (new_node_id, swarm) else {
+        return;
+    };
+    let msg = GraphNodeMessage {
+        drone_id,
+        peer_node_id: node_id,
+        x: world_pos[0],
+        y: world_pos[1],
+        z: world_pos[2],
+        timestamp: timestamp_nanos,
+    };
+    if let Err(e) = swarm.publish_graph_node(&msg) {
+        eprintln!("[AETHER] WARN: graph-node publish failed: {}", e);
+    }
 }
 
 fn global_path_blocked(
@@ -506,8 +707,414 @@ mod tests {
         let cloud = [0.0_f32; 0];
         let mut target = [0.0_f32; 4];
 
-        let result = compute_target(&odom, &cloud, &mut target);
+        let result = compute_target(&odom, &cloud, 0, &mut target);
         assert_eq!(result, -1);
+    }
+
+    #[test]
+    fn test_init_with_table_4_defaults_succeeds() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, 30.0), 0);
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_accepts_swarm_penalty_boundaries() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.0, 30.0), 0, "swarm_penalty=0.0 must succeed");
+        shutdown();
+        assert_eq!(init(0, 1.0, 30.0), 0, "swarm_penalty=1.0 must succeed");
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_rejects_negative_swarm_penalty() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, -0.1, 30.0), -1);
+        let mut t = [0.0f32; 4];
+        assert_eq!(
+            compute_target(&[0.0; 7], &[], 0, &mut t),
+            -1,
+            "planner must remain uninitialised after refused init"
+        );
+    }
+
+    #[test]
+    fn test_init_rejects_swarm_penalty_above_one() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 1.5, 30.0), -1);
+    }
+
+    #[test]
+    fn test_init_rejects_non_finite_swarm_penalty() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, f32::NAN, 30.0), -1);
+        shutdown();
+        assert_eq!(init(0, f32::INFINITY, 30.0), -1);
+        shutdown();
+        assert_eq!(init(0, f32::NEG_INFINITY, 30.0), -1);
+    }
+
+    #[test]
+    fn test_init_rejects_zero_pheromone_decay_sec() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, 0.0), -1);
+    }
+
+    #[test]
+    fn test_init_rejects_negative_pheromone_decay_sec() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, -5.0), -1);
+    }
+
+    #[test]
+    fn test_init_rejects_non_finite_pheromone_decay_sec() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, f32::NAN), -1);
+        shutdown();
+        assert_eq!(init(0, 0.5, f32::INFINITY), -1);
+    }
+
+    #[test]
+    fn test_planner_config_default_matches_table_4() {
+        let cfg = PlannerConfig::default();
+        assert_eq!(cfg.swarm_penalty, 0.5);
+        assert_eq!(cfg.pheromone_decay_sec, 30.0);
+    }
+
+    #[test]
+    fn test_swarm_penalty_zero_disables_c3_reduction() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.0, 30.0), 0);
+
+        {
+            let mut guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_mut().unwrap();
+            state
+                .pheromones
+                .merge((5, 0, 0), PheromoneEntry::new(1_000, 2));
+            let cfg_penalty = state.config.swarm_penalty;
+            let resolution = state.grid.resolution();
+            let drone_id = state.drone_id;
+            let eff = compute_effective_gain(
+                100,
+                [1.0, 0.0, 0.0],
+                &state.pheromones,
+                drone_id,
+                cfg_penalty,
+                resolution,
+            );
+            assert!(
+                (eff - 100.0).abs() < 1e-4,
+                "penalty=0.0 must collapse to identity even on claim, got {eff}"
+            );
+        }
+        shutdown();
+    }
+
+    #[test]
+    fn test_swarm_penalty_seventy_five_scales_to_quarter() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.75, 30.0), 0);
+
+        {
+            let mut guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_mut().unwrap();
+            state
+                .pheromones
+                .merge((5, 0, 0), PheromoneEntry::new(1_000, 2));
+            let cfg_penalty = state.config.swarm_penalty;
+            let resolution = state.grid.resolution();
+            let drone_id = state.drone_id;
+            let eff = compute_effective_gain(
+                200,
+                [1.0, 0.0, 0.0],
+                &state.pheromones,
+                drone_id,
+                cfg_penalty,
+                resolution,
+            );
+            assert!(
+                (eff - 50.0).abs() < 1e-4,
+                "penalty=0.75 on raw=200 must yield 50, got {eff}"
+            );
+        }
+        shutdown();
+    }
+
+    #[test]
+    fn test_pheromone_decay_window_honored_short() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, 5.0), 0);
+
+        {
+            let mut guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_mut().unwrap();
+            state
+                .pheromones
+                .merge((5, 0, 0), PheromoneEntry::new(1_000_000_000, 2));
+            assert_eq!(state.pheromones.len(), 1);
+            let now = 1_000_000_000_u64 + 6 * 1_000_000_000;
+            let resolution = state.grid.resolution();
+            ingest_intents(&[], resolution, &mut state.pheromones, now);
+            assert_eq!(
+                state.pheromones.len(),
+                0,
+                "5s decay must purge a 1s-old entry by T + 6s"
+            );
+        }
+        shutdown();
+    }
+
+    #[test]
+    fn test_pheromone_decay_window_honored_long() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init(0, 0.5, 60.0), 0);
+
+        {
+            let mut guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_mut().unwrap();
+            state
+                .pheromones
+                .merge((5, 0, 0), PheromoneEntry::new(1_000_000_000, 2));
+            let now = 1_000_000_000_u64 + 30 * 1_000_000_000;
+            let resolution = state.grid.resolution();
+            ingest_intents(&[], resolution, &mut state.pheromones, now);
+            assert_eq!(
+                state.pheromones.len(),
+                1,
+                "60s decay must NOT purge a 31s-old entry"
+            );
+        }
+        shutdown();
+    }
+
+    #[test]
+    fn test_ingest_intents_writes_pheromones_at_cell_resolution() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        let resolution = 0.2;
+        let peer_a = IntentMessage {
+            drone_id: 2,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 1_000,
+        };
+        let peer_b = IntentMessage {
+            drone_id: 3,
+            x: -0.5,
+            y: 0.5,
+            z: 0.0,
+            timestamp: 2_000,
+        };
+        ingest_intents(&[peer_a, peer_b], resolution, &mut pheromones, 3_000);
+
+        let cell_a = pheromones.get((5, 10, 15)).expect("peer A claim present");
+        assert_eq!(cell_a.drone_id, 2);
+        assert_eq!(cell_a.timestamp, 1_000);
+        let cell_b = pheromones.get((-3, 2, 0)).expect("peer B claim present");
+        assert_eq!(cell_b.drone_id, 3);
+        assert_eq!(cell_b.timestamp, 2_000);
+    }
+
+    #[test]
+    fn test_ingest_intents_sweeps_expired_tail() {
+        let decay_nanos = 30_000_000_000;
+        let mut pheromones = PheromoneMap::new(decay_nanos);
+        let stale = IntentMessage {
+            drone_id: 1,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 100,
+        };
+        let fresh = IntentMessage {
+            drone_id: 1,
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 30_000_000_000,
+        };
+        ingest_intents(&[stale, fresh], 0.2, &mut pheromones, decay_nanos + 101);
+        assert_eq!(pheromones.len(), 1);
+        assert!(pheromones.get((0, 0, 0)).is_none(), "stale must be swept");
+        assert!(pheromones.get((10, 0, 0)).is_some(), "fresh must survive");
+    }
+
+    #[test]
+    fn test_ingest_intents_drops_non_finite_coords() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        let nan = IntentMessage {
+            drone_id: 1,
+            x: f32::NAN,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 100,
+        };
+        let inf = IntentMessage {
+            drone_id: 2,
+            x: 0.0,
+            y: f32::INFINITY,
+            z: 0.0,
+            timestamp: 100,
+        };
+        let valid = IntentMessage {
+            drone_id: 3,
+            x: 4.0,
+            y: 4.0,
+            z: 0.0,
+            timestamp: 100,
+        };
+        ingest_intents(&[nan, inf, valid], 0.2, &mut pheromones, 200);
+        assert_eq!(pheromones.len(), 1, "only the finite intent may land");
+        assert_eq!(pheromones.get((20, 20, 0)).unwrap().drone_id, 3);
+    }
+
+    fn seed_claim(pheromones: &mut PheromoneMap, cell: (i32, i32, i32), claimer: DroneId) {
+        pheromones.merge(cell, PheromoneEntry::new(1_000, claimer));
+    }
+
+    #[test]
+    fn test_penalty_applies_on_peer_claim() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let eff = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!((eff - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_no_penalty_on_unclaimed_cell() {
+        let pheromones = PheromoneMap::new(30_000_000_000);
+        let eff = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!((eff - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_no_penalty_on_self_claim() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 1);
+        let eff = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!((eff - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_penalty_zero_is_identity_on_claim() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let eff = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.0, 0.2);
+        assert!((eff - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_penalty_one_zeroes_claimed_gain() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let eff = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 1.0, 0.2);
+        assert!(eff.abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_penalty_preserves_zero_raw_gain() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let eff = compute_effective_gain(0, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!(eff.abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_penalty_non_finite_coords_short_circuits() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let eff_nan = compute_effective_gain(100, [f32::NAN, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!((eff_nan - 100.0).abs() < 1e-4);
+        let eff_inf =
+            compute_effective_gain(100, [0.0, f32::INFINITY, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!((eff_inf - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_argmax_shifts_on_peer_claim() {
+        let mut pheromones = PheromoneMap::new(30_000_000_000);
+        seed_claim(&mut pheromones, (5, 0, 0), 2);
+        let candidates = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]];
+        let gains = [100u32, 90, 80];
+        let (idx, raw_at_idx) =
+            select_best_candidate(&candidates, &gains, &pheromones, 1, 0.5, 0.2)
+                .expect("non-empty candidates must yield a selection");
+        assert_eq!(idx, 1);
+        assert_eq!(raw_at_idx, 90);
+    }
+
+    #[test]
+    fn test_argmax_unchanged_when_winner_unclaimed() {
+        let pheromones = PheromoneMap::new(30_000_000_000);
+        let candidates = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]];
+        let gains = [100u32, 90, 80];
+        let (idx, raw_at_idx) =
+            select_best_candidate(&candidates, &gains, &pheromones, 1, 0.5, 0.2)
+                .expect("non-empty candidates must yield a selection");
+        assert_eq!(idx, 0);
+        assert_eq!(raw_at_idx, 100);
+    }
+
+    #[test]
+    fn test_argmax_preserved_among_unclaimed_candidates() {
+        let pheromones = PheromoneMap::new(30_000_000_000);
+        let candidates = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]];
+        let gains = [100u32, 90, 80];
+        for &penalty in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let (idx, _) = select_best_candidate(&candidates, &gains, &pheromones, 1, penalty, 0.2)
+                .expect("non-empty");
+            assert_eq!(idx, 0, "penalty={} must not shift argmax", penalty);
+        }
+    }
+
+    #[test]
+    fn test_select_best_candidate_empty_inputs() {
+        let pheromones = PheromoneMap::new(30_000_000_000);
+        let result = select_best_candidate(&[], &[], &pheromones, 1, 0.5, 0.2);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_stale_peer_claim_does_not_penalize_after_sweep() {
+        let decay = 30_000_000_000u64;
+        let mut pheromones = PheromoneMap::new(decay);
+
+        let stale = IntentMessage {
+            drone_id: 2,
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 100,
+        };
+        ingest_intents(&[stale], 0.2, &mut pheromones, 100);
+        let eff_before = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!(
+            (eff_before - 50.0).abs() < 1e-4,
+            "pre-sweep: claim present → penalty 50, got {eff_before}"
+        );
+
+        ingest_intents(&[], 0.2, &mut pheromones, decay + 101);
+        assert_eq!(pheromones.len(), 0, "stale entry must have been swept");
+
+        let eff_after = compute_effective_gain(100, [1.0, 0.0, 0.0], &pheromones, 1, 0.5, 0.2);
+        assert!(
+            (eff_after - 100.0).abs() < 1e-4,
+            "post-sweep: no claim → no penalty, got {eff_after}"
+        );
     }
 
     fn ring_cloud(num_points: usize, radius: f32) -> Vec<f32> {
@@ -529,13 +1136,13 @@ mod tests {
             return;
         }
 
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
 
         let odom = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let cloud = ring_cloud(200, 5.0);
         let mut target = [0.0_f32; 4];
 
-        let result = compute_target(&odom, &cloud, &mut target);
+        let result = compute_target(&odom, &cloud, 0, &mut target);
         assert_eq!(result, 0, "planner should find a target on a ring cloud");
 
         {
@@ -567,16 +1174,16 @@ mod tests {
             return;
         }
 
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
 
         let odom = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let cloud = ring_cloud(1000, 6.0);
         let mut target = [0.0_f32; 4];
 
-        let _ = compute_target(&odom, &cloud, &mut target);
+        let _ = compute_target(&odom, &cloud, 0, &mut target);
 
         let start = std::time::Instant::now();
-        let result = compute_target(&odom, &cloud, &mut target);
+        let result = compute_target(&odom, &cloud, 0, &mut target);
         let elapsed = start.elapsed();
 
         assert_eq!(result, 0, "timed planning cycle should succeed");
@@ -599,7 +1206,7 @@ mod tests {
     fn test_accessors_empty_before_first_cycle() {
         let _g = test_guard();
         shutdown();
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
 
         let mut grid_buf = vec![0u8; DEFAULT_DIM_X * DEFAULT_DIM_Y * DEFAULT_DIM_Z];
         let result = get_grid_state(&mut grid_buf);
@@ -639,12 +1246,12 @@ mod tests {
         }
 
         shutdown();
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
 
         let odom = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let cloud = ring_cloud(500, 5.0);
         let mut target = [0.0_f32; 4];
-        assert_eq!(compute_target(&odom, &cloud, &mut target), 0);
+        assert_eq!(compute_target(&odom, &cloud, 0, &mut target), 0);
 
         let (stored_candidates, stored_gains, stored_target, stored_drone) = {
             let guard = PLANNER_STATE.lock().unwrap();
@@ -708,6 +1315,7 @@ mod tests {
         let mut grid = VoxelGrid::new(150, 150, 20, 0.2);
         grid.set_origin(-15.0, -15.0, -2.0);
         let graph = TopologicalGraph::new(config.node_spacing, config.edge_max_length);
+        let decay_nanos = (config.pheromone_decay_sec as f64 * 1.0e9) as u64;
         PlannerState {
             grid,
             graph,
@@ -717,6 +1325,10 @@ mod tests {
             low_gain_streak: 0,
             global_path: None,
             global_target: None,
+            drone_id: 0,
+            pheromones: PheromoneMap::new(decay_nanos),
+            peer_graph_nodes: PeerGraphNodes::new(),
+            swarm: None,
             last_candidates: Vec::new(),
             last_gains: Vec::new(),
             last_target_idx: None,
@@ -731,6 +1343,103 @@ mod tests {
             .world_to_grid(pos[0], pos[1], pos[2])
             .expect("test coord must fall inside fixture grid");
         state.grid.set_voxel(ix, iy, iz, FREE);
+    }
+
+    fn make_graph_msg(
+        drone_id: DroneId,
+        peer_node_id: u32,
+        pos: [f32; 3],
+        ts: Timestamp,
+    ) -> GraphNodeMessage {
+        GraphNodeMessage {
+            drone_id,
+            peer_node_id,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            timestamp: ts,
+        }
+    }
+
+    #[test]
+    fn test_successful_local_insert_publishes_graph_node() {
+        let swarm = SwarmState::new_for_test(7);
+        maybe_publish_new_graph_node(Some(&swarm), 7, Some(42), [1.5, -2.25, 0.5], 1_234_567_890);
+        let log = swarm.published_graph_nodes_for_test();
+        assert_eq!(log.len(), 1);
+        let msg = log[0];
+        assert_eq!(msg.drone_id, 7);
+        assert_eq!(msg.peer_node_id, 42);
+        assert_eq!(msg.x, 1.5);
+        assert_eq!(msg.y, -2.25);
+        assert_eq!(msg.z, 0.5);
+        assert_eq!(msg.timestamp, 1_234_567_890);
+    }
+
+    #[test]
+    fn test_skipped_local_insert_does_not_publish() {
+        let swarm = SwarmState::new_for_test(7);
+        maybe_publish_new_graph_node(Some(&swarm), 7, None, [0.0, 0.0, 0.0], 100);
+        assert!(swarm.published_graph_nodes_for_test().is_empty());
+    }
+
+    #[test]
+    fn test_no_swarm_no_publish_no_error() {
+        maybe_publish_new_graph_node(None, 7, Some(42), [1.0, 2.0, 3.0], 100);
+    }
+
+    #[test]
+    fn test_peer_graph_node_does_not_populate_pheromones() {
+        let mut state = make_state(PlannerConfig::default());
+        let before = state.pheromones.len();
+        let msg = make_graph_msg(2, 17, [1.0, 2.0, 3.0], 100);
+        state.peer_graph_nodes.merge(&msg);
+        assert_eq!(
+            state.pheromones.len(),
+            before,
+            "peer graph-node merge must not touch pheromones"
+        );
+    }
+
+    #[test]
+    fn test_peer_graph_node_does_not_trigger_swarm_penalty() {
+        let mut state = make_state(PlannerConfig::default());
+        let msg = make_graph_msg(2, 17, [1.0, 0.0, 0.0], 100);
+        state.peer_graph_nodes.merge(&msg);
+        let eff = compute_effective_gain(
+            100,
+            [1.0, 0.0, 0.0],
+            &state.pheromones,
+            state.drone_id,
+            state.config.swarm_penalty,
+            state.grid.resolution(),
+        );
+        assert!(
+            (eff - 100.0).abs() < 1e-4,
+            "peer graph-node alone must not trigger swarm penalty (got {eff})"
+        );
+    }
+
+    #[test]
+    fn test_peer_graph_node_does_not_insert_into_local_graph() {
+        let mut state = make_state(PlannerConfig::default());
+        mark_free(&mut state, [0.0, 0.0, 0.0]);
+        mark_free(&mut state, [6.0, 0.0, 0.0]);
+        let _ = state
+            .graph
+            .insert_node_if_needed([0.0, 0.0, 0.0], &state.grid);
+        let _ = state
+            .graph
+            .insert_node_if_needed([6.0, 0.0, 0.0], &state.grid);
+        let local_count_before = state.graph.len();
+        let msg = make_graph_msg(2, 17, [3.0, 0.0, 0.0], 100);
+        state.peer_graph_nodes.merge(&msg);
+        assert_eq!(
+            state.graph.len(),
+            local_count_before,
+            "peer graph-node merge must not touch state.graph"
+        );
+        assert_eq!(state.peer_graph_nodes.len(), 1);
     }
 
     #[test]
@@ -979,7 +1688,7 @@ mod tests {
 
     fn seed_shared_state_with_chain() -> [NodeId; 3] {
         shutdown();
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
         let mut guard = PLANNER_STATE.lock().unwrap();
         let state = guard.as_mut().expect("init just succeeded");
         state.graph = TopologicalGraph::new(state.config.node_spacing, 10.0);
@@ -1010,7 +1719,7 @@ mod tests {
     fn test_graph_mode_accessors_empty_before_first_cycle() {
         let _g = test_guard();
         shutdown();
-        assert_eq!(init(), 0);
+        assert_eq!(init(0, 0.5, 30.0), 0);
 
         let mut pos_buf = vec![0.0f32; 300];
         let mut frontier_buf = vec![0u8; 100];

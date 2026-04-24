@@ -9,10 +9,16 @@ include = []
 # Filter out extern "C" imports we declare for linking (cudart bindings and
 # the kernel wrapper). These are inputs to the Rust crate, not parts of the
 # public FFI surface that the C++ shell should call.
+#
+# INTENT_WIRE_LEN lives in swarm.rs for Phase 5 internals and in-process tests.
+# The C++ shell never encodes IntentMessage directly — swarm.rs owns the wire
+# format end-to-end — so the constant should not leak across the FFI surface.
 exclude = [
     "cudaMallocManaged",
     "cudaFree",
     "aether_launch_raycast",
+    "INTENT_WIRE_LEN",
+    "GRAPH_NODE_WIRE_LEN",
 ]
 
 [parse]

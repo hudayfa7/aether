@@ -14,8 +14,11 @@ categories = ["science::robotics"]
 crate-type = ["staticlib"]
 
 [dependencies]
-# Phase 5: Zenoh for swarm P2P (uncomment when needed)
-# zenoh = "1.0"
+# Phase 5: Zenoh for swarm P2P. Exact-version pin (not caret) per
+# policy for external networking deps — an unintended 1.10+ bump
+# would cross an unaudited API change. Re-verify `max_stable` on
+# crates.io before any manual bump.
+zenoh = "=1.9.0"
 
 [build-dependencies]
 # Nothing yet — NVCC invocation added in Phase 3

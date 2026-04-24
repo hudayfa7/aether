@@ -566,11 +566,21 @@ mod tests {
         let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
         let origin = [0.1_f32, 0.1, 0.1];
         let cloud = [
-            0.9_f32, 0.1, 0.1,
-            f32::INFINITY, 0.1, 0.1,
-            f32::NEG_INFINITY, 0.1, 0.1,
-            f32::NAN, 0.1, 0.1,
-            0.1, f32::NAN, 0.1,
+            0.9_f32,
+            0.1,
+            0.1,
+            f32::INFINITY,
+            0.1,
+            0.1,
+            f32::NEG_INFINITY,
+            0.1,
+            0.1,
+            f32::NAN,
+            0.1,
+            0.1,
+            0.1,
+            f32::NAN,
+            0.1,
         ];
 
         grid.insert_cloud(&cloud, &origin);
@@ -584,8 +594,12 @@ mod tests {
         let mut grid = VoxelGrid::new(10, 10, 5, 0.2);
         let origin = [0.1_f32, 0.1, 0.1];
         let cloud = [
-            f32::INFINITY, f32::INFINITY, f32::INFINITY,
-            f32::NAN, f32::NAN, f32::NAN,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
         ];
 
         grid.insert_cloud(&cloud, &origin);

@@ -4,6 +4,7 @@ mod cuda_bridge;
 mod graph;
 mod planner;
 mod sampler;
+mod swarm;
 mod voxel_grid;
 
 /// # Safety
@@ -13,6 +14,7 @@ pub unsafe extern "C" fn aether_plan_next_target(
     odom: *const f32,
     cloud_xyz: *const f32,
     cloud_count: usize,
+    timestamp_nanos: u64,
     target_out: *mut f32,
 ) -> i32 {
     // SAFETY: upheld by the caller's contract.
@@ -22,12 +24,16 @@ pub unsafe extern "C" fn aether_plan_next_target(
     // SAFETY: upheld by the caller's contract.
     let target_slice = std::slice::from_raw_parts_mut(target_out, 4);
 
-    planner::compute_target(odom_slice, cloud_slice, target_slice)
+    planner::compute_target(odom_slice, cloud_slice, timestamp_nanos, target_slice)
 }
 
 #[no_mangle]
-pub extern "C" fn aether_planner_init() -> i32 {
-    planner::init()
+pub extern "C" fn aether_planner_init(
+    drone_id: u32,
+    swarm_penalty: f32,
+    pheromone_decay_sec: f32,
+) -> i32 {
+    planner::init(drone_id, swarm_penalty, pheromone_decay_sec)
 }
 
 #[no_mangle]

@@ -10,6 +10,8 @@ find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(tf2_sensor_msgs REQUIRED)
 
 # CUDA runtime — libaether_core.a bundles the raycast kernel .o plus the
 # Rust wrappers in cuda_bridge.rs, both of which call into libcudart. When
@@ -45,6 +47,8 @@ add_custom_command(
         ${AETHER_CORE_DIR}/src/voxel_grid.rs
         ${AETHER_CORE_DIR}/src/sampler.rs
         ${AETHER_CORE_DIR}/src/cuda_bridge.rs
+        ${AETHER_CORE_DIR}/src/graph.rs
+        ${AETHER_CORE_DIR}/src/swarm.rs
         ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
         ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml
@@ -81,6 +85,8 @@ ament_target_dependencies(exploration_node
     nav_msgs
     geometry_msgs
     visualization_msgs
+    tf2_ros
+    tf2_sensor_msgs
 )
 
 # ============================================================

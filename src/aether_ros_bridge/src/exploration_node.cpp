@@ -7,8 +7,12 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
 
 #include <vector>
+#include <string>
 #include <cstring>
 #include <cmath>
 #include <chrono>
@@ -26,7 +30,6 @@ constexpr size_t MAX_VIZ_GRID_VOXELS = 1'000'000;
 constexpr size_t MAX_VIZ_GRAPH_NODES = 1024;
 constexpr size_t MAX_VIZ_GRAPH_EDGES = 4096;
 constexpr size_t MAX_VIZ_PATH_WAYPOINTS = 256;
-constexpr const char * WORLD_FRAME = "map";
 }
 
 class ExplorationNode : public rclcpp::Node {
@@ -34,42 +37,68 @@ public:
     ExplorationNode() : Node("aether_exploration") {
         RCLCPP_INFO(get_logger(), "AETHER Exploration Node starting...");
 
-        int rc = aether_planner_init();
+        target_frame_ = declare_parameter<std::string>("target_frame", "map");
+        RCLCPP_INFO(get_logger(), "target_frame = '%s'", target_frame_.c_str());
+
+        const int drone_id_param = declare_parameter<int>("drone_id", 0);
+        if (drone_id_param < 0) {
+            RCLCPP_FATAL(get_logger(), "drone_id must be >= 0 (got %d)", drone_id_param);
+            throw std::runtime_error("Invalid drone_id");
+        }
+        const uint32_t drone_id = static_cast<uint32_t>(drone_id_param);
+        RCLCPP_INFO(get_logger(), "drone_id = %u", drone_id);
+
+        const double swarm_penalty_param =
+            declare_parameter<double>("swarm_penalty", 0.5);
+        const double pheromone_decay_sec_param =
+            declare_parameter<double>("pheromone_decay_sec", 30.0);
+        const float swarm_penalty = static_cast<float>(swarm_penalty_param);
+        const float pheromone_decay_sec =
+            static_cast<float>(pheromone_decay_sec_param);
+        RCLCPP_INFO(
+            get_logger(),
+            "swarm_penalty = %.4f, pheromone_decay_sec = %.4f",
+            swarm_penalty, pheromone_decay_sec);
+
+        tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+        tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
+
+        int rc = aether_planner_init(drone_id, swarm_penalty, pheromone_decay_sec);
         if (rc != 0) {
             RCLCPP_FATAL(get_logger(), "Failed to initialize AETHER planner (rc=%d)", rc);
             throw std::runtime_error("Planner init failed");
         }
 
         odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-            "/odom", rclcpp::SensorDataQoS(),
+            "odom", rclcpp::SensorDataQoS(),
             [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
                 latest_odom_ = *msg;
                 odom_received_ = true;
             });
 
         cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-            "/cloud", rclcpp::SensorDataQoS(),
+            "cloud", rclcpp::SensorDataQoS(),
             [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
                 on_cloud(msg);
             });
 
         target_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
-            "/aether/target", 10);
+            "aether/target", 10);
 
         auto viz_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
 
         viz_grid_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
-            "/aether/viz/voxel_grid", viz_qos);
+            "aether/viz/voxel_grid", viz_qos);
         viz_candidates_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
-            "/aether/viz/candidates", viz_qos);
+            "aether/viz/candidates", viz_qos);
         viz_target_pub_ = create_publisher<visualization_msgs::msg::Marker>(
-            "/aether/viz/target", viz_qos);
+            "aether/viz/target", viz_qos);
         viz_graph_nodes_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
-            "/aether/viz/graph_nodes", viz_qos);
+            "aether/viz/graph_nodes", viz_qos);
         viz_graph_edges_pub_ = create_publisher<visualization_msgs::msg::Marker>(
-            "/aether/viz/graph_edges", viz_qos);
+            "aether/viz/graph_edges", viz_qos);
         viz_global_path_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
-            "/aether/viz/global_path", viz_qos);
+            "aether/viz/global_path", viz_qos);
 
         grid_buffer_.resize(MAX_VIZ_GRID_VOXELS);
         candidate_buffer_.resize(MAX_VIZ_CANDIDATES * 3);
@@ -98,6 +127,21 @@ private:
             return;
         }
 
+        const sensor_msgs::msg::PointCloud2* cloud_ptr = msg.get();
+        sensor_msgs::msg::PointCloud2 transformed;
+        if (msg->header.frame_id != target_frame_) {
+            try {
+                tf_buffer_->transform(*msg, transformed, target_frame_,
+                                      tf2::durationFromSec(0.1));
+                cloud_ptr = &transformed;
+            } catch (const tf2::TransformException& ex) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                    "TF transform '%s' -> '%s' failed: %s — dropping cloud",
+                    msg->header.frame_id.c_str(), target_frame_.c_str(), ex.what());
+                return;
+            }
+        }
+
         float odom_flat[7];
         odom_flat[0] = static_cast<float>(latest_odom_.pose.pose.position.x);
         odom_flat[1] = static_cast<float>(latest_odom_.pose.pose.position.y);
@@ -107,22 +151,26 @@ private:
         odom_flat[5] = static_cast<float>(latest_odom_.pose.pose.orientation.z);
         odom_flat[6] = static_cast<float>(latest_odom_.pose.pose.orientation.w);
 
-        size_t point_step = msg->point_step;
-        size_t point_count = msg->width * msg->height;
+        size_t point_step = cloud_ptr->point_step;
+        size_t point_count = cloud_ptr->width * cloud_ptr->height;
         std::vector<float> xyz(point_count * 3);
 
         for (size_t i = 0; i < point_count; ++i) {
-            const uint8_t* ptr = &msg->data[i * point_step];
+            const uint8_t* ptr = &cloud_ptr->data[i * point_step];
             std::memcpy(&xyz[i * 3 + 0], ptr + 0, sizeof(float));
             std::memcpy(&xyz[i * 3 + 1], ptr + 4, sizeof(float));
             std::memcpy(&xyz[i * 3 + 2], ptr + 8, sizeof(float));
         }
+
+        const uint64_t timestamp_nanos =
+            static_cast<uint64_t>(rclcpp::Time(msg->header.stamp).nanoseconds());
 
         float target[4] = {0};
         int rc = aether_plan_next_target(
             odom_flat,
             xyz.data(),
             point_count,
+            timestamp_nanos,
             target
         );
 
@@ -134,7 +182,7 @@ private:
 
         geometry_msgs::msg::PoseStamped target_msg;
         target_msg.header.stamp = now();
-        target_msg.header.frame_id = WORLD_FRAME;
+        target_msg.header.frame_id = target_frame_;
         target_msg.pose.position.x = target[0];
         target_msg.pose.position.y = target[1];
         target_msg.pose.position.z = target[2];
@@ -183,7 +231,7 @@ private:
 
         sensor_msgs::msg::PointCloud2 cloud;
         cloud.header.stamp = now();
-        cloud.header.frame_id = WORLD_FRAME;
+        cloud.header.frame_id = target_frame_;
         cloud.height = 1;
         cloud.width = static_cast<uint32_t>(visible);
         cloud.is_dense = true;
@@ -255,7 +303,7 @@ private:
         visualization_msgs::msg::MarkerArray arr;
 
         visualization_msgs::msg::Marker clear_marker;
-        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.frame_id = target_frame_;
         clear_marker.header.stamp = now();
         clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
         arr.markers.push_back(clear_marker);
@@ -271,7 +319,7 @@ private:
             arr.markers.reserve(n + 1);
             for (uint32_t i = 0; i < n; ++i) {
                 visualization_msgs::msg::Marker m;
-                m.header.frame_id = WORLD_FRAME;
+                m.header.frame_id = target_frame_;
                 m.header.stamp = now();
                 m.ns = "aether_candidates";
                 m.id = static_cast<int>(i);
@@ -307,7 +355,7 @@ private:
         }
 
         visualization_msgs::msg::Marker arrow;
-        arrow.header.frame_id = WORLD_FRAME;
+        arrow.header.frame_id = target_frame_;
         arrow.header.stamp = now();
         arrow.ns = "aether_target";
         arrow.id = 0;
@@ -348,7 +396,7 @@ private:
 
         visualization_msgs::msg::MarkerArray arr;
         visualization_msgs::msg::Marker clear_marker;
-        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.frame_id = target_frame_;
         clear_marker.header.stamp = now();
         clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
         arr.markers.push_back(clear_marker);
@@ -356,7 +404,7 @@ private:
         arr.markers.reserve(count + 1);
         for (uint32_t i = 0; i < count; ++i) {
             visualization_msgs::msg::Marker m;
-            m.header.frame_id = WORLD_FRAME;
+            m.header.frame_id = target_frame_;
             m.header.stamp = now();
             m.ns = "aether_graph_nodes";
             m.id = static_cast<int>(i);
@@ -394,7 +442,7 @@ private:
         }
 
         visualization_msgs::msg::Marker m;
-        m.header.frame_id = WORLD_FRAME;
+        m.header.frame_id = target_frame_;
         m.header.stamp = now();
         m.ns = "aether_graph_edges";
         m.id = 0;
@@ -437,14 +485,14 @@ private:
 
         visualization_msgs::msg::MarkerArray arr;
         visualization_msgs::msg::Marker clear_marker;
-        clear_marker.header.frame_id = WORLD_FRAME;
+        clear_marker.header.frame_id = target_frame_;
         clear_marker.header.stamp = now();
         clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
         arr.markers.push_back(clear_marker);
 
         if (wp_count >= 2) {
             visualization_msgs::msg::Marker strip;
-            strip.header.frame_id = WORLD_FRAME;
+            strip.header.frame_id = target_frame_;
             strip.header.stamp = now();
             strip.ns = "aether_global_path";
             strip.id = 0;
@@ -472,7 +520,7 @@ private:
         (void)aether_get_last_target(drone_target, drone_pos);
 
         visualization_msgs::msg::Marker text;
-        text.header.frame_id = WORLD_FRAME;
+        text.header.frame_id = target_frame_;
         text.header.stamp = now();
         text.ns = "aether_mode_label";
         text.id = 0;
@@ -514,6 +562,10 @@ private:
 
     nav_msgs::msg::Odometry latest_odom_;
     bool odom_received_ = false;
+
+    std::string target_frame_;
+    std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
 
     std::vector<uint8_t> grid_buffer_;
     std::vector<float> candidate_buffer_;

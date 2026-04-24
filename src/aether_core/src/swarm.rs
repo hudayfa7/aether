@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+pub type CellId = (i32, i32, i32);
+
+pub type DroneId = u32;
+
+pub type Timestamp = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PheromoneEntry {
+    pub timestamp: Timestamp,
+    pub drone_id: DroneId,
+}
+
+impl PheromoneEntry {
+    pub fn new(timestamp: Timestamp, drone_id: DroneId) -> Self {
+        Self {
+            timestamp,
+            drone_id,
+        }
+    }
+}
+
+pub struct PheromoneMap {
+    entries: HashMap<CellId, PheromoneEntry>,
+    decay_nanos: u64,
+}
+
+impl PheromoneMap {
+    pub fn new(decay_nanos: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            decay_nanos,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, cell: CellId) -> Option<&PheromoneEntry> {
+        self.entries.get(&cell)
+    }
+
+    pub fn merge(&mut self, cell: CellId, incoming: PheromoneEntry) -> bool {
+        match self.entries.get(&cell) {
+            Some(existing) if *existing >= incoming => false,
+            _ => {
+                self.entries.insert(cell, incoming);
+                true
+            }
+        }
+    }
+
+    pub fn sweep_expired(&mut self, now: Timestamp) -> usize {
+        let decay = self.decay_nanos;
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| entry.timestamp.saturating_add(decay) > now);
+        before - self.entries.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeerGraphRecord {
+    pub position: [f32; 3],
+    pub timestamp: Timestamp,
+}
+
+#[derive(Debug, Default)]
+pub struct PeerGraphNodes {
+    entries: HashMap<(DroneId, u32), PeerGraphRecord>,
+}
+
+impl PeerGraphNodes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn merge(&mut self, msg: &GraphNodeMessage) -> bool {
+        let key = (msg.drone_id, msg.peer_node_id);
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            PeerGraphRecord {
+                position: [msg.x, msg.y, msg.z],
+                timestamp: msg.timestamp,
+            },
+        );
+        true
+    }
+
+    pub fn get(&self, key: (DroneId, u32)) -> Option<&PeerGraphRecord> {
+        self.entries.get(&key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(DroneId, u32), &PeerGraphRecord)> {
+        self.entries.iter()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntentMessage {
+    pub drone_id: DroneId,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub timestamp: Timestamp,
+}
+
+pub const INTENT_WIRE_LEN: usize = 24;
+
+impl IntentMessage {
+    pub fn encode(&self) -> [u8; INTENT_WIRE_LEN] {
+        let mut buf = [0u8; INTENT_WIRE_LEN];
+        buf[0..4].copy_from_slice(&self.drone_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.x.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.y.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.z.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != INTENT_WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            drone_id: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            x: f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            y: f32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            z: f32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            timestamp: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        })
+    }
+}
+
+pub type IntentInbox = Arc<Mutex<VecDeque<IntentMessage>>>;
+
+pub const INTENT_KEY_EXPR: &str = "swarm/intentions";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphNodeMessage {
+    pub drone_id: DroneId,
+    pub peer_node_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub timestamp: Timestamp,
+}
+
+pub const GRAPH_NODE_WIRE_LEN: usize = 28;
+
+impl GraphNodeMessage {
+    pub fn encode(&self) -> [u8; GRAPH_NODE_WIRE_LEN] {
+        let mut buf = [0u8; GRAPH_NODE_WIRE_LEN];
+        buf[0..4].copy_from_slice(&self.drone_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.peer_node_id.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.x.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.y.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.z.to_le_bytes());
+        buf[20..28].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != GRAPH_NODE_WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            drone_id: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            peer_node_id: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            x: f32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            y: f32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            z: f32::from_le_bytes(bytes[16..20].try_into().ok()?),
+            timestamp: u64::from_le_bytes(bytes[20..28].try_into().ok()?),
+        })
+    }
+}
+
+pub type GraphNodeInbox = Arc<Mutex<VecDeque<GraphNodeMessage>>>;
+
+pub const GRAPH_KEY_EXPR: &str = "swarm/graph_nodes";
+
+pub fn filter_incoming_graph(payload: &[u8], self_drone_id: DroneId) -> Option<GraphNodeMessage> {
+    let msg = GraphNodeMessage::decode(payload)?;
+    if msg.drone_id == self_drone_id {
+        return None;
+    }
+    Some(msg)
+}
+
+pub struct SwarmState {
+    pub drone_id: DroneId,
+    _session: Option<zenoh::Session>,
+    intent_publisher: Option<zenoh::pubsub::Publisher<'static>>,
+    _intent_subscriber: Option<zenoh::pubsub::Subscriber<()>>,
+    intent_inbox: IntentInbox,
+    graph_publisher: Option<zenoh::pubsub::Publisher<'static>>,
+    _graph_subscriber: Option<zenoh::pubsub::Subscriber<()>>,
+    graph_inbox: GraphNodeInbox,
+    #[cfg(test)]
+    published_graph_log: Arc<Mutex<Vec<GraphNodeMessage>>>,
+}
+
+pub fn filter_incoming(payload: &[u8], self_drone_id: DroneId) -> Option<IntentMessage> {
+    let msg = IntentMessage::decode(payload)?;
+    if msg.drone_id == self_drone_id {
+        return None;
+    }
+    Some(msg)
+}
+
+impl SwarmState {
+    pub fn new(drone_id: DroneId) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        use zenoh::Wait;
+
+        let session = zenoh::open(zenoh::Config::default()).wait()?;
+
+        let intent_publisher = session.declare_publisher(INTENT_KEY_EXPR).wait()?;
+        let intent_inbox: IntentInbox = Arc::new(Mutex::new(VecDeque::new()));
+        let intent_cb = intent_inbox.clone();
+        let self_id = drone_id;
+        let intent_subscriber = session
+            .declare_subscriber(INTENT_KEY_EXPR)
+            .callback(move |sample| {
+                let bytes = sample.payload().to_bytes();
+                let Some(msg) = filter_incoming(&bytes, self_id) else {
+                    return;
+                };
+                if let Ok(mut queue) = intent_cb.lock() {
+                    queue.push_back(msg);
+                }
+            })
+            .wait()?;
+
+        let graph_publisher = session.declare_publisher(GRAPH_KEY_EXPR).wait()?;
+        let graph_inbox: GraphNodeInbox = Arc::new(Mutex::new(VecDeque::new()));
+        let graph_cb = graph_inbox.clone();
+        let graph_subscriber = session
+            .declare_subscriber(GRAPH_KEY_EXPR)
+            .callback(move |sample| {
+                let bytes = sample.payload().to_bytes();
+                let Some(msg) = filter_incoming_graph(&bytes, self_id) else {
+                    return;
+                };
+                if let Ok(mut queue) = graph_cb.lock() {
+                    queue.push_back(msg);
+                }
+            })
+            .wait()?;
+
+        Ok(Self {
+            drone_id,
+            _session: Some(session),
+            intent_publisher: Some(intent_publisher),
+            _intent_subscriber: Some(intent_subscriber),
+            intent_inbox,
+            graph_publisher: Some(graph_publisher),
+            _graph_subscriber: Some(graph_subscriber),
+            graph_inbox,
+            #[cfg(test)]
+            published_graph_log: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(drone_id: DroneId) -> Self {
+        Self {
+            drone_id,
+            _session: None,
+            intent_publisher: None,
+            _intent_subscriber: None,
+            intent_inbox: Arc::new(Mutex::new(VecDeque::new())),
+            graph_publisher: None,
+            _graph_subscriber: None,
+            graph_inbox: Arc::new(Mutex::new(VecDeque::new())),
+            published_graph_log: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn publish(
+        &self,
+        msg: &IntentMessage,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use zenoh::Wait;
+        if let Some(pubr) = &self.intent_publisher {
+            let bytes = msg.encode();
+            pubr.put(bytes.to_vec()).wait()?;
+        }
+        Ok(())
+    }
+
+    pub fn publish_graph_node(
+        &self,
+        msg: &GraphNodeMessage,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use zenoh::Wait;
+        #[cfg(test)]
+        {
+            if let Ok(mut log) = self.published_graph_log.lock() {
+                log.push(*msg);
+            }
+        }
+        if let Some(pubr) = &self.graph_publisher {
+            let bytes = msg.encode();
+            pubr.put(bytes.to_vec()).wait()?;
+        }
+        Ok(())
+    }
+
+    pub fn drain(&self) -> Vec<IntentMessage> {
+        match self.intent_inbox.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn drain_graph_nodes(&self) -> Vec<GraphNodeMessage> {
+        match self.graph_inbox.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inject_for_test(&self, msg: IntentMessage) {
+        if let Ok(mut queue) = self.intent_inbox.lock() {
+            queue.push_back(msg);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inject_graph_node_for_test(&self, msg: GraphNodeMessage) {
+        if let Ok(mut queue) = self.graph_inbox.lock() {
+            queue.push_back(msg);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn published_graph_nodes_for_test(&self) -> Vec<GraphNodeMessage> {
+        self.published_graph_log
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DECAY_30S_NS: u64 = 30_000_000_000;
+
+    #[test]
+    fn test_empty_map_has_no_entries() {
+        let map = PheromoneMap::new(DECAY_30S_NS);
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+        assert_eq!(map.get((0, 0, 0)), None);
+    }
+
+    #[test]
+    fn test_insert_claims_cell() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        let updated = map.merge((3, 4, 5), PheromoneEntry::new(100, 1));
+        assert!(updated);
+        let got = map.get((3, 4, 5)).expect("entry present");
+        assert_eq!(got.drone_id, 1);
+        assert_eq!(got.timestamp, 100);
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn test_lww_newer_timestamp_wins() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        let updated = map.merge((0, 0, 0), PheromoneEntry::new(200, 2));
+        assert!(updated);
+        let got = map.get((0, 0, 0)).expect("entry present");
+        assert_eq!(got.timestamp, 200);
+        assert_eq!(got.drone_id, 2);
+    }
+
+    #[test]
+    fn test_lww_older_timestamp_loses() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(200, 2));
+        let updated = map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        assert!(!updated);
+        let got = map.get((0, 0, 0)).expect("entry present");
+        assert_eq!(got.timestamp, 200);
+        assert_eq!(got.drone_id, 2);
+    }
+
+    #[test]
+    fn test_lww_equal_timestamp_higher_drone_id_wins() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        let updated = map.merge((0, 0, 0), PheromoneEntry::new(100, 2));
+        assert!(updated);
+        let got = map.get((0, 0, 0)).expect("entry present");
+        assert_eq!(got.drone_id, 2);
+        assert_eq!(got.timestamp, 100);
+    }
+
+    #[test]
+    fn test_lww_equal_timestamp_lower_drone_id_loses() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(100, 2));
+        let updated = map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        assert!(!updated);
+        let got = map.get((0, 0, 0)).expect("entry present");
+        assert_eq!(got.drone_id, 2);
+    }
+
+    #[test]
+    fn test_merge_idempotent() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        let second = map.merge((0, 0, 0), PheromoneEntry::new(100, 1));
+        assert!(!second);
+        assert_eq!(map.len(), 1);
+        let got = map.get((0, 0, 0)).expect("entry present");
+        assert_eq!(got.drone_id, 1);
+        assert_eq!(got.timestamp, 100);
+    }
+
+    #[test]
+    fn test_sweep_removes_stale_entries() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((1, 0, 0), PheromoneEntry::new(100, 1));
+        map.merge((2, 0, 0), PheromoneEntry::new(DECAY_30S_NS, 1));
+        let now = 100u64.saturating_add(DECAY_30S_NS).saturating_add(1);
+        let removed = map.sweep_expired(now);
+        assert_eq!(removed, 1);
+        assert_eq!(map.get((1, 0, 0)), None);
+        assert!(map.get((2, 0, 0)).is_some());
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn test_sweep_preserves_fresh_entries() {
+        let mut map = PheromoneMap::new(DECAY_30S_NS);
+        map.merge((0, 0, 0), PheromoneEntry::new(1_000_000_000, 1));
+        let removed = map.sweep_expired(2_000_000_000);
+        assert_eq!(removed, 0);
+        assert!(map.get((0, 0, 0)).is_some());
+    }
+
+    #[test]
+    fn test_intent_encode_decode_round_trip() {
+        let msg = IntentMessage {
+            drone_id: 7,
+            x: 1.5,
+            y: -2.25,
+            z: 0.5,
+            timestamp: 1_234_567_890,
+        };
+        let bytes = msg.encode();
+        assert_eq!(bytes.len(), INTENT_WIRE_LEN);
+        assert_eq!(INTENT_WIRE_LEN, 24);
+        let decoded = IntentMessage::decode(&bytes).expect("round-trip decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn test_intent_decode_rejects_wrong_length() {
+        assert!(IntentMessage::decode(&[0u8; 23]).is_none());
+        assert!(IntentMessage::decode(&[0u8; 25]).is_none());
+        assert!(IntentMessage::decode(&[]).is_none());
+    }
+
+    #[test]
+    fn test_intent_wire_format_is_little_endian() {
+        let msg = IntentMessage {
+            drone_id: 0x0403_0201,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 0x0807_0605_0403_0201,
+        };
+        let bytes = msg.encode();
+        assert_eq!(&bytes[0..4], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&bytes[4..8], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &2.0f32.to_le_bytes());
+        assert_eq!(&bytes[12..16], &3.0f32.to_le_bytes());
+        assert_eq!(
+            &bytes[16..24],
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        );
+    }
+
+    #[test]
+    fn test_filter_incoming_accepts_peer() {
+        let peer = IntentMessage {
+            drone_id: 7,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 100,
+        };
+        let bytes = peer.encode();
+        let got = filter_incoming(&bytes, 1).expect("peer must pass the filter");
+        assert_eq!(got, peer);
+    }
+
+    #[test]
+    fn test_filter_incoming_rejects_self() {
+        let self_echo = IntentMessage {
+            drone_id: 5,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1,
+        };
+        let bytes = self_echo.encode();
+        assert!(filter_incoming(&bytes, 5).is_none());
+    }
+
+    #[test]
+    fn test_filter_incoming_rejects_malformed() {
+        assert!(filter_incoming(&[0u8; 23], 1).is_none());
+        assert!(filter_incoming(&[0u8; 25], 1).is_none());
+        assert!(filter_incoming(&[], 1).is_none());
+    }
+
+    #[test]
+    fn test_graph_node_encode_decode_round_trip() {
+        let msg = GraphNodeMessage {
+            drone_id: 7,
+            peer_node_id: 12_345,
+            x: 1.5,
+            y: -2.25,
+            z: 0.5,
+            timestamp: 1_234_567_890,
+        };
+        let bytes = msg.encode();
+        assert_eq!(bytes.len(), GRAPH_NODE_WIRE_LEN);
+        assert_eq!(GraphNodeMessage::decode(&bytes), Some(msg));
+    }
+
+    #[test]
+    fn test_graph_node_decode_rejects_wrong_length() {
+        assert!(GraphNodeMessage::decode(&[0u8; 27]).is_none());
+        assert!(GraphNodeMessage::decode(&[0u8; 29]).is_none());
+        assert!(GraphNodeMessage::decode(&[]).is_none());
+    }
+
+    #[test]
+    fn test_graph_node_wire_format_is_little_endian() {
+        let msg = GraphNodeMessage {
+            drone_id: 0x0403_0201,
+            peer_node_id: 0x0807_0605,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 0x100F_0E0D_0C0B_0A09,
+        };
+        let bytes = msg.encode();
+        assert_eq!(&bytes[0..4], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&bytes[4..8], &[0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&bytes[8..12], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[12..16], &2.0f32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &3.0f32.to_le_bytes());
+        assert_eq!(
+            &bytes[20..28],
+            &[0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10]
+        );
+    }
+
+    #[test]
+    fn test_filter_incoming_graph_accepts_peer() {
+        let peer = GraphNodeMessage {
+            drone_id: 7,
+            peer_node_id: 1,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 100,
+        };
+        assert_eq!(
+            filter_incoming_graph(&peer.encode(), 1),
+            Some(peer),
+            "peer must pass"
+        );
+    }
+
+    #[test]
+    fn test_filter_incoming_graph_rejects_self() {
+        let self_echo = GraphNodeMessage {
+            drone_id: 5,
+            peer_node_id: 99,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1,
+        };
+        assert!(filter_incoming_graph(&self_echo.encode(), 5).is_none());
+    }
+
+    #[test]
+    fn test_filter_incoming_graph_rejects_malformed() {
+        assert!(filter_incoming_graph(&[0u8; 27], 1).is_none());
+        assert!(filter_incoming_graph(&[0u8; 29], 1).is_none());
+        assert!(filter_incoming_graph(&[], 1).is_none());
+    }
+
+    fn make_graph_msg(
+        drone_id: DroneId,
+        id: u32,
+        pos: [f32; 3],
+        ts: Timestamp,
+    ) -> GraphNodeMessage {
+        GraphNodeMessage {
+            drone_id,
+            peer_node_id: id,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            timestamp: ts,
+        }
+    }
+
+    #[test]
+    fn test_peer_graph_nodes_empty_at_init() {
+        let store = PeerGraphNodes::new();
+        assert_eq!(store.len(), 0);
+        assert!(store.is_empty());
+        assert!(store.get((1, 1)).is_none());
+    }
+
+    #[test]
+    fn test_peer_graph_nodes_merge_by_identity_key() {
+        let mut store = PeerGraphNodes::new();
+        let msg = make_graph_msg(2, 17, [1.0, 2.0, 3.0], 100);
+        assert!(store.merge(&msg), "first insert returns true");
+        assert_eq!(store.len(), 1);
+        let rec = store.get((2, 17)).expect("entry present");
+        assert_eq!(rec.position, [1.0, 2.0, 3.0]);
+        assert_eq!(rec.timestamp, 100);
+    }
+
+    #[test]
+    fn test_peer_graph_nodes_duplicate_identity_is_noop() {
+        let mut store = PeerGraphNodes::new();
+        store.merge(&make_graph_msg(2, 17, [1.0, 2.0, 3.0], 100));
+        let rewrite = make_graph_msg(2, 17, [99.0, 99.0, 99.0], 500);
+        assert!(!store.merge(&rewrite), "duplicate returns false");
+        let rec = store.get((2, 17)).unwrap();
+        assert_eq!(rec.position, [1.0, 2.0, 3.0], "first-write-wins");
+        assert_eq!(rec.timestamp, 100);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn test_peer_graph_nodes_distinct_peers_same_position_both_stored() {
+        let mut store = PeerGraphNodes::new();
+        store.merge(&make_graph_msg(2, 17, [5.0, 0.0, 0.0], 100));
+        store.merge(&make_graph_msg(3, 42, [5.0, 0.0, 0.0], 200));
+        assert_eq!(store.len(), 2);
+        assert!(store.get((2, 17)).is_some());
+        assert!(store.get((3, 42)).is_some());
+    }
+
+    #[test]
+    fn test_peer_graph_nodes_len_counts_all_peers() {
+        let mut store = PeerGraphNodes::new();
+        store.merge(&make_graph_msg(2, 1, [0.0, 0.0, 0.0], 1));
+        store.merge(&make_graph_msg(2, 2, [1.0, 0.0, 0.0], 2));
+        store.merge(&make_graph_msg(3, 1, [2.0, 0.0, 0.0], 3));
+        store.merge(&make_graph_msg(4, 1, [3.0, 0.0, 0.0], 4));
+        assert_eq!(store.len(), 4);
+    }
+
+    #[test]
+    fn test_swarm_state_test_hooks_record_publish_without_session() {
+        let state = SwarmState::new_for_test(1);
+        let msg = make_graph_msg(1, 7, [1.0, 2.0, 3.0], 100);
+        state
+            .publish_graph_node(&msg)
+            .expect("publish on hermetic state must be Ok");
+        let log = state.published_graph_nodes_for_test();
+        assert_eq!(log, vec![msg]);
+    }
+
+    #[test]
+    fn test_swarm_state_inject_graph_and_drain_round_trip() {
+        let state = SwarmState::new_for_test(1);
+        let a = make_graph_msg(2, 1, [0.0, 0.0, 0.0], 10);
+        let b = make_graph_msg(3, 1, [1.0, 0.0, 0.0], 20);
+        state.inject_graph_node_for_test(a);
+        state.inject_graph_node_for_test(b);
+        let drained = state.drain_graph_nodes();
+        assert_eq!(drained.len(), 2);
+        assert!(drained.contains(&a));
+        assert!(drained.contains(&b));
+        assert!(state.drain_graph_nodes().is_empty(), "second drain empty");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_swarm_cross_session_intent_exchange() {
+        use std::time::{Duration, Instant};
+
+        let drone_a = SwarmState::new(1).expect("drone A session must open");
+        let drone_b = SwarmState::new(2).expect("drone B session must open");
+
+        std::thread::sleep(Duration::from_millis(500));
+
+        let msg_a_to_b = IntentMessage {
+            drone_id: 1,
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+            timestamp: 111,
+        };
+        let msg_b_to_a = IntentMessage {
+            drone_id: 2,
+            x: -10.0,
+            y: -20.0,
+            z: -30.0,
+            timestamp: 222,
+        };
+        drone_a.publish(&msg_a_to_b).expect("A publish");
+        drone_b.publish(&msg_b_to_a).expect("B publish");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received_by_a: Vec<IntentMessage> = Vec::new();
+        let mut received_by_b: Vec<IntentMessage> = Vec::new();
+        while Instant::now() < deadline {
+            received_by_a.extend(drone_a.drain());
+            received_by_b.extend(drone_b.drain());
+            if !received_by_a.is_empty() && !received_by_b.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            received_by_a.contains(&msg_b_to_a),
+            "drone A must receive B's intent; got {:?}",
+            received_by_a
+        );
+        assert!(
+            received_by_b.contains(&msg_a_to_b),
+            "drone B must receive A's intent; got {:?}",
+            received_by_b
+        );
+        assert!(
+            !received_by_a.iter().any(|m| m.drone_id == 1),
+            "own-drone filter failed on A: {:?}",
+            received_by_a
+        );
+        assert!(
+            !received_by_b.iter().any(|m| m.drone_id == 2),
+            "own-drone filter failed on B: {:?}",
+            received_by_b
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_swarm_cross_session_graph_exchange() {
+        use std::time::{Duration, Instant};
+
+        let drone_a = SwarmState::new(1).expect("drone A session must open");
+        let drone_b = SwarmState::new(2).expect("drone B session must open");
+        std::thread::sleep(Duration::from_millis(500));
+
+        let a_node = GraphNodeMessage {
+            drone_id: 1,
+            peer_node_id: 10,
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1_000,
+        };
+        let b_node = GraphNodeMessage {
+            drone_id: 2,
+            peer_node_id: 20,
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1_000 + 1,
+        };
+        drone_a.publish_graph_node(&a_node).expect("A publish");
+        drone_b.publish_graph_node(&b_node).expect("B publish");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received_by_a: Vec<GraphNodeMessage> = Vec::new();
+        let mut received_by_b: Vec<GraphNodeMessage> = Vec::new();
+        while Instant::now() < deadline {
+            received_by_a.extend(drone_a.drain_graph_nodes());
+            received_by_b.extend(drone_b.drain_graph_nodes());
+            if !received_by_a.is_empty() && !received_by_b.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            received_by_a.contains(&b_node),
+            "drone A must receive B's graph-node at (5,0,0); got {:?}",
+            received_by_a
+        );
+        assert!(
+            received_by_b.contains(&a_node),
+            "drone B must receive A's graph-node at (5,0,0); got {:?}",
+            received_by_b
+        );
+        assert!(
+            !received_by_a.iter().any(|m| m.drone_id == 1),
+            "own-drone graph filter failed on A: {:?}",
+            received_by_a
+        );
+        assert!(
+            !received_by_b.iter().any(|m| m.drone_id == 2),
+            "own-drone graph filter failed on B: {:?}",
+            received_by_b
+        );
+
+        let mut peers_a = PeerGraphNodes::new();
+        for m in &received_by_a {
+            peers_a.merge(m);
+        }
+        assert!(peers_a.get((2, 20)).is_some());
+
+        let mut peers_b = PeerGraphNodes::new();
+        for m in &received_by_b {
+            peers_b.merge(m);
+        }
+        assert!(peers_b.get((1, 10)).is_some());
+    }
+}

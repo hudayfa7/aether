@@ -17,9 +17,10 @@
 int32_t aether_plan_next_target(const float *odom,
                                 const float *cloud_xyz,
                                 uintptr_t cloud_count,
+                                uint64_t timestamp_nanos,
                                 float *target_out);
 
-int32_t aether_planner_init(void);
+int32_t aether_planner_init(uint32_t drone_id, float swarm_penalty, float pheromone_decay_sec);
 
 void aether_planner_shutdown(void);
 

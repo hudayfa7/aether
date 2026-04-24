@@ -4,8 +4,18 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::OnceLock;
 
 use crate::voxel_grid::{VoxelGrid, FREE, UNKNOWN};
+
+fn debug_graph_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AETHER_DEBUG_GRAPH")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
+}
 
 pub type NodeId = u32;
 
@@ -114,8 +124,26 @@ impl TopologicalGraph {
     }
 
     pub fn insert_node_if_needed(&mut self, pos: [f32; 3], grid: &VoxelGrid) -> Option<NodeId> {
-        let (ix, iy, iz) = grid.world_to_grid(pos[0], pos[1], pos[2])?;
-        if grid.get_voxel(ix, iy, iz) != FREE {
+        let w2g = grid.world_to_grid(pos[0], pos[1], pos[2]);
+        let existing_count = self.positions.len();
+        let debug = debug_graph_enabled();
+        let Some((ix, iy, iz)) = w2g else {
+            if debug {
+                eprintln!(
+                    "[AETHER/graph] insert_node_if_needed: pos=({:.3},{:.3},{:.3}) w2g=None decision=out-of-bounds existing={}",
+                    pos[0], pos[1], pos[2], existing_count
+                );
+            }
+            return None;
+        };
+        let state = grid.get_voxel(ix, iy, iz);
+        if state != FREE {
+            if debug {
+                eprintln!(
+                    "[AETHER/graph] insert_node_if_needed: pos=({:.3},{:.3},{:.3}) w2g=({},{},{}) voxel={} decision=not-free existing={}",
+                    pos[0], pos[1], pos[2], ix, iy, iz, state, existing_count
+                );
+            }
             return None;
         }
 
@@ -125,7 +153,19 @@ impl TopologicalGraph {
             .values()
             .any(|existing| probe.distance(*existing) <= self.node_spacing);
         if too_close {
+            if debug {
+                eprintln!(
+                    "[AETHER/graph] insert_node_if_needed: pos=({:.3},{:.3},{:.3}) w2g=({},{},{}) voxel=FREE decision=too-close existing={}",
+                    pos[0], pos[1], pos[2], ix, iy, iz, existing_count
+                );
+            }
             return None;
+        }
+        if debug {
+            eprintln!(
+                "[AETHER/graph] insert_node_if_needed: pos=({:.3},{:.3},{:.3}) w2g=({},{},{}) voxel=FREE decision=INSERTING existing={}",
+                pos[0], pos[1], pos[2], ix, iy, iz, existing_count
+            );
         }
 
         let neighbors: Vec<(NodeId, f32)> = self
