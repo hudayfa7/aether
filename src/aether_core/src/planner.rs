@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Mutex;
 
 use crate::cuda_bridge;
@@ -35,6 +36,10 @@ struct PlannerConfig {
     edge_max_length: f32,
     swarm_penalty: f32,
     pheromone_decay_sec: f32,
+    world_memory: bool,
+    gain_band: Option<(f32, f32)>,
+    flight_band: Option<(f32, f32)>,
+    gain_band_margin_z: f32,
 }
 
 impl Default for PlannerConfig {
@@ -50,6 +55,10 @@ impl Default for PlannerConfig {
             edge_max_length: 15.0,
             swarm_penalty: 0.5,
             pheromone_decay_sec: 30.0,
+            world_memory: true,
+            gain_band: None,
+            flight_band: None,
+            gain_band_margin_z: 0.0,
         }
     }
 }
@@ -76,7 +85,181 @@ struct PlannerState {
 
 static PLANNER_STATE: Mutex<Option<PlannerState>> = Mutex::new(None);
 
-pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> i32 {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BandFields {
+    gain_band: Option<(f32, f32)>,
+    flight_band: Option<(f32, f32)>,
+    gain_band_margin_z: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BandWarning {
+    MarginAboveTwo { margin: f32 },
+    GainBandBelowGround { gain_hi: f32 },
+    GainBandTallerThanWindow { height: f32, window: f32 },
+    GainBandOutsideInitialWindow { gain_lo: f32, gain_hi: f32 },
+}
+
+impl fmt::Display for BandWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BandWarning::MarginAboveTwo { margin } => write!(
+                f,
+                "gain_band_margin_z={margin} exceeds 2.0 m — the gain band reaches \
+                 far beyond the sensor's carve reach; an in-band overhead UNKNOWN \
+                 slab can pin the low-gain streak at 0"
+            ),
+            BandWarning::GainBandBelowGround { gain_hi } => write!(
+                f,
+                "derived gain band tops out below ground (hi={gain_hi} < 0.0 ENU) — \
+                 nothing above ground can mint gain"
+            ),
+            BandWarning::GainBandTallerThanWindow { height, window } => write!(
+                f,
+                "derived gain band is {height} m tall, exceeding the {window} m grid \
+                 z-window — the window clips the band wherever it goes"
+            ),
+            BandWarning::GainBandOutsideInitialWindow { gain_lo, gain_hi } => write!(
+                f,
+                "gain band [{gain_lo},{gain_hi}] does not intersect the initial grid \
+                 z-window — all gains will be 0 until a recenter moves the window \
+                 into the band"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BandReject {
+    UnknownMode(u32),
+    NonFiniteInput {
+        flight_min_z: f32,
+        flight_max_z: f32,
+        margin_z: f32,
+    },
+    DegenerateFlightBand {
+        flight_min_z: f32,
+        flight_max_z: f32,
+    },
+    NegativeMargin(f32),
+}
+
+impl fmt::Display for BandReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BandReject::UnknownMode(mode) => write!(
+                f,
+                "gain_band_mode={mode} is not a recognized mode (0=off, 1=absolute \
+                 ENU z band, 2=reserved) — possible ABI skew — rebuild both packages"
+            ),
+            BandReject::NonFiniteInput {
+                flight_min_z,
+                flight_max_z,
+                margin_z,
+            } => write!(
+                f,
+                "mode-1 band input not finite (flight_band_min_z={flight_min_z}, \
+                 flight_band_max_z={flight_max_z}, gain_band_margin_z={margin_z})"
+            ),
+            BandReject::DegenerateFlightBand {
+                flight_min_z,
+                flight_max_z,
+            } => write!(
+                f,
+                "flight band degenerate or inverted (min={flight_min_z}, \
+                 max={flight_max_z}; max must be strictly greater than min)"
+            ),
+            BandReject::NegativeMargin(margin) => write!(
+                f,
+                "gain_band_margin_z={margin} is negative (zero is legal: gain band \
+                 == flight band)"
+            ),
+        }
+    }
+}
+
+fn validate_and_derive_band(
+    mode: u32,
+    flight_min_z: f32,
+    flight_max_z: f32,
+    margin_z: f32,
+) -> Result<(BandFields, Vec<BandWarning>), BandReject> {
+    match mode {
+        0 => Ok((
+            BandFields {
+                gain_band: None,
+                flight_band: None,
+                gain_band_margin_z: 0.0,
+            },
+            Vec::new(),
+        )),
+        1 => {
+            if !flight_min_z.is_finite() || !flight_max_z.is_finite() || !margin_z.is_finite() {
+                return Err(BandReject::NonFiniteInput {
+                    flight_min_z,
+                    flight_max_z,
+                    margin_z,
+                });
+            }
+            if flight_max_z <= flight_min_z {
+                return Err(BandReject::DegenerateFlightBand {
+                    flight_min_z,
+                    flight_max_z,
+                });
+            }
+            if margin_z < 0.0 {
+                return Err(BandReject::NegativeMargin(margin_z));
+            }
+
+            let gain_lo = flight_min_z - margin_z;
+            let gain_hi = flight_max_z + margin_z;
+
+            let mut warnings = Vec::new();
+            if margin_z > 2.0 {
+                warnings.push(BandWarning::MarginAboveTwo { margin: margin_z });
+            }
+            if gain_hi < 0.0 {
+                warnings.push(BandWarning::GainBandBelowGround { gain_hi });
+            }
+            let window = DEFAULT_DIM_Z as f32 * DEFAULT_RESOLUTION;
+            if gain_hi - gain_lo > window {
+                warnings.push(BandWarning::GainBandTallerThanWindow {
+                    height: gain_hi - gain_lo,
+                    window,
+                });
+            }
+            let init_origin_z = -(DEFAULT_DIM_Z as f32 * DEFAULT_RESOLUTION / 2.0);
+            if cuda_bridge::band_window_intersection_is_empty(
+                Some((gain_lo, gain_hi)),
+                init_origin_z,
+                DEFAULT_RESOLUTION,
+                DEFAULT_DIM_Z,
+            ) {
+                warnings.push(BandWarning::GainBandOutsideInitialWindow { gain_lo, gain_hi });
+            }
+
+            Ok((
+                BandFields {
+                    gain_band: Some((gain_lo, gain_hi)),
+                    flight_band: Some((flight_min_z, flight_max_z)),
+                    gain_band_margin_z: margin_z,
+                },
+                warnings,
+            ))
+        }
+        unknown => Err(BandReject::UnknownMode(unknown)),
+    }
+}
+
+pub fn init_with_band(
+    drone_id: DroneId,
+    swarm_penalty: f32,
+    pheromone_decay_sec: f32,
+    gain_band_mode: u32,
+    flight_band_min_z: f32,
+    flight_band_max_z: f32,
+    gain_band_margin_z: f32,
+) -> i32 {
     if !swarm_penalty.is_finite() || !(0.0..=1.0).contains(&swarm_penalty) {
         eprintln!(
             "[AETHER] init refused: swarm_penalty={swarm_penalty} outside [0.0, 1.0] or non-finite"
@@ -89,6 +272,19 @@ pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> 
         );
         return -1;
     }
+
+    let (band_fields, band_warnings) = match validate_and_derive_band(
+        gain_band_mode,
+        flight_band_min_z,
+        flight_band_max_z,
+        gain_band_margin_z,
+    ) {
+        Ok(ok) => ok,
+        Err(reject) => {
+            eprintln!("[AETHER] init refused: {reject}");
+            return -1;
+        }
+    };
 
     let mut state = PLANNER_STATE.lock().unwrap();
 
@@ -106,8 +302,16 @@ pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> 
     let config = PlannerConfig {
         swarm_penalty,
         pheromone_decay_sec,
+        gain_band: band_fields.gain_band,
+        flight_band: band_fields.flight_band,
+        gain_band_margin_z: band_fields.gain_band_margin_z,
         ..PlannerConfig::default()
     };
+
+    if config.world_memory {
+        grid.enable_world_memory();
+    }
+
     let graph = TopologicalGraph::new(config.node_spacing, config.edge_max_length);
 
     let decay_nanos = (config.pheromone_decay_sec as f64 * 1.0e9) as u64;
@@ -157,7 +361,33 @@ pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> 
         swarm_penalty,
         pheromone_decay_sec
     );
+    {
+        let cfg = &state.as_ref().expect("state installed above").config;
+        match (cfg.flight_band, cfg.gain_band) {
+            (Some((flight_lo, flight_hi)), Some((gain_lo, gain_hi))) => eprintln!(
+                "[AETHER] ALT BAND ENU flight=[{:.1},{:.1}] gain=[{:.1},{:.1}] (margin {:.1})",
+                flight_lo, flight_hi, gain_lo, gain_hi, cfg.gain_band_margin_z
+            ),
+            _ => eprintln!("[AETHER] gain band DISABLED (legacy 3D gain)"),
+        }
+    }
+    for warning in &band_warnings {
+        eprintln!("[AETHER] WARN: {warning}");
+    }
     0
+}
+
+#[cfg(test)]
+pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> i32 {
+    init_with_band(
+        drone_id,
+        swarm_penalty,
+        pheromone_decay_sec,
+        0,
+        0.0,
+        0.0,
+        0.0,
+    )
 }
 
 pub fn shutdown() {
@@ -205,6 +435,23 @@ pub fn compute_target(
     if state.grid.needs_recenter(x, y, z, RECENTER_MARGIN) {
         state.grid.recenter(x, y, z);
         eprintln!("[AETHER] Grid recentered on ({:.2}, {:.2}, {:.2})", x, y, z);
+        if let Some((band_lo, band_hi)) = state.config.gain_band {
+            let (_, _, origin_z) = state.grid.origin();
+            let (_, _, dim_z) = state.grid.dims();
+            if cuda_bridge::band_window_intersection_is_empty(
+                Some((band_lo, band_hi)),
+                origin_z,
+                state.grid.resolution(),
+                dim_z,
+            ) {
+                eprintln!(
+                    "[AETHER] WARN: gain band [{:.1},{:.1}] no longer intersects \
+                     the grid z-window after recenter — all gains will be 0 until \
+                     the window re-enters the band",
+                    band_lo, band_hi
+                );
+            }
+        }
     }
 
     state.grid.insert_cloud(cloud, &[x, y, z]);
@@ -234,14 +481,18 @@ pub fn compute_target(
         return -1;
     }
 
-    let gains =
-        match cuda_bridge::compute_gains(&state.grid, &candidates, state.config.max_ray_length) {
-            Ok(g) => g,
-            Err(err) => {
-                eprintln!("[AETHER] ERROR: CUDA raycast failed with code {}", err);
-                return -1;
-            }
-        };
+    let gains = match cuda_bridge::compute_gains(
+        &state.grid,
+        &candidates,
+        state.config.max_ray_length,
+        state.config.gain_band,
+    ) {
+        Ok(g) => g,
+        Err(err) => {
+            eprintln!("[AETHER] ERROR: CUDA raycast failed with code {}", err);
+            return -1;
+        }
+    };
 
     let (best_idx, best_gain) = select_best_candidate(
         &candidates,
@@ -898,6 +1149,368 @@ mod tests {
                 "60s decay must NOT purge a 31s-old entry"
             );
         }
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_with_band_rejects_unknown_mode() {
+        let _g = test_guard();
+        shutdown();
+        let mut grid_buf = vec![0u8; DEFAULT_DIM_X * DEFAULT_DIM_Y * DEFAULT_DIM_Z];
+        for mode in [2u32, 7, u32::MAX] {
+            assert_eq!(
+                init_with_band(0, 0.5, 30.0, mode, 1.0, 3.5, 1.0),
+                -1,
+                "mode {mode} must be rejected (only 0 and 1 are live; 2 is \
+                 reserved-but-rejected)"
+            );
+            assert!(
+                get_grid_state(&mut grid_buf).is_none(),
+                "planner must remain uninitialized after refused mode {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_init_with_band_mode1_rejects_non_finite_inputs() {
+        let _g = test_guard();
+        shutdown();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                init_with_band(0, 0.5, 30.0, 1, bad, 3.5, 1.0),
+                -1,
+                "flight_band_min_z={bad} must be rejected"
+            );
+            assert_eq!(
+                init_with_band(0, 0.5, 30.0, 1, 1.0, bad, 1.0),
+                -1,
+                "flight_band_max_z={bad} must be rejected"
+            );
+            assert_eq!(
+                init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, bad),
+                -1,
+                "gain_band_margin_z={bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_init_with_band_mode1_rejects_degenerate_band() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 1, 3.5, 3.5, 1.0),
+            -1,
+            "max == min must be rejected (equality is degenerate)"
+        );
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 1, 3.5, 1.0, 1.0),
+            -1,
+            "inverted flight band must be rejected"
+        );
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, 1.0),
+            0,
+            "the demo config (flight [1.0, 3.5], margin 1.0) is the happy path"
+        );
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_with_band_margin_boundary_zero_legal_negative_rejected() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, -0.001),
+            -1,
+            "negative margin must be rejected"
+        );
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, 0.0),
+            0,
+            "zero margin (gain band == flight band) is legal"
+        );
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_with_band_mode0_ignores_garbage_floats() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 0, f32::NAN, f32::NEG_INFINITY, -5.0),
+            0,
+            "mode 0 must ignore non-finite/negative band floats"
+        );
+        shutdown();
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 0, 3.5, 1.0, 0.0),
+            0,
+            "mode 0 must ignore an inverted flight-band pair"
+        );
+        let mut grid_buf = vec![0u8; DEFAULT_DIM_X * DEFAULT_DIM_Y * DEFAULT_DIM_Z];
+        assert!(
+            get_grid_state(&mut grid_buf).is_some(),
+            "planner must be live after a mode-0 init with garbage floats"
+        );
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_with_band_rejection_leaves_prior_state_intact() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, 1.0), 0);
+        let mut grid_buf = vec![0u8; DEFAULT_DIM_X * DEFAULT_DIM_Y * DEFAULT_DIM_Z];
+        let before = get_grid_state(&mut grid_buf).expect("planner just initialized");
+
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 7, 1.0, 3.5, 1.0),
+            -1,
+            "unknown mode on re-init must be rejected"
+        );
+
+        let after = get_grid_state(&mut grid_buf)
+            .expect("planner must survive a rejected re-init untouched");
+        assert_eq!(before.1, after.1, "grid dims must be the originals");
+        assert_eq!(before.0, after.0, "grid origin must be the original");
+        assert_eq!(before.2, after.2, "resolution must be the original");
+        shutdown();
+    }
+
+    #[test]
+    fn test_init_with_band_still_validates_swarm_params() {
+        let _g = test_guard();
+        shutdown();
+        assert_eq!(
+            init_with_band(0, -0.1, 30.0, 0, 0.0, 0.0, 0.0),
+            -1,
+            "negative swarm_penalty must be rejected on the production path"
+        );
+        assert_eq!(
+            init_with_band(0, 0.5, 0.0, 0, 0.0, 0.0, 0.0),
+            -1,
+            "zero pheromone_decay_sec must be rejected on the production path"
+        );
+    }
+
+    #[test]
+    fn test_validate_and_derive_band_arithmetic_and_containment() {
+        let (fields, _) = validate_and_derive_band(1, 1.0, 3.5, 1.0).expect("demo config valid");
+        assert_eq!(fields.gain_band, Some((0.0, 4.5)));
+        assert_eq!(fields.flight_band, Some((1.0, 3.5)));
+        assert_eq!(fields.gain_band_margin_z, 1.0);
+
+        let (fields, _) = validate_and_derive_band(1, 1.0, 3.5, 0.0).expect("zero margin valid");
+        assert_eq!(fields.gain_band, fields.flight_band);
+
+        for &fmin in &[-10.0_f32, -1.0, 0.0, 0.5, 1.0, 2.75] {
+            for &span in &[0.5_f32, 1.0, 2.5, 7.0] {
+                let fmax = fmin + span;
+                let mut prev_lo = f32::INFINITY;
+                let mut prev_hi = f32::NEG_INFINITY;
+                for &margin in &[0.0_f32, 0.25, 1.0, 2.0, 3.0] {
+                    let (f, _) =
+                        validate_and_derive_band(1, fmin, fmax, margin).unwrap_or_else(|e| {
+                            panic!("valid input ({fmin},{fmax},{margin}) rejected: {e:?}")
+                        });
+                    let (gain_lo, gain_hi) = f.gain_band.expect("mode 1 derives a band");
+                    assert!(gain_hi > gain_lo, "gain hi must strictly exceed lo");
+                    assert!(
+                        gain_lo <= fmin && gain_hi >= fmax,
+                        "gain band [{gain_lo},{gain_hi}] must CONTAIN flight \
+                         [{fmin},{fmax}]"
+                    );
+                    assert!(
+                        gain_lo <= prev_lo && gain_hi >= prev_hi,
+                        "widening the margin narrowed the band"
+                    );
+                    prev_lo = gain_lo;
+                    prev_hi = gain_hi;
+                }
+            }
+        }
+
+        let (off, warns) = validate_and_derive_band(0, f32::NAN, f32::NEG_INFINITY, -7.0)
+            .expect("mode 0 always succeeds");
+        assert_eq!(off.gain_band, None);
+        assert_eq!(off.flight_band, None);
+        assert_eq!(off.gain_band_margin_z, 0.0);
+        assert!(warns.is_empty(), "mode 0 must yield zero warnings");
+    }
+
+    #[test]
+    fn test_band_warning_margin_strict_at_two() {
+        let (_, warns_at_2) =
+            validate_and_derive_band(1, 1.0, 3.5, 2.0).expect("margin 2.0 must succeed");
+        assert!(
+            !warns_at_2
+                .iter()
+                .any(|w| matches!(w, BandWarning::MarginAboveTwo { .. })),
+            "margin exactly 2.0 must NOT warn (strict boundary), got {warns_at_2:?}"
+        );
+
+        let (fields, warns_at_2_5) =
+            validate_and_derive_band(1, 1.0, 3.5, 2.5).expect("a WARN must never become −1");
+        assert!(
+            fields.gain_band.is_some(),
+            "margin 2.5 still derives a band (WARN, not rejection)"
+        );
+        assert!(
+            warns_at_2_5
+                .iter()
+                .any(|w| matches!(w, BandWarning::MarginAboveTwo { .. })),
+            "margin 2.5 must yield the margin warning, got {warns_at_2_5:?}"
+        );
+    }
+
+    #[test]
+    fn test_band_warnings_below_ground_and_taller_than_window() {
+        let (_, warns) = validate_and_derive_band(1, -10.0, -5.0, 1.0).expect("valid inputs");
+        assert!(
+            warns
+                .iter()
+                .any(|w| matches!(w, BandWarning::GainBandBelowGround { .. })),
+            "gain band [−11,−4] must carry the below-ground warning, got {warns:?}"
+        );
+        let (_, warns) = validate_and_derive_band(1, -10.0, -0.5, 1.0).expect("valid inputs");
+        assert!(
+            !warns
+                .iter()
+                .any(|w| matches!(w, BandWarning::GainBandBelowGround { .. })),
+            "gain band reaching z >= 0 must NOT warn below-ground (the \
+             predicate is on the GAIN band, not the flight band), got {warns:?}"
+        );
+        let (_, warns) = validate_and_derive_band(1, 0.0, 8.5, 1.0).expect("valid inputs");
+        assert!(
+            warns
+                .iter()
+                .any(|w| matches!(w, BandWarning::GainBandTallerThanWindow { .. })),
+            "10.5 m gain band must carry the taller-than-window warning, got {warns:?}"
+        );
+        let (_, warns) = validate_and_derive_band(1, 1.0, 3.5, 1.0).expect("demo config valid");
+        assert!(
+            warns.is_empty(),
+            "the demo config must yield zero warnings, got {warns:?}"
+        );
+        let (_, warns) = validate_and_derive_band(1, 0.0, 8.0, 1.0).expect("valid inputs");
+        assert!(
+            !warns
+                .iter()
+                .any(|w| matches!(w, BandWarning::GainBandTallerThanWindow { .. })),
+            "height exactly the window must NOT warn (strict boundary), got {warns:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_enabled_band_outside_window_zeroes_all_gains() {
+        let _g = test_guard();
+        if !cuda_available() {
+            return;
+        }
+
+        fn carve_free_bubble() {
+            let mut guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_mut().expect("planner initialized");
+            for iz in 15..=35_i32 {
+                for iy in 40..=60_i32 {
+                    for ix in 40..=60_i32 {
+                        let (dx, dy, dz) = (ix - 50, iy - 50, iz - 25);
+                        if dx * dx + dy * dy + dz * dz <= 100 {
+                            state
+                                .grid
+                                .set_voxel(ix as usize, iy as usize, iz as usize, FREE);
+                        }
+                    }
+                }
+            }
+        }
+
+        let odom = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let empty_cloud: [f32; 0] = [];
+        let mut target = [0.0_f32; 4];
+        let mut gain_buf = vec![0u32; 1000];
+
+        shutdown();
+        assert_eq!(init_with_band(0, 0.5, 30.0, 1, 100.0, 101.0, 0.0), 0);
+        carve_free_bubble();
+        assert_eq!(
+            compute_target(&odom, &empty_cloud, 0, &mut target),
+            0,
+            "the cycle must succeed — all-zero gain is low gain, not failure"
+        );
+        let n_banded = get_gains(&mut gain_buf).expect("planner initialized");
+        assert!(
+            n_banded > 0,
+            "sampler found no candidates — dead fixture; the all-zero \
+             assert below would be vacuous"
+        );
+        assert!(
+            gain_buf[..n_banded].iter().all(|&g| g == 0),
+            "an out-of-window band must zero EVERY gain; a nonzero gain \
+             means the compute_gains call site is not consuming \
+             config.gain_band (got max {:?})",
+            gain_buf[..n_banded].iter().max()
+        );
+
+        shutdown();
+        assert_eq!(init_with_band(0, 0.5, 30.0, 0, 0.0, 0.0, 0.0), 0);
+        carve_free_bubble();
+        assert_eq!(compute_target(&odom, &empty_cloud, 0, &mut target), 0);
+        let n_disabled = get_gains(&mut gain_buf).expect("planner initialized");
+        assert!(
+            n_disabled > 0 && gain_buf[..n_disabled].iter().any(|&g| g > 0),
+            "the disabled twin minted zero gain everywhere — the fixture \
+             cannot discriminate band-on from band-off"
+        );
+
+        shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_mode0_init_paths_produce_identical_gains() {
+        let _g = test_guard();
+        if !cuda_available() {
+            return;
+        }
+
+        let odom = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let cloud = ring_cloud(500, 5.0);
+        let mut target = [0.0_f32; 4];
+
+        shutdown();
+        assert_eq!(init(0, 0.5, 30.0), 0);
+        assert_eq!(compute_target(&odom, &cloud, 0, &mut target), 0);
+        let gains_wrapper = {
+            let guard = PLANNER_STATE.lock().unwrap();
+            guard.as_ref().unwrap().last_gains.clone()
+        };
+
+        shutdown();
+        assert_eq!(
+            init_with_band(0, 0.5, 30.0, 0, f32::NAN, f32::INFINITY, -1.0),
+            0
+        );
+        assert_eq!(compute_target(&odom, &cloud, 0, &mut target), 0);
+        let gains_direct = {
+            let guard = PLANNER_STATE.lock().unwrap();
+            guard.as_ref().unwrap().last_gains.clone()
+        };
+
+        assert!(
+            !gains_wrapper.is_empty() && gains_wrapper.iter().any(|&g| g > 0),
+            "ring-cloud fixture is degenerate (empty or all-zero gains) — \
+             the equality below would prove nothing"
+        );
+        assert_eq!(
+            gains_wrapper, gains_direct,
+            "wrapper-init and mode-0 init_with_band produced different \
+             gains — the ignored floats leaked into the disabled path or \
+             the wrapper drifted from the body"
+        );
+
         shutdown();
     }
 
@@ -1840,5 +2453,100 @@ mod tests {
             assert!(state.global_target.is_none());
         }
         assert!(state.low_gain_streak >= 6);
+    }
+
+    #[test]
+    fn test_init_enables_world_memory_by_default() {
+        let _g = test_guard();
+        shutdown();
+        assert!(
+            PlannerConfig::default().world_memory,
+            "PlannerConfig::default().world_memory flipped to false — the \
+             treadmill fix silently became opt-in (Q2/D-1 violation)"
+        );
+        assert_eq!(init(0, 0.5, 30.0), 0);
+        {
+            let guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_ref().expect("init just succeeded");
+            assert!(
+                state.grid.world_memory().is_some(),
+                "init did not enable world memory on the grid despite \
+                 config.world_memory == true — the config is unwired"
+            );
+        }
+        shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn test_planning_cycle_under_budget_with_forced_recenter() {
+        let _g = test_guard();
+        if !cuda_available() {
+            return;
+        }
+
+        let time_recenter = |shift_voxels: f32| {
+            let mut g = VoxelGrid::new(100, 100, 50, 0.2);
+            g.enable_world_memory();
+            for iz in 0..50 {
+                for iy in 0..100 {
+                    for ix in 0..100 {
+                        g.set_voxel(ix, iy, iz, FREE);
+                    }
+                }
+            }
+            let t0 = std::time::Instant::now();
+            g.recenter(10.0 + shift_voxels * 0.2, 10.0, 5.0);
+            t0.elapsed()
+        };
+        let worst = time_recenter(99.0);
+        let typical = time_recenter(35.0);
+        eprintln!(
+            "[AETHER] EX3b recenter timings (dev, all-FREE 100x100x50, memory ON): \
+             worst-overlap shift=99: {:.3} ms; shift=35: {:.3} ms",
+            worst.as_secs_f64() * 1e3,
+            typical.as_secs_f64() * 1e3,
+        );
+
+        shutdown();
+        assert_eq!(init(0, 0.5, 30.0), 0);
+
+        let cloud = ring_cloud(1000, 6.0);
+        let mut target = [0.0_f32; 4];
+
+        let odom_center = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let _ = compute_target(&odom_center, &cloud, 0, &mut target);
+        let _ = compute_target(&odom_center, &cloud, 0, &mut target);
+
+        let odom_edge = [7.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let start = std::time::Instant::now();
+        let result = compute_target(&odom_edge, &cloud, 0, &mut target);
+        let elapsed = start.elapsed();
+
+        assert_eq!(result, 0, "timed cycle with forced recenter should succeed");
+        {
+            let guard = PLANNER_STATE.lock().unwrap();
+            let state = guard.as_ref().expect("planner is initialized");
+            let (ox, _, _) = state.grid.origin();
+            assert!(
+                (ox - (-10.0)).abs() > 1e-3,
+                "grid origin unchanged — no recenter fired inside the timed \
+                 cycle; the perf gate measured nothing"
+            );
+        }
+        assert!(
+            elapsed.as_millis() < 50,
+            "planning cycle with in-cycle recenter took {}ms, over the 50ms \
+             Jetson budget",
+            elapsed.as_millis()
+        );
+        eprintln!(
+            "[AETHER] test_planning_cycle_under_budget_with_forced_recenter: \
+             {}ms ({} us)",
+            elapsed.as_millis(),
+            elapsed.as_micros()
+        );
+
+        shutdown();
     }
 }

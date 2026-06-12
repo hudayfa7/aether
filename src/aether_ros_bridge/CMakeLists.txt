@@ -49,6 +49,7 @@ add_custom_command(
         ${AETHER_CORE_DIR}/src/cuda_bridge.rs
         ${AETHER_CORE_DIR}/src/graph.rs
         ${AETHER_CORE_DIR}/src/swarm.rs
+        ${AETHER_CORE_DIR}/src/world_memory.rs
         ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
         ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml

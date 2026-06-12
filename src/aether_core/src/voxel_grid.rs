@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::world_memory::WorldMemory;
+
 pub const UNKNOWN: u8 = 0;
 pub const FREE: u8 = 1;
 pub const OCCUPIED: u8 = 2;
@@ -13,6 +15,7 @@ pub struct VoxelGrid {
     origin_x: f32,
     origin_y: f32,
     origin_z: f32,
+    memory: Option<WorldMemory>,
 }
 
 impl VoxelGrid {
@@ -26,6 +29,7 @@ impl VoxelGrid {
             origin_x: 0.0,
             origin_y: 0.0,
             origin_z: 0.0,
+            memory: None,
         }
     }
 
@@ -100,6 +104,23 @@ impl VoxelGrid {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    pub fn enable_world_memory(&mut self) {
+        self.memory = Some(WorldMemory::new());
+    }
+
+    pub fn origin_voxel(&self) -> [i32; 3] {
+        [
+            (self.origin_x / self.resolution).round() as i32,
+            (self.origin_y / self.resolution).round() as i32,
+            (self.origin_z / self.resolution).round() as i32,
+        ]
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn world_memory(&self) -> Option<&WorldMemory> {
+        self.memory.as_ref()
     }
 
     fn world_to_grid_signed(&self, wx: f32, wy: f32, wz: f32) -> (isize, isize, isize) {
@@ -339,34 +360,92 @@ impl VoxelGrid {
         let dim_y = self.dim_y as isize;
         let dim_z = self.dim_z as isize;
 
-        let mut new_data = vec![UNKNOWN; self.data.len()];
+        let mut memory = self.memory.take();
 
+        let old_origin_voxel = self.origin_voxel();
+
+        if let Some(mem) = memory.as_mut() {
+            let zero_overlap = shift_x.unsigned_abs() >= self.dim_x
+                || shift_y.unsigned_abs() >= self.dim_y
+                || shift_z.unsigned_abs() >= self.dim_z;
+            if !zero_overlap {
+                for oz in 0..dim_z {
+                    let nz = oz - shift_z;
+                    let z_out = nz < 0 || nz >= dim_z;
+                    for oy in 0..dim_y {
+                        let ny = oy - shift_y;
+                        let zy_out = z_out || ny < 0 || ny >= dim_y;
+                        for ox in 0..dim_x {
+                            let nx = ox - shift_x;
+                            if zy_out || nx < 0 || nx >= dim_x {
+                                let state =
+                                    self.data[self.index(ox as usize, oy as usize, oz as usize)];
+                                if state != UNKNOWN {
+                                    mem.store(
+                                        [
+                                            old_origin_voxel[0] + ox as i32,
+                                            old_origin_voxel[1] + oy as i32,
+                                            old_origin_voxel[2] + oz as i32,
+                                        ],
+                                        state,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_origin_voxel = [
+            old_origin_voxel[0] + shift_x as i32,
+            old_origin_voxel[1] + shift_y as i32,
+            old_origin_voxel[2] + shift_z as i32,
+        ];
+        let mut new_data = vec![UNKNOWN; self.data.len()];
         for nz in 0..dim_z {
             let oz = nz + shift_z;
-            if oz < 0 || oz >= dim_z {
-                continue;
-            }
+            let z_in = oz >= 0 && oz < dim_z;
             for ny in 0..dim_y {
                 let oy = ny + shift_y;
-                if oy < 0 || oy >= dim_y {
-                    continue;
-                }
+                let zy_in = z_in && oy >= 0 && oy < dim_y;
                 for nx in 0..dim_x {
                     let ox = nx + shift_x;
-                    if ox < 0 || ox >= dim_x {
-                        continue;
-                    }
                     let new_idx = self.index(nx as usize, ny as usize, nz as usize);
-                    let old_idx = self.index(ox as usize, oy as usize, oz as usize);
-                    new_data[new_idx] = self.data[old_idx];
+                    if zy_in && ox >= 0 && ox < dim_x {
+                        let old_idx = self.index(ox as usize, oy as usize, oz as usize);
+                        new_data[new_idx] = self.data[old_idx];
+                    } else if let Some(mem) = memory.as_mut() {
+                        new_data[new_idx] = mem.load_hot([
+                            new_origin_voxel[0] + nx as i32,
+                            new_origin_voxel[1] + ny as i32,
+                            new_origin_voxel[2] + nz as i32,
+                        ]);
+                    }
                 }
             }
         }
 
         self.data = new_data;
+        self.memory = memory;
         self.origin_x += shift_x as f32 * self.resolution;
         self.origin_y += shift_y as f32 * self.resolution;
         self.origin_z += shift_z as f32 * self.resolution;
+        self.origin_x = Self::snap_to_lattice(self.origin_x, self.resolution);
+        self.origin_y = Self::snap_to_lattice(self.origin_y, self.resolution);
+        self.origin_z = Self::snap_to_lattice(self.origin_z, self.resolution);
+    }
+
+    fn snap_to_lattice(origin: f32, resolution: f32) -> f32 {
+        let snapped = (origin / resolution).round() * resolution;
+        debug_assert!(
+            (snapped - origin).abs() <= resolution * 0.5 + f32::EPSILON,
+            "recenter origin snap correction {} exceeds res/2 ({}) — \
+             accumulated drift would re-anchor to the wrong lattice point",
+            (snapped - origin).abs(),
+            resolution * 0.5,
+        );
+        snapped
     }
 }
 
@@ -687,6 +766,53 @@ mod tests {
     }
 
     #[test]
+    fn test_recenter_chain_keeps_origin_on_voxel_lattice() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+
+        let (mx, my, mz) = grid.grid_to_world(50, 50, 25);
+        grid.set_voxel(50, 50, 25, OCCUPIED);
+
+        const CHAIN: [i32; 21] = [
+            -5, 3, 13, -5, 7, -3, -7, -5, -3, 5, -5, 13, -3, -7, -9, 9, 9, 7, -7, 5, -7,
+        ];
+        let mut k_cum: i32 = 0;
+        for step in CHAIN {
+            k_cum += step;
+            let cz = 5.0_f32 + (k_cum as f32) * 0.2_f32;
+            grid.recenter(10.0, 10.0, cz);
+        }
+        assert_eq!(k_cum, 5, "chain net shift drifted from the documented K");
+
+        let (ox, oy, oz) = grid.origin();
+        assert_eq!(
+            oz.to_bits(),
+            (5.0_f32 * 0.2_f32).to_bits(),
+            "origin_z drifted off the voxel lattice after the recenter chain \
+             ({oz:?} != {:?}) — the A6 origin snap in recenter regressed",
+            5.0_f32 * 0.2_f32,
+        );
+        assert_eq!(
+            ox.to_bits(),
+            0.0_f32.to_bits(),
+            "origin_x moved on a z-only chain"
+        );
+        assert_eq!(
+            oy.to_bits(),
+            0.0_f32.to_bits(),
+            "origin_y moved on a z-only chain"
+        );
+
+        let (gx, gy, gz) = grid
+            .world_to_grid(mx, my, mz)
+            .expect("marked voxel left the window — chain/window mismatch");
+        assert_eq!(
+            grid.get_voxel(gx, gy, gz),
+            OCCUPIED,
+            "marked voxel no longer OCCUPIED at its original world position",
+        );
+    }
+
+    #[test]
     fn test_needs_recenter() {
         let grid = VoxelGrid::new(10, 10, 5, 0.2);
 
@@ -732,5 +858,460 @@ mod tests {
         let mut g2 = VoxelGrid::new(10, 10, 5, 0.2);
         g2.set_voxel(2, 2, 0, OCCUPIED);
         assert!(g2.line_of_sight([0.5, 0.5, 0.1], [0.5, 0.5, 0.1]));
+    }
+
+    fn mem_grid() -> VoxelGrid {
+        let mut g = VoxelGrid::new(100, 100, 50, 0.2);
+        g.enable_world_memory();
+        g
+    }
+
+    fn scroll_away_and_back_x(grid: &mut VoxelGrid) {
+        grid.recenter(22.0, 10.0, 5.0);
+        grid.recenter(34.0, 10.0, 5.0);
+        grid.recenter(22.0, 10.0, 5.0);
+        grid.recenter(10.0, 10.0, 5.0);
+    }
+
+    fn state_at(grid: &VoxelGrid, w: [f32; 3]) -> u8 {
+        let (ix, iy, iz) = grid
+            .world_to_grid(w[0], w[1], w[2])
+            .expect("world coordinate must be inside the window");
+        grid.get_voxel(ix, iy, iz)
+    }
+
+    #[test]
+    fn test_recenter_roundtrip_restores_scrolled_out_state() {
+        let mut grid = mem_grid();
+        let sensor = [5.1_f32, 10.1, 5.1];
+        let cloud = [7.1_f32, 10.1, 5.1];
+        grid.insert_cloud(&cloud, &sensor);
+
+        let ray_worlds: Vec<[f32; 3]> = (25..35)
+            .map(|ix| {
+                let (x, y, z) = grid.grid_to_world(ix, 50, 25);
+                [x, y, z]
+            })
+            .collect();
+        let endpoint = {
+            let (x, y, z) = grid.grid_to_world(35, 50, 25);
+            [x, y, z]
+        };
+        let never_observed = {
+            let (x, y, z) = grid.grid_to_world(15, 15, 5);
+            [x, y, z]
+        };
+        for w in &ray_worlds {
+            assert_eq!(state_at(&grid, *w), FREE);
+        }
+        assert_eq!(state_at(&grid, endpoint), OCCUPIED);
+        assert_eq!(state_at(&grid, never_observed), UNKNOWN);
+
+        scroll_away_and_back_x(&mut grid);
+
+        for w in &ray_worlds {
+            assert_eq!(
+                state_at(&grid, *w),
+                FREE,
+                "ray voxel at world {w:?} not restored FREE after the round \
+                 trip — the recenter treadmill survived"
+            );
+        }
+        assert_eq!(
+            state_at(&grid, endpoint),
+            OCCUPIED,
+            "endpoint not restored OCCUPIED after the round trip"
+        );
+        assert_eq!(
+            state_at(&grid, never_observed),
+            UNKNOWN,
+            "never-observed voxel must stay UNKNOWN"
+        );
+
+        let mut off = VoxelGrid::new(100, 100, 50, 0.2);
+        off.insert_cloud(&cloud, &sensor);
+        scroll_away_and_back_x(&mut off);
+        assert_eq!(
+            state_at(&off, endpoint),
+            UNKNOWN,
+            "memory-None grid unexpectedly restored scrolled-out state — \
+             the legacy path forked"
+        );
+        assert_eq!(state_at(&off, ray_worlds[0]), UNKNOWN);
+    }
+
+    #[test]
+    fn test_recenter_fill_does_not_invent_observations() {
+        let mut grid = mem_grid();
+        grid.insert_cloud(&[7.1, 10.1, 5.1], &[5.1, 10.1, 5.1]);
+        assert!(
+            grid.data().iter().any(|&v| v != UNKNOWN),
+            "fixture must hold observed content"
+        );
+        grid.recenter(10.0, 22.0, 5.0);
+        grid.recenter(10.0, 34.0, 5.0);
+        assert!(
+            grid.data().iter().all(|&v| v == UNKNOWN),
+            "scrolled-in virgin space must be UNKNOWN — the fill invented \
+             observations (premature-Done direction)"
+        );
+    }
+
+    #[test]
+    fn test_recenter_freshness_wins_through_scroll_cycles() {
+        let mut grid = mem_grid();
+        let w = [5.1_f32, 10.1, 5.1];
+        let (ix, iy, iz) = grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, FREE);
+
+        scroll_away_and_back_x(&mut grid);
+        assert_eq!(
+            state_at(&grid, w),
+            FREE,
+            "first round trip must restore FREE"
+        );
+
+        let (ix, iy, iz) = grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, OCCUPIED);
+        scroll_away_and_back_x(&mut grid);
+        assert_eq!(
+            state_at(&grid, w),
+            OCCUPIED,
+            "freshest observation must win — capture did not refresh the \
+             memory entry (first-write-wins bug)"
+        );
+    }
+
+    #[test]
+    fn test_recenter_in_window_data_authoritative_over_stale_memory() {
+        let mut grid = mem_grid();
+        let w = [5.1_f32, 10.1, 5.1];
+        let gvox = [25, 50, 25];
+        let (ix, iy, iz) = grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, FREE);
+        scroll_away_and_back_x(&mut grid);
+
+        let (ix, iy, iz) = grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, OCCUPIED);
+        assert_eq!(
+            grid.world_memory().unwrap().load(gvox),
+            FREE,
+            "precondition: the memory entry must be stale-FREE"
+        );
+
+        grid.recenter(12.0, 10.0, 5.0);
+        assert_eq!(
+            state_at(&grid, w),
+            OCCUPIED,
+            "overlap copy must win — the fill consulted stale memory for an \
+             in-window cell (whole-window fill regression)"
+        );
+        assert_eq!(
+            grid.world_memory().unwrap().load(gvox),
+            FREE,
+            "a retained (never-departed) cell must not be re-captured"
+        );
+    }
+
+    #[test]
+    fn test_recenter_memory_none_equals_memory_empty() {
+        let build = || {
+            let mut g = VoxelGrid::new(100, 100, 50, 0.2);
+            g.insert_cloud(&[7.1, 10.1, 5.1, 13.1, 10.1, 5.1], &[10.1, 10.1, 5.1]);
+            let (ix, iy, iz) = g.world_to_grid(4.1, 4.1, 2.1).unwrap();
+            g.set_voxel(ix, iy, iz, OCCUPIED);
+            g
+        };
+        let mut g_none = build();
+        let mut g_mem = build();
+        g_mem.enable_world_memory();
+        assert_eq!(
+            g_none.data(),
+            g_mem.data(),
+            "twin fixtures diverged pre-recenter"
+        );
+
+        g_none.recenter(13.0, 11.0, 5.4);
+        g_mem.recenter(13.0, 11.0, 5.4);
+
+        assert_eq!(
+            g_none.data(),
+            g_mem.data(),
+            "memory-None and memory-enabled-but-empty recenters must be \
+             byte-identical — the legacy path forked"
+        );
+        assert_eq!(g_none.origin(), g_mem.origin());
+    }
+
+    #[test]
+    fn test_los_blocked_by_remembered_wall_after_scrollback() {
+        let mut grid = mem_grid();
+        grid.set_voxel(50, 50, 25, OCCUPIED);
+        let a = [8.1_f32, 10.1, 5.1];
+        let b = [12.1_f32, 10.1, 5.1];
+        assert!(
+            !grid.line_of_sight(a, b),
+            "fixture: wall must block pre-scroll"
+        );
+
+        scroll_away_and_back_x(&mut grid);
+
+        assert_eq!(
+            state_at(&grid, [10.1, 10.1, 5.1]),
+            OCCUPIED,
+            "wall must scroll back in as OCCUPIED"
+        );
+        assert!(
+            !grid.line_of_sight(a, b),
+            "LOS passes through a REMEMBERED wall after scroll-back — the \
+             fly-through-known-wall closure regressed (EX3 code returns \
+             true here through re-minted UNKNOWN)"
+        );
+    }
+
+    #[test]
+    fn test_zero_overlap_recenter_captures_nothing() {
+        let mut grid = mem_grid();
+        grid.set_voxel(50, 50, 25, OCCUPIED);
+        grid.set_voxel(25, 50, 25, FREE);
+        assert_eq!(
+            grid.world_memory().unwrap().chunk_count(),
+            0,
+            "precondition: memory starts empty"
+        );
+
+        grid.recenter(30.0, 10.0, 5.0);
+
+        let mem = grid.world_memory().unwrap();
+        assert_eq!(
+            mem.chunk_count(),
+            0,
+            "zero-overlap recenter captured into memory — the Q4 guard is \
+             missing or its predicate is wrong (> vs >=, all-axes vs any-axis)"
+        );
+        assert_eq!(
+            mem.load([50, 50, 25]),
+            UNKNOWN,
+            "spot load: the OCCUPIED cell must NOT have been captured"
+        );
+        assert_eq!(
+            mem.load([25, 50, 25]),
+            UNKNOWN,
+            "spot load: the FREE cell must NOT have been captured"
+        );
+        assert!(
+            grid.data().iter().all(|&v| v == UNKNOWN),
+            "virgin destination window must be all-UNKNOWN (fill finds nothing)"
+        );
+    }
+
+    #[test]
+    fn test_odom_jump_garbage_window_does_not_poison_memory() {
+        let mut grid = mem_grid();
+        let w_occ = [5.1_f32, 10.1, 5.1];
+        let w_free = [5.3_f32, 10.1, 5.1];
+        let (ix, iy, iz) = grid.world_to_grid(w_occ[0], w_occ[1], w_occ[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, OCCUPIED);
+        let (ix, iy, iz) = grid.world_to_grid(w_free[0], w_free[1], w_free[2]).unwrap();
+        grid.set_voxel(ix, iy, iz, FREE);
+        grid.recenter(22.0, 10.0, 5.0);
+        grid.recenter(34.0, 10.0, 5.0);
+        let chunks_real = grid.world_memory().unwrap().chunk_count();
+        assert!(chunks_real > 0, "precondition: real observations captured");
+        assert_eq!(
+            grid.world_memory().unwrap().load([25, 50, 25]),
+            OCCUPIED,
+            "precondition: real memory present"
+        );
+
+        grid.recenter(200.0, 10.0, 5.0);
+        grid.insert_cloud(&[202.1, 10.1, 5.1], &[200.1, 10.1, 5.1]);
+        assert!(
+            grid.data().iter().any(|&v| v != UNKNOWN),
+            "precondition: garbage written in the teleport window"
+        );
+
+        grid.recenter(10.0, 10.0, 5.0);
+
+        let mem = grid.world_memory().unwrap();
+        assert_eq!(
+            mem.load([1010, 50, 25]),
+            UNKNOWN,
+            "garbage endpoint reached memory — the guard failed to skip \
+             capture on a zero-overlap recenter"
+        );
+        assert_eq!(
+            mem.load([1005, 50, 25]),
+            UNKNOWN,
+            "garbage ray cell reached memory"
+        );
+        assert_eq!(
+            mem.chunk_count(),
+            chunks_real,
+            "memory grew across the teleport episode — garbage-keyed cells \
+             were captured"
+        );
+        assert_eq!(
+            state_at(&grid, w_occ),
+            OCCUPIED,
+            "return leg did not restore real memory — the guard must skip \
+             capture ONLY, never fill"
+        );
+        assert_eq!(state_at(&grid, w_free), FREE);
+        assert_eq!(
+            state_at(&grid, [15.1, 15.1, 5.1]),
+            UNKNOWN,
+            "never-observed space must stay UNKNOWN after the restore"
+        );
+    }
+
+    #[test]
+    fn test_partial_overlap_captures_only_departing_complement() {
+        let mut grid = mem_grid();
+        grid.set_voxel(5, 50, 25, OCCUPIED);
+        grid.set_voxel(50, 50, 25, FREE);
+
+        grid.recenter(12.0, 10.0, 5.0);
+
+        let mem = grid.world_memory().unwrap();
+        assert_eq!(
+            mem.load([5, 50, 25]),
+            OCCUPIED,
+            "departed voxel must be captured at its GVox"
+        );
+        assert_eq!(
+            mem.load([50, 50, 25]),
+            UNKNOWN,
+            "retained voxel must NOT be captured — capture iterated the \
+             whole window instead of the departing complement"
+        );
+        assert_eq!(
+            state_at(&grid, [10.1, 10.1, 5.1]),
+            FREE,
+            "retained voxel must survive in-window via the overlap copy"
+        );
+    }
+
+    #[test]
+    fn test_recenter_fill_is_pure_memory_read() {
+        let mut grid = mem_grid();
+        grid.set_voxel(25, 50, 25, FREE);
+        grid.set_voxel(35, 50, 25, OCCUPIED);
+        grid.recenter(22.0, 10.0, 5.0);
+        grid.recenter(34.0, 10.0, 5.0);
+        assert!(
+            grid.data().iter().all(|&v| v == UNKNOWN),
+            "precondition: the return-leg recenters must be pure-fill \
+             (their departing cells all UNKNOWN)"
+        );
+        let before = grid.world_memory().unwrap().snapshot_for_test();
+        assert!(!before.is_empty(), "precondition: memory populated");
+
+        grid.recenter(22.0, 10.0, 5.0);
+        grid.recenter(10.0, 10.0, 5.0);
+
+        assert_eq!(
+            state_at(&grid, [5.1, 10.1, 5.1]),
+            FREE,
+            "sanity: the fill restored the remembered region"
+        );
+        let after = grid.world_memory().unwrap().snapshot_for_test();
+        assert_eq!(
+            before, after,
+            "the fill wrote back to memory — it is not an observation and \
+             must never launder fill artifacts into the store"
+        );
+    }
+
+    #[test]
+    fn test_recenter_roundtrip_idempotent() {
+        let build = || {
+            let mut g = mem_grid();
+            g.insert_cloud(
+                &[7.1, 10.1, 5.1, 10.1, 13.1, 5.1, 10.1, 10.1, 7.1],
+                &[10.1, 10.1, 5.1],
+            );
+            g
+        };
+        let mut once = build();
+        let mut twice = build();
+        let pre: Vec<u8> = once.data().to_vec();
+        assert_eq!(twice.data(), &pre[..], "twin fixtures diverged");
+
+        scroll_away_and_back_x(&mut once);
+        scroll_away_and_back_x(&mut twice);
+        scroll_away_and_back_x(&mut twice);
+
+        assert_eq!(
+            once.data(),
+            &pre[..],
+            "one away-and-back episode corrupted the window"
+        );
+        assert_eq!(
+            twice.data(),
+            &pre[..],
+            "a second identical episode accumulated corruption (key drift / \
+             partial restore)"
+        );
+        assert_eq!(once.origin(), twice.origin());
+        assert_eq!(once.origin(), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn test_recenter_chain_lattice_and_departing_voxel_with_memory() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        grid.enable_world_memory();
+
+        let (sx, sy, sz) = grid.grid_to_world(50, 50, 25);
+        grid.set_voxel(50, 50, 25, OCCUPIED);
+        let (mx, my, mz) = grid.grid_to_world(50, 50, 7);
+        grid.set_voxel(50, 50, 7, FREE);
+
+        const CHAIN: [i32; 21] = [
+            -5, 3, 13, -5, 7, -3, -7, -5, -3, 5, -5, 13, -3, -7, -9, 9, 9, 7, -7, 5, -7,
+        ];
+        let mut k_cum: i32 = 0;
+        for step in CHAIN {
+            k_cum += step;
+            let cz = 5.0_f32 + (k_cum as f32) * 0.2_f32;
+            grid.recenter(10.0, 10.0, cz);
+        }
+        assert_eq!(k_cum, 5, "chain net shift drifted from the documented K");
+
+        let (ox, oy, oz) = grid.origin();
+        assert_eq!(
+            oz.to_bits(),
+            (5.0_f32 * 0.2_f32).to_bits(),
+            "origin_z drifted off the voxel lattice with memory enabled — \
+             capture/fill must not perturb the A6 snap"
+        );
+        assert_eq!(
+            ox.to_bits(),
+            0.0_f32.to_bits(),
+            "origin_x moved on a z-only chain"
+        );
+        assert_eq!(
+            oy.to_bits(),
+            0.0_f32.to_bits(),
+            "origin_y moved on a z-only chain"
+        );
+
+        let (gx, gy, gz) = grid
+            .world_to_grid(sx, sy, sz)
+            .expect("in-window marked voxel left the window — chain/window mismatch");
+        assert_eq!(
+            grid.get_voxel(gx, gy, gz),
+            OCCUPIED,
+            "in-window marked voxel lost its state"
+        );
+        let (gx, gy, gz) = grid
+            .world_to_grid(mx, my, mz)
+            .expect("departing voxel must be back in-window at the chain's end");
+        assert_eq!(
+            grid.get_voxel(gx, gy, gz),
+            FREE,
+            "departing-and-returning voxel lost its state — capture/fill \
+             GVox keys corrupted under the recenter chain"
+        );
     }
 }

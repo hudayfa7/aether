@@ -28,7 +28,25 @@ compile_commands.json
 .DS_Store
 Thumbs.db
 
-# Claude Code auto-memory (personal, don't commit)
+# Claude Code auto-memory + personal working notes (don't commit)
 .claude/
-CLAUDE.local.md
-TODO.local.md
+*.local.md
+
+# Phase-history archive (personal notes, preserved for retrospective reference)
+docs/archive/
+
+# Python bytecode (pytest / import side effects)
+__pycache__/
+*.pyc
+
+# Scenario-generator scratch worlds (seed sweeps during tuning).
+# worlds/demo/ stays TRACKED (the canonical demo seed lives there); only
+# worlds/generated/ is throwaway.
+worlds/generated/
+
+# Demo rosbags (roomsA_p00/, roomsB_p05/ ...) — odom captures, not source.
+rooms*_p*/
+
+# Local flight evidence / operator sim logs (analysis lives in *.local.md notes)
+n1_flightcheck/
+logs_local/

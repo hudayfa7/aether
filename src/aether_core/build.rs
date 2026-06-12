@@ -37,6 +37,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/cuda_bridge.rs");
     println!("cargo:rerun-if-changed=src/graph.rs");
     println!("cargo:rerun-if-changed=src/swarm.rs");
+    println!("cargo:rerun-if-changed=src/world_memory.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=cuda/raycast_kernel.cu");
     println!("cargo:rerun-if-changed=cuda/cuda_wrapper.h");

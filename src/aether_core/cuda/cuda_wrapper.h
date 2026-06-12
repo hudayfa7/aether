@@ -19,6 +19,8 @@ int aether_launch_raycast(
     const float* candidates_xyz,
     uint32_t num_candidates,
     uint32_t max_ray_length,
+    int32_t band_lo_iz,
+    int32_t band_hi_iz,
     uint32_t* gains_out);
 
 #ifdef __cplusplus

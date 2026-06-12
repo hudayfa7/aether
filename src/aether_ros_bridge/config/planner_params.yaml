@@ -1,33 +1,48 @@
-# AETHER Planner Parameters
-# Load via: ros2 launch aether_ros_bridge explore.launch.py
-
-aether_exploration:
-  ros__parameters:
-    # ----- Voxel Grid -----
-    voxel_resolution: 0.2          # meters per voxel side
-    local_grid_x: 100              # voxels in X dimension (= 20m physical)
-    local_grid_y: 100              # voxels in Y dimension (= 20m physical)
-    local_grid_z: 50               # voxels in Z dimension (= 10m physical)
-
-    # ----- Candidate Sampling -----
-    num_candidates: 500            # poses sampled per planning cycle
-    num_rays: 64                   # rays per candidate for gain estimation
-    sample_radius: 8.0             # meters (1.6x node spacing)
-
-    # ----- Mode Switching -----
-    gain_threshold: 50             # unknown voxels — below this, switch to GLOBAL
-    hysteresis_k: 3                # consecutive low-gain cycles before switching
-
-    # ----- Topological Graph -----
-    node_spacing: 5.0              # meters between graph nodes
-    edge_max_length: 15.0          # meters — max distance for direct edge
-
-    # ----- Swarm Coordination -----
-    swarm_penalty: 0.5             # gain reduction for cells near other drones
-    pheromone_decay_sec: 30.0      # seconds before a pheromone claim expires
-
-    # ----- Safety -----
-    min_altitude: 1.0              # meters above ground
-    max_altitude: 10.0             # meters above ground
-    obstacle_clearance: 0.5        # meters — min distance from occupied voxels
-    max_velocity: 2.0              # m/s — velocity cap for PX4 offboard
+# SPDX-License-Identifier: Apache-2.0
+#
+# ============================================================================
+# NOT LOADED BY ANY LAUNCH FILE SINCE EX6 — DOCUMENTATION ONLY.
+# ============================================================================
+# This file carries ZERO bindable parameters (yaml.safe_load returns None)
+# and is pinned that way by
+# test/test_launch_band_contract.py::test_planner_params_yaml_has_zero_bindable_keys.
+# Do NOT add keys here expecting them to configure anything.
+#
+# WHY IT WAS DEMOTED (R0, empirically verified):
+#   A bare node-name key (`aether_exploration: ros__parameters: ...`) binds
+#   ONLY to a node at the ROOT namespace. Every namespaced launcher
+#   (/drone_K/aether_exploration) silently ignored this file — rcl matches
+#   params-file keys against the fully-qualified node name, so the bare-key
+#   form never reached any multi-drone node, with no warning. The handful of
+#   keys that DID bind on root-namespace runs were byte-equal to the node's
+#   declared defaults, so unloading the file changed no behaviour on any
+#   entry point. The root/namespaced asymmetry — and the form that DOES
+#   bind — are pinned by test/test_namespaced_yaml_binding.py (G1-G3).
+#
+# WHERE THE REAL DEFAULTS ACTUALLY LIVE:
+#   * Planner quantities (voxel resolution, grid dims, candidate/ray
+#     counts, sample radius, G_min gain threshold, hysteresis K, node
+#     spacing, edge length, ...): PlannerConfig::default() in
+#     src/aether_core/src/planner.rs. Compiled into the Rust core; they
+#     are NOT ROS parameters.
+#   * Declared ROS parameters and their defaults (drone_id, swarm_penalty,
+#     pheromone_decay_sec, gain_band_mode, flight_band_min_z,
+#     flight_band_max_z, gain_band_margin_z):
+#     src/aether_ros_bridge/src/exploration_node.cpp. Launch files
+#     override these via per-node parameter DICTS — the only routed path
+#     for namespaced nodes.
+#   * The altitude band: single-sourced from the pilot package constants
+#     in src/aether_pilot/aether_pilot/altitude.py (MIN_ALT_M_ENU /
+#     MAX_ALT_M_ENU / TAKEOFF_ALT_M_ENU) and wired by the launch layer
+#     (EX6): one max_alt override feeds the pilot's --max-alt AND every
+#     exploration node's flight_band_max_z; the floor is the constant —
+#     deliberately no knob.
+#
+# IF YOU EVER RE-INTRODUCE A PARAMS FILE:
+#   * Key it `/**:` so it binds at every namespace — NEVER a bare node
+#     name (see test_namespaced_yaml_binding.py for the evidence).
+#   * Only parameters declared by exploration_node.cpp bind at all;
+#     rclcpp silently ignores undeclared keys.
+#   * The zero-bindable-keys test named above will fail on any bindable
+#     key added here — re-introduction must be deliberate, through the
+#     `/**:` + declared-parameter route, never by accident.

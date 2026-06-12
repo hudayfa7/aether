@@ -28,6 +28,8 @@ extern "C" {
         candidates_xyz: *const f32,
         num_candidates: u32,
         max_ray_length: u32,
+        band_lo_iz: i32,
+        band_hi_iz: i32,
         gains_out: *mut u32,
     ) -> i32;
 }
@@ -89,10 +91,35 @@ impl<T> Drop for CudaBuffer<T> {
     }
 }
 
+pub(crate) fn band_world_to_z_idx(
+    band: Option<(f32, f32)>,
+    origin_z: f32,
+    resolution: f32,
+) -> (i32, i32) {
+    match band {
+        None => (i32::MIN, i32::MAX),
+        Some((lo, hi)) => (
+            ((lo - origin_z) / resolution).floor() as i32,
+            ((hi - origin_z) / resolution).floor() as i32,
+        ),
+    }
+}
+
+pub(crate) fn band_window_intersection_is_empty(
+    band: Option<(f32, f32)>,
+    origin_z: f32,
+    resolution: f32,
+    dim_z: usize,
+) -> bool {
+    let (lo_iz, hi_iz) = band_world_to_z_idx(band, origin_z, resolution);
+    lo_iz.max(0) > hi_iz.min(dim_z as i32 - 1)
+}
+
 pub fn compute_gains(
     grid: &VoxelGrid,
     candidates: &[[f32; 3]],
     max_ray_length: u32,
+    band: Option<(f32, f32)>,
 ) -> Result<Vec<u32>, i32> {
     let num_candidates = candidates.len();
     if num_candidates == 0 {
@@ -103,6 +130,8 @@ pub fn compute_gains(
     let (origin_x, origin_y, origin_z) = grid.origin();
     let resolution = grid.resolution();
     let grid_data = grid.data();
+
+    let (band_lo_iz, band_hi_iz) = band_world_to_z_idx(band, origin_z, resolution);
 
     let mut grid_buf = CudaBuffer::<u8>::new(grid_data.len())?;
     let mut cand_buf = CudaBuffer::<f32>::new(num_candidates * 3)?;
@@ -133,6 +162,8 @@ pub fn compute_gains(
             cand_buf.as_ptr(),
             num_candidates as u32,
             max_ray_length,
+            band_lo_iz,
+            band_hi_iz,
             gain_buf.as_mut_ptr(),
         )
     };
@@ -147,7 +178,7 @@ pub fn compute_gains(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::voxel_grid::{OCCUPIED, UNKNOWN};
+    use crate::voxel_grid::{FREE, OCCUPIED, UNKNOWN};
 
     fn cuda_available() -> bool {
         std::env::var("CUDA_AVAILABLE").is_ok()
@@ -170,7 +201,7 @@ mod tests {
             [4.0, 4.0, 0.5],
         ];
 
-        let gains = compute_gains(&grid, &candidates, 5).expect("CUDA launch failed");
+        let gains = compute_gains(&grid, &candidates, 5, None).expect("CUDA launch failed");
         assert_eq!(gains.len(), 4);
     }
 
@@ -198,7 +229,7 @@ mod tests {
 
         let candidates = vec![[5.0, 10.0, 5.0], [15.0, 10.0, 5.0]];
 
-        let gains = compute_gains(&grid, &candidates, 8).expect("CUDA launch failed");
+        let gains = compute_gains(&grid, &candidates, 8, None).expect("CUDA launch failed");
         assert_eq!(gains.len(), 2);
         assert!(
             gains[0] > gains[1],
@@ -207,5 +238,639 @@ mod tests {
             gains[0],
             gains[1],
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_oob_exit_yields_zero_gain_on_all_free_grid() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+        for iz in 0..dim_z {
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, FREE);
+                }
+            }
+        }
+
+        let near_face = grid.grid_to_world(2, 50, 25);
+        let center = grid.grid_to_world(50, 50, 25);
+        let candidates = vec![
+            [near_face.0, near_face.1, near_face.2],
+            [center.0, center.1, center.2],
+        ];
+
+        let gains = compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed");
+        assert_eq!(gains.len(), 2);
+
+        assert_eq!(
+            gains[0], 0,
+            "near-face candidate minted gain on an all-FREE grid (gains[0]={}): \
+             the EX2 OOB termination REGRESSED — check read_voxel's VOXEL_OOB \
+             sentinel and the OOB break in all three march branches of \
+             cuda/raycast_kernel.cu (this candidate's exiting rays span all \
+             three driving branches; a count-then-break ordering bug also \
+             lands here)",
+            gains[0],
+        );
+        assert_eq!(
+            gains[1], 0,
+            "grid-center candidate minted gain on an all-FREE grid \
+             (gains[1]={}): the VERTICAL component of the EX2 OOB termination \
+             REGRESSED — check the z-driving march branch's VOXEL_OOB break in \
+             cuda/raycast_kernel.cu (this candidate has zero lateral exits; \
+             only z-face exits can mint here)",
+            gains[1],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_cuda_gain_center_beats_near_face_on_all_unknown_grid() {
+        if !cuda_available() {
+            return;
+        }
+
+        let grid = VoxelGrid::new(100, 100, 50, 0.2);
+
+        let a = grid.grid_to_world(2, 50, 25);
+        let b = grid.grid_to_world(50, 50, 25);
+        let e0 = grid.grid_to_world(0, 50, 25);
+        let e1 = grid.grid_to_world(99, 50, 25);
+        let candidates = vec![
+            [a.0, a.1, a.2],
+            [b.0, b.1, b.2],
+            [e0.0, e0.1, e0.2],
+            [e1.0, e1.1, e1.2],
+        ];
+
+        let gains = compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed");
+        assert_eq!(gains.len(), 4);
+
+        assert!(
+            gains[0] > 0,
+            "near-face candidate scored 0 on an all-UNKNOWN grid: the EX2 fix \
+             OVERCORRECTED — in-grid UNKNOWN is no longer counted",
+        );
+        assert!(
+            gains[0] < gains[1],
+            "near-face candidate (gain {}) must score STRICTLY LESS than the \
+             grid-center candidate (gain {}) on an all-UNKNOWN grid: post-fix, \
+             gain reflects observable IN-GRID volume (A's -x ray family exits \
+             at offset -3; B reaches no x/y face within budget). EXACT \
+             equality is the pre-fix signature — every ray counting its \
+             position-independent full driving-axis delta, OOB steps included",
+            gains[0],
+            gains[1],
+        );
+        assert!(
+            gains[2] > 0,
+            "boundary-layer candidate E0 at x-index 0 scored 0 on an \
+             all-UNKNOWN grid: index 0 is being treated as OOB — off-by-one \
+             (`<= 0`) in read_voxel's bounds test in cuda/raycast_kernel.cu",
+        );
+        assert!(
+            gains[3] > 0,
+            "boundary-layer candidate E1 at x-index dim_x-1 scored 0 on an \
+             all-UNKNOWN grid: index dim-1 is being treated as OOB — \
+             off-by-one (`>= dim-1`) in read_voxel's bounds test in \
+             cuda/raycast_kernel.cu",
+        );
+    }
+
+    fn splitmix64(seed: u64) -> u64 {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn pack_voxel(ix: usize, iy: usize, iz: usize) -> u64 {
+        (ix as u64) | ((iy as u64) << 16) | ((iz as u64) << 32)
+    }
+
+    const FIXTURE_SEED: u64 = 42;
+
+    const CAND_AXES_XY: [usize; 5] = [2, 12, 50, 87, 97];
+    const CAND_AXES_Z: [usize; 4] = [2, 12, 18, 23];
+
+    fn build_golden_fixture() -> (VoxelGrid, Vec<[f32; 3]>) {
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+
+        for iz in 0..dim_z {
+            let layer = if iz < 25 { FREE } else { UNKNOWN };
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, layer);
+                }
+            }
+        }
+
+        for iz in 0..dim_z {
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    if splitmix64(FIXTURE_SEED ^ pack_voxel(ix, iy, iz)).is_multiple_of(33) {
+                        grid.set_voxel(ix, iy, iz, OCCUPIED);
+                    }
+                }
+            }
+        }
+
+        for &ix in &CAND_AXES_XY {
+            for &iy in &CAND_AXES_XY {
+                for &iz in &CAND_AXES_Z {
+                    grid.set_voxel(ix, iy, iz, FREE);
+                }
+            }
+        }
+
+        let mut candidates: Vec<[f32; 3]> = Vec::with_capacity(100);
+        for &ix in &CAND_AXES_XY {
+            for &iy in &CAND_AXES_XY {
+                for &iz in &CAND_AXES_Z {
+                    let (wx, wy, wz) = grid.grid_to_world(ix, iy, iz);
+                    candidates.push([wx, wy, wz]);
+                }
+            }
+        }
+
+        (grid, candidates)
+    }
+
+    #[test]
+    #[ignore]
+    fn test_gain_fixture_is_deterministic_and_nondegenerate() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (grid, candidates) = build_golden_fixture();
+
+        assert_eq!(candidates.len(), 100, "candidate lattice must be 5*5*4");
+        for (i, c) in candidates.iter().enumerate() {
+            let (gx, gy, gz) = grid
+                .world_to_grid(c[0], c[1], c[2])
+                .unwrap_or_else(|| panic!("candidate {i} fell outside the grid"));
+            assert_eq!(
+                grid.get_voxel(gx, gy, gz),
+                FREE,
+                "candidate {i}'s enclosing voxel ({gx},{gy},{gz}) is not FREE \
+                 — a fixture edit buried a candidate (dead, always-zero row)",
+            );
+        }
+
+        let gains =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (run 1)");
+        let gains_rerun =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (run 2)");
+        assert_eq!(
+            gains, gains_rerun,
+            "compute_gains is NONDETERMINISTIC across identical consecutive \
+             runs — production gain/streak behaviour at the planner's \
+             LOCAL->GLOBAL hysteresis is flappy; find the nondeterminism \
+             (kernel race, staging bug, or reused-buffer garbage)",
+        );
+
+        assert!(
+            gains.iter().any(|&g| g > 0),
+            "all 100 fixture gains are zero — the fixture is degenerate",
+        );
+        assert!(
+            gains.iter().any(|&g| g != gains[0]),
+            "all 100 fixture gains are identical ({}) — the fixture is degenerate",
+            gains[0],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_band_disabled_equals_huge_band_elementwise() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (grid, candidates) = build_golden_fixture();
+
+        let disabled =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (None)");
+        let inf_band = compute_gains(
+            &grid,
+            &candidates,
+            40,
+            Some((f32::NEG_INFINITY, f32::INFINITY)),
+        )
+        .expect("CUDA launch failed (±inf band)");
+        let huge_band = compute_gains(&grid, &candidates, 40, Some((-1e12, 1e12)))
+            .expect("CUDA launch failed (±1e12 band)");
+
+        assert_eq!(
+            disabled, inf_band,
+            "band=None and band=±inf diverged — the disabled encoding is not \
+             vacuous (check None mapping, ±inf saturation, the kernel's count \
+             predicate at the INT extremes, the early-exit, and extern-decl \
+             arg order)",
+        );
+        assert_eq!(
+            disabled, huge_band,
+            "band=None and band=±1e12 diverged — huge-finite saturation no \
+             longer lands on (i32::MIN, i32::MAX)",
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_band_kills_ceiling_void_gain() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+        for iz in 0..dim_z {
+            let layer = if iz < 25 { FREE } else { UNKNOWN };
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, layer);
+                }
+            }
+        }
+
+        let c = grid.grid_to_world(50, 50, 12);
+        let candidates = vec![[c.0, c.1, c.2]];
+
+        let band_off =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (band off)");
+        let band_on = compute_gains(&grid, &candidates, 40, Some((0.1, 4.5)))
+            .expect("CUDA launch failed (band on)");
+
+        assert!(
+            band_off[0] >= 50,
+            "band-off gain {} fell below G_min=50 — the L1 fixture no longer \
+             reproduces the ceiling-void leak (fixture or kernel regression)",
+            band_off[0],
+        );
+        assert_eq!(
+            band_on[0], 0,
+            "band-on gain {} != 0 on an all-FREE in-band volume — the band \
+             predicate leaks out-of-band UNKNOWN into the count",
+            band_on[0],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_band_skips_out_of_band_voxels_without_breaking() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+        for iz in 0..dim_z {
+            let layer = if iz < 20 { FREE } else { UNKNOWN };
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, layer);
+                }
+            }
+        }
+
+        let c = grid.grid_to_world(50, 50, 5);
+        let candidates = vec![[c.0, c.1, c.2]];
+
+        let band_on = compute_gains(&grid, &candidates, 40, Some((4.1, 5.9)))
+            .expect("CUDA launch failed (band on)");
+        let band_off =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (band off)");
+
+        assert!(
+            band_on[0] > 0,
+            "below-band candidate scored 0 with the band on — out-of-band \
+             voxels are being BROKEN on instead of SKIPPED (check the count \
+             predicate and the monotone early-exit's direction terms in \
+             cuda/raycast_kernel.cu)",
+        );
+        assert!(
+            band_on[0] < band_off[0],
+            "band-on gain {} not strictly below band-off gain {} — the band \
+             predicate is dead (out-of-band UNKNOWN above iz 29 leaked into \
+             the banded count)",
+            band_on[0],
+            band_off[0],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_occupied_breaks_ray_regardless_of_band() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+        for iz in 0..dim_z {
+            let layer = if iz < 20 { FREE } else { UNKNOWN };
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, layer);
+                }
+            }
+        }
+        for iy in 0..dim_y {
+            for ix in 0..dim_x {
+                grid.set_voxel(ix, iy, 15, OCCUPIED);
+            }
+        }
+
+        let c = grid.grid_to_world(50, 50, 5);
+        let candidates = vec![[c.0, c.1, c.2]];
+
+        let band_on = compute_gains(&grid, &candidates, 40, Some((4.1, 5.9)))
+            .expect("CUDA launch failed (band on)");
+        let band_off =
+            compute_gains(&grid, &candidates, 40, None).expect("CUDA launch failed (band off)");
+
+        assert_eq!(
+            band_on[0], 0,
+            "band-on gain {} != 0 behind a full occluder — out-of-band \
+             OCCUPIED is being skipped instead of breaking the ray (the \
+             OCCUPIED break must run BEFORE the band predicate matters)",
+            band_on[0],
+        );
+        assert_eq!(
+            band_off[0], 0,
+            "band-off gain {} != 0 behind a full occluder — the EX2/occlusion \
+             termination regressed independently of the band",
+            band_off[0],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_oob_exit_stays_zero_gain_with_band_enabled() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (dim_x, dim_y, dim_z) = (100, 100, 50);
+        let mut grid = VoxelGrid::new(dim_x, dim_y, dim_z, 0.2);
+        for iz in 0..dim_z {
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    grid.set_voxel(ix, iy, iz, FREE);
+                }
+            }
+        }
+
+        let near_face = grid.grid_to_world(2, 50, 25);
+        let center = grid.grid_to_world(50, 50, 25);
+        let candidates = vec![
+            [near_face.0, near_face.1, near_face.2],
+            [center.0, center.1, center.2],
+            [-5.0, -5.0, 5.1],
+        ];
+
+        let gains =
+            compute_gains(&grid, &candidates, 40, Some((4.1, 5.9))).expect("CUDA launch failed");
+        assert_eq!(gains.len(), 3);
+
+        assert_eq!(
+            gains[0], 0,
+            "near-face candidate minted gain {} on an all-FREE grid with the \
+             band ENABLED — band plumbing resurrected leak L2 (check the \
+             count predicate and enabled-path arg order)",
+            gains[0],
+        );
+        assert_eq!(
+            gains[1], 0,
+            "grid-center candidate minted gain {} on an all-FREE grid with \
+             the band ENABLED — vertical-exit counting regressed on the \
+             enabled path",
+            gains[1],
+        );
+        assert_eq!(
+            gains[2], 0,
+            "out-of-grid candidate minted gain {} — its rays must break on \
+             their very first read (read_voxel VOXEL_OOB corollary)",
+            gains[2],
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_banded_gain_equals_unbanded_gain_on_band_masked_grid() {
+        if !cuda_available() {
+            return;
+        }
+
+        let (grid_g, candidates) = build_golden_fixture();
+
+        let (mut grid_masked, _) = build_golden_fixture();
+        let (dim_x, dim_y, dim_z) = grid_masked.dims();
+        for iz in 23..dim_z {
+            for iy in 0..dim_y {
+                for ix in 0..dim_x {
+                    if grid_masked.get_voxel(ix, iy, iz) == UNKNOWN {
+                        grid_masked.set_voxel(ix, iy, iz, FREE);
+                    }
+                }
+            }
+        }
+        let _ = dim_x;
+
+        let banded = compute_gains(&grid_g, &candidates, 40, Some((0.1, 4.5)))
+            .expect("CUDA launch failed (banded on G)");
+        let masked_unbanded = compute_gains(&grid_masked, &candidates, 40, None)
+            .expect("CUDA launch failed (unbanded on G')");
+
+        assert_eq!(
+            banded, masked_unbanded,
+            "banded gains on G != unbanded gains on the band-masked G' — the \
+             band is no longer exactly 'out-of-band UNKNOWN is uninteresting \
+             but transparent' (band-edge off-by-one, early-exit overreach, \
+             or break-on-out-of-band)",
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_band_gains_invariant_across_recenter_straddle() {
+        if !cuda_available() {
+            return;
+        }
+
+        let mut grid_a = VoxelGrid::new(100, 100, 50, 0.2);
+        let mut grid_b = VoxelGrid::new(100, 100, 50, 0.2);
+        const CHAIN: [i32; 21] = [
+            -5, 3, 13, -5, 7, -3, -7, -5, -3, 5, -5, 13, -3, -7, -9, 9, 9, 7, -7, 5, -7,
+        ];
+        let mut k_cum: i32 = 0;
+        for step in CHAIN {
+            k_cum += step;
+            let cz = 5.0_f32 + (k_cum as f32) * 0.2_f32;
+            grid_b.recenter(10.0, 10.0, cz);
+        }
+        assert_eq!(k_cum, 5, "chain net shift drifted from the documented S");
+
+        {
+            let mut set_both = |kx: usize, ky: usize, kz: usize, state: u8| {
+                let wx = (kx as f32 + 0.5) * 0.2;
+                let wy = (ky as f32 + 0.5) * 0.2;
+                let wz = (kz as f32 + 0.5) * 0.2;
+                let (ax, ay, az) = grid_a
+                    .world_to_grid(wx, wy, wz)
+                    .expect("content voxel left grid A's window");
+                grid_a.set_voxel(ax, ay, az, state);
+                let (bx, by, bz) = grid_b
+                    .world_to_grid(wx, wy, wz)
+                    .expect("content voxel left grid B's window");
+                grid_b.set_voxel(bx, by, bz, state);
+            };
+
+            for kz in 7..=42 {
+                for ky in 32..=67 {
+                    for kx in 32..=67 {
+                        set_both(kx, ky, kz, FREE);
+                    }
+                }
+            }
+            for kz in 24..=31 {
+                for ky in 40..=59 {
+                    for kx in 40..=59 {
+                        set_both(kx, ky, kz, UNKNOWN);
+                    }
+                }
+            }
+            for kz in 15..=34 {
+                for ky in 54..=55 {
+                    for kx in 47..=52 {
+                        set_both(kx, ky, kz, OCCUPIED);
+                    }
+                }
+            }
+        }
+
+        let cand_voxels: [(usize, usize, usize); 5] = [
+            (45, 45, 20),
+            (50, 50, 21),
+            (47, 53, 22),
+            (54, 46, 23),
+            (49, 51, 20),
+        ];
+        let candidates: Vec<[f32; 3]> = cand_voxels
+            .iter()
+            .map(|&(kx, ky, kz)| {
+                [
+                    (kx as f32 + 0.5) * 0.2,
+                    (ky as f32 + 0.5) * 0.2,
+                    (kz as f32 + 0.5) * 0.2,
+                ]
+            })
+            .collect();
+
+        let band = Some((3.1_f32, 5.7_f32));
+
+        let a_banded =
+            compute_gains(&grid_a, &candidates, 10, band).expect("CUDA launch failed (A banded)");
+        let b_banded =
+            compute_gains(&grid_b, &candidates, 10, band).expect("CUDA launch failed (B banded)");
+        let a_unbanded =
+            compute_gains(&grid_a, &candidates, 10, None).expect("CUDA launch failed (A None)");
+        let b_unbanded =
+            compute_gains(&grid_b, &candidates, 10, None).expect("CUDA launch failed (B None)");
+
+        assert_ne!(
+            a_banded, a_unbanded,
+            "straddle fixture lost its band liveness — the out-of-band slab \
+             part (kz 29..=31) is no longer reached/counted unbanded",
+        );
+
+        assert_eq!(
+            a_banded, b_banded,
+            "banded gains diverged across the recenter straddle — the band \
+             conversion is not using the grid's CURRENT origin_z (or the A6 \
+             snap regressed and a band edge flipped a voxel layer)",
+        );
+        assert_eq!(
+            a_unbanded, b_unbanded,
+            "unbanded gains diverged across the recenter straddle — \
+             recenter/content plumbing broke independently of the band",
+        );
+    }
+
+    #[test]
+    fn test_band_world_to_z_idx_floor_convention_matches_kernel() {
+        assert_eq!(band_world_to_z_idx(Some((0.5, 1.0)), 0.0, 0.25), (2, 4));
+        assert_eq!(band_world_to_z_idx(Some((0.625, 1.125)), 0.0, 0.25), (2, 4));
+        assert_eq!(band_world_to_z_idx(Some((0.5, 1.0)), -1.25, 0.25), (7, 9));
+        assert_eq!(band_world_to_z_idx(Some((0.1, 4.5)), -5.0, 0.2), (25, 47));
+        assert_eq!(band_world_to_z_idx(Some((1.0, 0.5)), 0.0, 0.25), (4, 2));
+    }
+
+    #[test]
+    fn test_band_world_to_z_idx_disabled_encoding_and_saturation() {
+        assert_eq!(band_world_to_z_idx(None, 0.0, 0.2), (i32::MIN, i32::MAX));
+        assert_eq!(
+            band_world_to_z_idx(None, -123.4, 0.05),
+            (i32::MIN, i32::MAX)
+        );
+        assert_eq!(
+            band_world_to_z_idx(Some((f32::NEG_INFINITY, f32::INFINITY)), 3.7, 0.2),
+            (i32::MIN, i32::MAX)
+        );
+        assert_eq!(
+            band_world_to_z_idx(Some((-1e12, 1e12)), 0.0, 0.2),
+            (i32::MIN, i32::MAX)
+        );
+        assert_eq!(
+            band_world_to_z_idx(Some((f32::NAN, f32::NAN)), 0.0, 0.2),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn test_band_window_emptiness_matches_kernel_convention() {
+        assert!(
+            band_window_intersection_is_empty(Some((100.0, 101.0)), -5.0, 0.2, 50),
+            "band far above the window must report empty"
+        );
+        assert!(
+            band_window_intersection_is_empty(Some((-101.0, -100.0)), -5.0, 0.2, 50),
+            "band far below the window must report empty"
+        );
+        assert!(
+            !band_window_intersection_is_empty(Some((0.0, 4.5)), -5.0, 0.2, 50),
+            "the demo gain band overlaps the initial window"
+        );
+
+        assert!(
+            !band_window_intersection_is_empty(Some((4.75, 10.0)), -5.0, 0.25, 40),
+            "band sharing only the topmost boundary voxel must be non-empty"
+        );
+        assert!(
+            band_window_intersection_is_empty(Some((5.0, 10.0)), -5.0, 0.25, 40),
+            "band starting one voxel above the window top must be empty"
+        );
+        assert!(
+            !band_window_intersection_is_empty(Some((-10.0, -5.0)), -5.0, 0.25, 40),
+            "band sharing only the bottom boundary voxel must be non-empty"
+        );
+        assert!(
+            band_window_intersection_is_empty(Some((-10.0, -5.25)), -5.0, 0.25, 40),
+            "band ending one voxel below the window bottom must be empty"
+        );
+
+        for origin_z in [-5.0_f32, 0.0, 1.0, -123.4, 1.0e6, -1.0e6] {
+            assert!(
+                !band_window_intersection_is_empty(None, origin_z, 0.2, 50),
+                "disabled band reported empty at origin_z={origin_z}"
+            );
+        }
     }
 }

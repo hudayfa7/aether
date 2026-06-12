@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>aether_scenario_gen</name>
+  <version>0.6.0</version>
+  <description>AETHER scenario generator: a pure file-writer that emits a seeded, deterministic, PX4-loadable, fully-contained (4 walls + floor + opaque roof) 2.5D cluttered-room SDF world to --output. Agnostic to what loads it; the launcher (C6) and the demo (C8) consume the written file. No rclpy dependency.</description>
+  <maintainer email="221856717+hudayfa7@users.noreply.github.com">Hudayfa Sarfaraz</maintainer>
+  <license>Apache-2.0</license>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

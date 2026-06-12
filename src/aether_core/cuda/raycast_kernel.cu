@@ -11,6 +11,8 @@
 #define VOXEL_FREE     1
 #define VOXEL_OCCUPIED 2
 
+#define VOXEL_OOB      0xFF
+
 __constant__ float3 RAY_DIRS[AETHER_NUM_RAYS];
 
 static bool g_ray_dirs_initialized = false;
@@ -35,7 +37,7 @@ __device__ __forceinline__ uint8_t read_voxel(
         int dim_x, int dim_y, int dim_z) {
     if (ix < 0 || iy < 0 || iz < 0 ||
         ix >= dim_x || iy >= dim_y || iz >= dim_z) {
-        return VOXEL_UNKNOWN;
+        return VOXEL_OOB;
     }
     return grid[(size_t)iz * dim_y * dim_x + (size_t)iy * dim_x + (size_t)ix];
 }
@@ -48,6 +50,8 @@ __global__ void raycast_kernel(
         const float* __restrict__ candidates_xyz,
         int num_candidates,
         int max_ray_length,
+        int band_lo_iz,
+        int band_hi_iz,
         uint32_t* __restrict__ gains_out) {
     int cand = blockIdx.x;
     int ray  = threadIdx.x;
@@ -84,12 +88,14 @@ __global__ void raycast_kernel(
         for (int i = 0; i < dx; ++i) {
             uint8_t v = read_voxel(grid, x, y, z, dim_x, dim_y, dim_z);
             if (v == VOXEL_OCCUPIED) break;
-            if (v == VOXEL_UNKNOWN) ++unknown_count;
+            if (v == VOXEL_OOB) break;
+            if (v == VOXEL_UNKNOWN && z >= band_lo_iz && z <= band_hi_iz) ++unknown_count;
             if (ey > 0) { y += sy; ey -= 2 * dx; }
             if (ez > 0) { z += sz; ez -= 2 * dx; }
             ey += 2 * dy;
             ez += 2 * dz;
             x += sx;
+            if ((sz > 0 && z > band_hi_iz) || (sz < 0 && z < band_lo_iz)) break;
         }
     } else if (dy >= dx && dy >= dz) {
         int ex = 2 * dx - dy;
@@ -97,12 +103,14 @@ __global__ void raycast_kernel(
         for (int i = 0; i < dy; ++i) {
             uint8_t v = read_voxel(grid, x, y, z, dim_x, dim_y, dim_z);
             if (v == VOXEL_OCCUPIED) break;
-            if (v == VOXEL_UNKNOWN) ++unknown_count;
+            if (v == VOXEL_OOB) break;
+            if (v == VOXEL_UNKNOWN && z >= band_lo_iz && z <= band_hi_iz) ++unknown_count;
             if (ex > 0) { x += sx; ex -= 2 * dy; }
             if (ez > 0) { z += sz; ez -= 2 * dy; }
             ex += 2 * dx;
             ez += 2 * dz;
             y += sy;
+            if ((sz > 0 && z > band_hi_iz) || (sz < 0 && z < band_lo_iz)) break;
         }
     } else {
         int ex = 2 * dx - dz;
@@ -110,12 +118,14 @@ __global__ void raycast_kernel(
         for (int i = 0; i < dz; ++i) {
             uint8_t v = read_voxel(grid, x, y, z, dim_x, dim_y, dim_z);
             if (v == VOXEL_OCCUPIED) break;
-            if (v == VOXEL_UNKNOWN) ++unknown_count;
+            if (v == VOXEL_OOB) break;
+            if (v == VOXEL_UNKNOWN && z >= band_lo_iz && z <= band_hi_iz) ++unknown_count;
             if (ex > 0) { x += sx; ex -= 2 * dz; }
             if (ey > 0) { y += sy; ey -= 2 * dz; }
             ex += 2 * dx;
             ey += 2 * dy;
             z += sz;
+            if ((sz > 0 && z > band_hi_iz) || (sz < 0 && z < band_lo_iz)) break;
         }
     }
 
@@ -130,6 +140,8 @@ extern "C" int aether_launch_raycast(
         const float* candidates_xyz,
         uint32_t num_candidates,
         uint32_t max_ray_length,
+        int band_lo_iz,
+        int band_hi_iz,
         uint32_t* gains_out) {
 
     if (num_candidates == 0) {
@@ -188,6 +200,8 @@ extern "C" int aether_launch_raycast(
         candidates_xyz,
         (int)num_candidates,
         (int)max_ray_length,
+        band_lo_iz,
+        band_hi_iz,
         gains_out);
 
     err = cudaGetLastError();

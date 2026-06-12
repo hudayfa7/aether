@@ -60,10 +60,35 @@ public:
             "swarm_penalty = %.4f, pheromone_decay_sec = %.4f",
             swarm_penalty, pheromone_decay_sec);
 
+        const int gain_band_mode_param =
+            declare_parameter<int>("gain_band_mode", 0);
+        const double flight_band_min_z_param =
+            declare_parameter<double>("flight_band_min_z", 1.0);
+        const double flight_band_max_z_param =
+            declare_parameter<double>("flight_band_max_z", 3.5);
+        const double gain_band_margin_z_param =
+            declare_parameter<double>("gain_band_margin_z", 1.0);
+        const uint32_t gain_band_mode =
+            static_cast<uint32_t>(gain_band_mode_param);
+        const float flight_band_min_z =
+            static_cast<float>(flight_band_min_z_param);
+        const float flight_band_max_z =
+            static_cast<float>(flight_band_max_z_param);
+        const float gain_band_margin_z =
+            static_cast<float>(gain_band_margin_z_param);
+        RCLCPP_INFO(
+            get_logger(),
+            "gain_band_mode = %u, flight_band_min_z = %.4f, "
+            "flight_band_max_z = %.4f, gain_band_margin_z = %.4f",
+            gain_band_mode, flight_band_min_z, flight_band_max_z,
+            gain_band_margin_z);
+
         tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
         tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
 
-        int rc = aether_planner_init(drone_id, swarm_penalty, pheromone_decay_sec);
+        int rc = aether_planner_init(drone_id, swarm_penalty, pheromone_decay_sec,
+                                     gain_band_mode, flight_band_min_z,
+                                     flight_band_max_z, gain_band_margin_z);
         if (rc != 0) {
             RCLCPP_FATAL(get_logger(), "Failed to initialize AETHER planner (rc=%d)", rc);
             throw std::runtime_error("Planner init failed");

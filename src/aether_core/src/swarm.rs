@@ -232,9 +232,16 @@ pub fn filter_incoming(payload: &[u8], self_drone_id: DroneId) -> Option<IntentM
 
 impl SwarmState {
     pub fn new(drone_id: DroneId) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_config(drone_id, zenoh::Config::default())
+    }
+
+    fn new_with_config(
+        drone_id: DroneId,
+        config: zenoh::Config,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         use zenoh::Wait;
 
-        let session = zenoh::open(zenoh::Config::default()).wait()?;
+        let session = zenoh::open(config).wait()?;
 
         let intent_publisher = session.declare_publisher(INTENT_KEY_EXPR).wait()?;
         let intent_inbox: IntentInbox = Arc::new(Mutex::new(VecDeque::new()));
@@ -281,6 +288,14 @@ impl SwarmState {
             #[cfg(test)]
             published_graph_log: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    #[cfg(test)]
+    pub fn new_isolated_for_test(
+        drone_id: DroneId,
+        net: &IsolatedTestNet,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_config(drone_id, net.config())
     }
 
     #[cfg(test)]
@@ -362,6 +377,67 @@ impl SwarmState {
             .lock()
             .map(|log| log.clone())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+const ISOLATED_PORT_BASE: u32 = 20_000;
+#[cfg(test)]
+const ISOLATED_PID_SLOTS: u32 = 199;
+#[cfg(test)]
+const ISOLATED_MAX_CLAIMS: u32 = 64;
+#[cfg(test)]
+const ISOLATED_GROUP_OCTET_BASE: u32 = 225;
+#[cfg(test)]
+const ISOLATED_GROUP_OCTET_SPAN: u32 = 26;
+
+#[cfg(test)]
+const _: () = {
+    assert!(
+        ISOLATED_PORT_BASE
+            + (ISOLATED_PID_SLOTS - 1) * ISOLATED_MAX_CLAIMS
+            + (ISOLATED_MAX_CLAIMS - 1)
+            < 32_768
+    );
+    assert!(ISOLATED_PORT_BASE > 7_447);
+    assert!(ISOLATED_GROUP_OCTET_BASE >= 225);
+    assert!(ISOLATED_GROUP_OCTET_BASE + ISOLATED_GROUP_OCTET_SPAN - 1 <= 250);
+};
+
+#[cfg(test)]
+#[derive(Clone)]
+pub struct IsolatedTestNet {
+    sockaddr: String,
+}
+
+#[cfg(test)]
+impl IsolatedTestNet {
+    pub fn claim() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_CLAIM: AtomicUsize = AtomicUsize::new(0);
+        let claim_index = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed) as u32;
+        assert!(
+            claim_index < ISOLATED_MAX_CLAIMS,
+            "IsolatedTestNet claim cap exceeded ({claim_index} >= {ISOLATED_MAX_CLAIMS}); \
+             widening ISOLATED_MAX_CLAIMS requires re-proving the const-asserted port bounds"
+        );
+        let pid_window = std::process::id() % ISOLATED_PID_SLOTS;
+        let port = ISOLATED_PORT_BASE + pid_window * ISOLATED_MAX_CLAIMS + claim_index;
+        let group_octet = ISOLATED_GROUP_OCTET_BASE + claim_index % ISOLATED_GROUP_OCTET_SPAN;
+        let sockaddr = format!("224.0.0.{group_octet}:{port}");
+        eprintln!("[IsolatedTestNet] claim {claim_index} -> {sockaddr} (pid window {pid_window})");
+        Self { sockaddr }
+    }
+
+    pub fn config(&self) -> zenoh::Config {
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5(
+                "scouting/multicast/address",
+                &format!("\"{}\"", self.sockaddr),
+            )
+            .expect("claimed multicast sockaddr must be valid JSON5");
+        config
     }
 }
 
@@ -722,8 +798,11 @@ mod tests {
     fn test_swarm_cross_session_intent_exchange() {
         use std::time::{Duration, Instant};
 
-        let drone_a = SwarmState::new(1).expect("drone A session must open");
-        let drone_b = SwarmState::new(2).expect("drone B session must open");
+        let net = IsolatedTestNet::claim();
+        let drone_a =
+            SwarmState::new_isolated_for_test(1, &net).expect("drone A session must open");
+        let drone_b =
+            SwarmState::new_isolated_for_test(2, &net).expect("drone B session must open");
 
         std::thread::sleep(Duration::from_millis(500));
 
@@ -776,6 +855,14 @@ mod tests {
             "own-drone filter failed on B: {:?}",
             received_by_b
         );
+        assert!(
+            received_by_a.iter().all(|m| m.drone_id == 2),
+            "non-partner intent in A's inbox — net isolation broken: {received_by_a:?}"
+        );
+        assert!(
+            received_by_b.iter().all(|m| m.drone_id == 1),
+            "non-partner intent in B's inbox — net isolation broken: {received_by_b:?}"
+        );
     }
 
     #[test]
@@ -783,8 +870,11 @@ mod tests {
     fn test_swarm_cross_session_graph_exchange() {
         use std::time::{Duration, Instant};
 
-        let drone_a = SwarmState::new(1).expect("drone A session must open");
-        let drone_b = SwarmState::new(2).expect("drone B session must open");
+        let net = IsolatedTestNet::claim();
+        let drone_a =
+            SwarmState::new_isolated_for_test(1, &net).expect("drone A session must open");
+        let drone_b =
+            SwarmState::new_isolated_for_test(2, &net).expect("drone B session must open");
         std::thread::sleep(Duration::from_millis(500));
 
         let a_node = GraphNodeMessage {
@@ -838,6 +928,14 @@ mod tests {
             "own-drone graph filter failed on B: {:?}",
             received_by_b
         );
+        assert!(
+            received_by_a.iter().all(|m| m.drone_id == 2),
+            "non-partner node in A's inbox — net isolation broken: {received_by_a:?}"
+        );
+        assert!(
+            received_by_b.iter().all(|m| m.drone_id == 1),
+            "non-partner node in B's inbox — net isolation broken: {received_by_b:?}"
+        );
 
         let mut peers_a = PeerGraphNodes::new();
         for m in &received_by_a {
@@ -850,5 +948,352 @@ mod tests {
             peers_b.merge(m);
         }
         assert!(peers_b.get((1, 10)).is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn test_swarm_isolated_cross_session_excludes_foreign_flood() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use zenoh::Wait;
+
+        let net = IsolatedTestNet::claim();
+        let drone_a = SwarmState::new_isolated_for_test(1, &net).expect("drone A isolated session");
+        let drone_b = SwarmState::new_isolated_for_test(2, &net).expect("drone B isolated session");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let foreign_puts = Arc::new(AtomicUsize::new(0));
+        let foreign = {
+            let stop = stop.clone();
+            let foreign_puts = foreign_puts.clone();
+            std::thread::spawn(move || {
+                let s = zenoh::open(zenoh::Config::default())
+                    .wait()
+                    .expect("foreign default-config session");
+                let p = s
+                    .declare_publisher(GRAPH_KEY_EXPR)
+                    .wait()
+                    .expect("foreign publisher");
+                while !stop.load(Ordering::Relaxed) {
+                    if p.put(vec![0u8; GRAPH_NODE_WIRE_LEN]).wait().is_ok() {
+                        foreign_puts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(500));
+
+        let a_node = GraphNodeMessage {
+            drone_id: 1,
+            peer_node_id: 10,
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1_000,
+        };
+        let b_node = GraphNodeMessage {
+            drone_id: 2,
+            peer_node_id: 20,
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 1_001,
+        };
+        drone_a.publish_graph_node(&a_node).expect("A publish");
+        drone_b.publish_graph_node(&b_node).expect("B publish");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received_by_a: Vec<GraphNodeMessage> = Vec::new();
+        let mut received_by_b: Vec<GraphNodeMessage> = Vec::new();
+        while Instant::now() < deadline {
+            received_by_a.extend(drone_a.drain_graph_nodes());
+            received_by_b.extend(drone_b.drain_graph_nodes());
+            if received_by_a.contains(&b_node) && received_by_b.contains(&a_node) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        received_by_a.extend(drone_a.drain_graph_nodes());
+        received_by_b.extend(drone_b.drain_graph_nodes());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = foreign.join();
+
+        assert!(
+            foreign_puts.load(Ordering::Relaxed) > 0,
+            "foreign all-zeros flood never transmitted — the isolation assertions would be vacuous"
+        );
+
+        assert!(
+            received_by_a.contains(&b_node),
+            "drone A must receive B's exact node; got {received_by_a:?}"
+        );
+        assert!(
+            received_by_b.contains(&a_node),
+            "drone B must receive A's exact node; got {received_by_b:?}"
+        );
+        let a_zero = received_by_a.iter().filter(|m| m.drone_id == 0).count();
+        let b_zero = received_by_b.iter().filter(|m| m.drone_id == 0).count();
+        assert_eq!(
+            a_zero, 0,
+            "foreign drone_id==0 flood leaked into A's inbox ({a_zero} nodes) — isolation failed"
+        );
+        assert_eq!(
+            b_zero, 0,
+            "foreign drone_id==0 flood leaked into B's inbox ({b_zero} nodes) — isolation failed"
+        );
+        assert!(
+            !received_by_a.iter().any(|m| m.drone_id == 1),
+            "own-drone graph filter failed on A: {received_by_a:?}"
+        );
+        assert!(
+            !received_by_b.iter().any(|m| m.drone_id == 2),
+            "own-drone graph filter failed on B: {received_by_b:?}"
+        );
+        assert!(
+            received_by_a.iter().all(|m| m.drone_id == 2),
+            "non-partner node in A's inbox — net isolation broken: {received_by_a:?}"
+        );
+        assert!(
+            received_by_b.iter().all(|m| m.drone_id == 1),
+            "non-partner node in B's inbox — net isolation broken: {received_by_b:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_swarm_isolated_graph_exchange_survives_contention() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use zenoh::Wait;
+
+        const REAL_PEERS: usize = 6;
+        const GARBAGE_PEERS: usize = 4;
+        const ITERATIONS: usize = 25;
+        const GARBAGE_PATTERN_DRONE_ID: DroneId = 0x0403_0201;
+
+        let net = IsolatedTestNet::claim();
+        let drone_a = SwarmState::new_isolated_for_test(1, &net).expect("drone A isolated session");
+        let drone_b = SwarmState::new_isolated_for_test(2, &net).expect("drone B isolated session");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let contention_puts = Arc::new(AtomicUsize::new(0));
+        let foreign_puts = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for k in 0..REAL_PEERS {
+            let stop = stop.clone();
+            let contention_puts = contention_puts.clone();
+            let net = net.clone();
+            handles.push(std::thread::spawn(move || {
+                let peer_id = (100 + k) as DroneId;
+                let peer = SwarmState::new_isolated_for_test(peer_id, &net)
+                    .expect("isolated real peer session");
+                let mut ctr: u32 = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let node = GraphNodeMessage {
+                        drone_id: peer_id,
+                        peer_node_id: ctr,
+                        x: k as f32,
+                        y: ctr as f32 * 0.1,
+                        z: 1.0,
+                        timestamp: 5_000 + ctr as u64,
+                    };
+                    if peer.publish_graph_node(&node).is_ok() {
+                        contention_puts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = peer.drain_graph_nodes();
+                    ctr = ctr.wrapping_add(1);
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            }));
+        }
+
+        for k in 0..GARBAGE_PEERS {
+            let stop = stop.clone();
+            let contention_puts = contention_puts.clone();
+            let net = net.clone();
+            handles.push(std::thread::spawn(move || {
+                let s = zenoh::open(net.config())
+                    .wait()
+                    .expect("isolated garbage session");
+                let p = s
+                    .declare_publisher(GRAPH_KEY_EXPR)
+                    .wait()
+                    .expect("isolated garbage publisher");
+                let mut ctr: u32 = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let payload: Vec<u8> = if (k + ctr as usize).is_multiple_of(2) {
+                        (1..=GRAPH_NODE_WIRE_LEN as u8).collect()
+                    } else {
+                        vec![0xABu8; 16]
+                    };
+                    if p.put(payload).wait().is_ok() {
+                        contention_puts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ctr = ctr.wrapping_add(1);
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+            }));
+        }
+
+        {
+            let stop = stop.clone();
+            let foreign_puts = foreign_puts.clone();
+            handles.push(std::thread::spawn(move || {
+                let s = zenoh::open(zenoh::Config::default())
+                    .wait()
+                    .expect("foreign default-config session");
+                let p = s
+                    .declare_publisher(GRAPH_KEY_EXPR)
+                    .wait()
+                    .expect("foreign publisher");
+                while !stop.load(Ordering::Relaxed) {
+                    if p.put(vec![0u8; GRAPH_NODE_WIRE_LEN]).wait().is_ok() {
+                        foreign_puts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+            }));
+        }
+
+        std::thread::sleep(Duration::from_millis(500));
+
+        let mut a_drops = 0usize;
+        let mut b_drops = 0usize;
+        let mut zero_nodes_at_a = 0usize;
+        let mut zero_nodes_at_b = 0usize;
+        let mut garbage_pattern_arrivals = 0usize;
+        let mut peer_node_arrivals = 0usize;
+        let mut note_arrival = |m: &GraphNodeMessage| {
+            if m.drone_id == GARBAGE_PATTERN_DRONE_ID {
+                garbage_pattern_arrivals += 1;
+            }
+            if (100..100 + REAL_PEERS as DroneId).contains(&m.drone_id) {
+                peer_node_arrivals += 1;
+            }
+        };
+        for i in 0..ITERATIONS {
+            let a_node = GraphNodeMessage {
+                drone_id: 1,
+                peer_node_id: 1000 + i as u32,
+                x: 5.0,
+                y: 0.0,
+                z: 0.0,
+                timestamp: 1_000 + i as u64,
+            };
+            let b_node = GraphNodeMessage {
+                drone_id: 2,
+                peer_node_id: 2000 + i as u32,
+                x: 5.0,
+                y: 0.0,
+                z: 0.0,
+                timestamp: 1_000 + i as u64,
+            };
+            for m in drone_a.drain_graph_nodes() {
+                if m.drone_id == 0 {
+                    zero_nodes_at_a += 1;
+                }
+                note_arrival(&m);
+            }
+            for m in drone_b.drain_graph_nodes() {
+                if m.drone_id == 0 {
+                    zero_nodes_at_b += 1;
+                }
+                note_arrival(&m);
+            }
+
+            drone_a.publish_graph_node(&a_node).expect("A publish");
+            drone_b.publish_graph_node(&b_node).expect("B publish");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got_a = false;
+            let mut got_b = false;
+            while Instant::now() < deadline {
+                for m in drone_a.drain_graph_nodes() {
+                    if m.drone_id == 0 {
+                        zero_nodes_at_a += 1;
+                    }
+                    note_arrival(&m);
+                    if m == b_node {
+                        got_a = true;
+                    }
+                }
+                for m in drone_b.drain_graph_nodes() {
+                    if m.drone_id == 0 {
+                        zero_nodes_at_b += 1;
+                    }
+                    note_arrival(&m);
+                    if m == a_node {
+                        got_b = true;
+                    }
+                }
+                if got_a && got_b {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !got_a {
+                a_drops += 1;
+                eprintln!("[ISO] iter {i}: drone A DID NOT receive B's node (DROP)");
+            }
+            if !got_b {
+                b_drops += 1;
+                eprintln!("[ISO] iter {i}: drone B DID NOT receive A's node (DROP)");
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            let _ = h.join();
+        }
+
+        assert!(
+            contention_puts.load(Ordering::Relaxed) > 0,
+            "in-network contention sources never transmitted — drops==0 would be vacuous"
+        );
+        assert!(
+            foreign_puts.load(Ordering::Relaxed) > 0,
+            "foreign all-zeros flood never transmitted — the zero-node isolation assertion would be vacuous"
+        );
+
+        eprintln!(
+            "[ISO] survives_contention: {ITERATIONS} iters, {REAL_PEERS} real peers, \
+             {GARBAGE_PEERS} garbage peers, A_drops={a_drops}, B_drops={b_drops}, \
+             zero_nodes_at_A={zero_nodes_at_a}, zero_nodes_at_B={zero_nodes_at_b}, \
+             garbage_pattern_arrivals={garbage_pattern_arrivals}, \
+             peer_node_arrivals={peer_node_arrivals}"
+        );
+        assert_eq!(
+            a_drops + b_drops,
+            0,
+            "graph exchange dropped under in-network contention (A={a_drops}, B={b_drops})"
+        );
+        assert_eq!(
+            zero_nodes_at_a + zero_nodes_at_b,
+            0,
+            "foreign drone_id==0 all-zeros flood leaked into a real drone's inbox \
+             (A={zero_nodes_at_a}, B={zero_nodes_at_b}) — isolation failed. The all-zeros \
+             flood runs on a FOREIGN default-config session; isolation must keep its \
+             drone_id==0 nodes out of A and B entirely (see the [SA-1] reconciliation on \
+             this fn for why all-zeros is foreign, not in-network)"
+        );
+        assert!(
+            garbage_pattern_arrivals > 0,
+            "no garbage-pattern node (drone_id == {GARBAGE_PATTERN_DRONE_ID:#010x}) ever \
+             reached A or B — the garbage flood is not on the pair's claimed net \
+             (dead-group hollowing)"
+        );
+        assert!(
+            peer_node_arrivals > 0,
+            "no real-peer node (drone_id in 100..{}) ever reached A or B — the peer load \
+             is not on the pair's claimed net (dead-group hollowing)",
+            100 + REAL_PEERS
+        );
     }
 }

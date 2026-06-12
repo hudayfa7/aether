@@ -20,7 +20,13 @@ int32_t aether_plan_next_target(const float *odom,
                                 uint64_t timestamp_nanos,
                                 float *target_out);
 
-int32_t aether_planner_init(uint32_t drone_id, float swarm_penalty, float pheromone_decay_sec);
+int32_t aether_planner_init(uint32_t drone_id,
+                            float swarm_penalty,
+                            float pheromone_decay_sec,
+                            uint32_t gain_band_mode,
+                            float flight_band_min_z,
+                            float flight_band_max_z,
+                            float gain_band_margin_z);
 
 void aether_planner_shutdown(void);
 

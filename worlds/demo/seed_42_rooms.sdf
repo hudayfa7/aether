@@ -1,0 +1,126 @@
+<sdf version='1.9'>
+  <world name='aether_gen_seed_42'>
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+    <plugin name='gz::sim::systems::Physics' filename='gz-sim-physics-system'/>
+    <plugin name='gz::sim::systems::UserCommands' filename='gz-sim-user-commands-system'/>
+    <plugin name='gz::sim::systems::SceneBroadcaster' filename='gz-sim-scene-broadcaster-system'/>
+    <plugin name='gz::sim::systems::Contact' filename='gz-sim-contact-system'/>
+    <plugin name='gz::sim::systems::Imu' filename='gz-sim-imu-system'/>
+    <plugin name='gz::sim::systems::AirPressure' filename='gz-sim-air-pressure-system'/>
+    <plugin name='gz::sim::systems::Sensors' filename='gz-sim-sensors-system'>
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type='adiabatic'/>
+    <scene>
+      <grid>false</grid>
+      <ambient>0.4 0.4 0.4 1</ambient>
+      <background>0.7 0.7 0.7 1</background>
+      <shadows>true</shadows>
+    </scene>
+    <model name='ground_plane'>
+      <static>true</static>
+      <link name='link'>
+        <collision name='collision'>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>1 1</size>
+            </plane>
+          </geometry>
+          <surface>
+            <friction>
+              <ode/>
+            </friction>
+            <bounce/>
+            <contact/>
+          </surface>
+        </collision>
+        <visual name='visual'>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+          <material>
+            <ambient>0.8 0.8 0.8 1</ambient>
+            <diffuse>0.8 0.8 0.8 1</diffuse>
+            <specular>0.8 0.8 0.8 1</specular>
+          </material>
+        </visual>
+        <pose>0 0 0 0 -0 0</pose>
+        <inertial>
+          <pose>0 0 0 0 -0 0</pose>
+          <mass>1</mass>
+          <inertia>
+            <ixx>1</ixx>
+            <ixy>0</ixy>
+            <ixz>0</ixz>
+            <iyy>1</iyy>
+            <iyz>0</iyz>
+            <izz>1</izz>
+          </inertia>
+        </inertial>
+        <enable_wind>false</enable_wind>
+      </link>
+      <pose>0 0 0 0 -0 0</pose>
+      <self_collide>false</self_collide>
+    </model>
+    <light name='sunUTC' type='directional'>
+      <pose>0 0 500 0 -0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <intensity>1</intensity>
+      <direction>0.001 0.625 -0.78</direction>
+      <diffuse>0.904 0.904 0.904 1</diffuse>
+      <specular>0.271 0.271 0.271 1</specular>
+      <attenuation>
+        <range>2000</range>
+        <linear>0</linear>
+        <constant>1</constant>
+        <quadratic>0</quadratic>
+      </attenuation>
+      <spot>
+        <inner_angle>0</inner_angle>
+        <outer_angle>0</outer_angle>
+        <falloff>0</falloff>
+      </spot>
+    </light>
+
+    <!-- AETHER generated room (seed 42): 36.3943m square, opaque roof at 12.0000m, 20 obstacles -->
+    <model name='wall_north'><static>true</static><pose>0.0000 18.1971 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>36.5943 0.2000 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>36.5943 0.2000 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='wall_south'><static>true</static><pose>0.0000 -18.1971 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>36.5943 0.2000 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>36.5943 0.2000 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='wall_east'><static>true</static><pose>18.1971 0.0000 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.2000 36.5943 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>0.2000 36.5943 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='wall_west'><static>true</static><pose>-18.1971 0.0000 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.2000 36.5943 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>0.2000 36.5943 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='roof'><static>true</static><pose>0.0000 0.0000 11.9000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>36.5943 36.5943 0.2000</size></box></geometry></collision><visual name='v'><geometry><box><size>36.5943 36.5943 0.2000</size></box></geometry><material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material></visual></link></model>
+    <model name='part_v_n'><static>true</static><pose>-5.1000 -8.0986 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.2000 20.1971 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>0.2000 20.1971 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='part_v_s'><static>true</static><pose>5.1000 8.0986 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.2000 20.1971 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>0.2000 20.1971 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='part_h_e'><static>true</static><pose>-8.0986 5.1000 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>20.1971 0.2000 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>20.1971 0.2000 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='part_h_w'><static>true</static><pose>8.0986 -5.1000 6.0000 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>20.1971 0.2000 12.0000</size></box></geometry></collision><visual name='v'><geometry><box><size>20.1971 0.2000 12.0000</size></box></geometry><material><ambient>0.6 0.4 0.3 1</ambient><diffuse>0.6 0.4 0.3 1</diffuse></material></visual></link></model>
+    <model name='obstacle_1'><static>true</static><pose>8.3642 6.2500 1.1251 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.4116</radius><length>2.2501</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.4116</radius><length>2.2501</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_2'><static>true</static><pose>-16.5381 -9.8962 5.4609 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.5110</radius><length>10.9218</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.5110</radius><length>10.9218</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_3'><static>true</static><pose>-9.8951 3.1596 3.5268 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.3994</radius><length>7.0536</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.3994</radius><length>7.0536</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_4'><static>true</static><pose>-11.9853 15.9057 5.0472 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.7029</radius><length>10.0943</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.7029</radius><length>10.0943</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_5'><static>true</static><pose>12.3352 3.6820 2.6830 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.3484</radius><length>5.3659</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.3484</radius><length>5.3659</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_6'><static>true</static><pose>7.0073 -15.5572 5.0356 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.1362 1.5731 10.0713</size></box></geometry></collision><visual name='v'><geometry><box><size>1.1362 1.5731 10.0713</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_7'><static>true</static><pose>-9.4898 -14.1702 2.1395 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.3399</radius><length>4.2790</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.3399</radius><length>4.2790</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_8'><static>true</static><pose>-10.1167 -8.1152 2.3899 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.9648 0.9702 4.7797</size></box></geometry></collision><visual name='v'><geometry><box><size>0.9648 0.9702 4.7797</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_9'><static>true</static><pose>7.9645 -11.7002 5.6833 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.2091 0.7711 11.3665</size></box></geometry></collision><visual name='v'><geometry><box><size>1.2091 0.7711 11.3665</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_10'><static>true</static><pose>6.3689 11.8278 2.8973 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.2400 1.1569 5.7946</size></box></geometry></collision><visual name='v'><geometry><box><size>1.2400 1.1569 5.7946</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_11'><static>true</static><pose>-6.5629 -8.2596 4.8800 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.3161</radius><length>9.7600</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.3161</radius><length>9.7600</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_12'><static>true</static><pose>14.2843 -1.4179 2.0549 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.4764 0.9147 4.1098</size></box></geometry></collision><visual name='v'><geometry><box><size>1.4764 0.9147 4.1098</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_13'><static>true</static><pose>-8.3118 2.9633 2.3244 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.5807</radius><length>4.6488</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.5807</radius><length>4.6488</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_14'><static>true</static><pose>17.6004 0.3370 5.4891 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.4097</radius><length>10.9782</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.4097</radius><length>10.9782</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_15'><static>true</static><pose>4.5224 10.3643 1.4545 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.3548</radius><length>2.9091</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.3548</radius><length>2.9091</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_16'><static>true</static><pose>16.5879 12.7040 3.1108 0 0 0</pose><link name='link'><collision name='c'><geometry><cylinder><radius>0.4908</radius><length>6.2216</length></cylinder></geometry></collision><visual name='v'><geometry><cylinder><radius>0.4908</radius><length>6.2216</length></cylinder></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_17'><static>true</static><pose>-13.3940 -2.2494 1.0574 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.2817 1.1370 2.1148</size></box></geometry></collision><visual name='v'><geometry><box><size>1.2817 1.1370 2.1148</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_18'><static>true</static><pose>0.0202 -11.0815 3.2686 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.4759 0.8634 6.5372</size></box></geometry></collision><visual name='v'><geometry><box><size>1.4759 0.8634 6.5372</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_19'><static>true</static><pose>3.7773 -12.0339 5.5631 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>0.8984 1.2389 11.1263</size></box></geometry></collision><visual name='v'><geometry><box><size>0.8984 1.2389 11.1263</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+    <model name='obstacle_20'><static>true</static><pose>-17.1861 -6.0511 4.8126 0 0 0</pose><link name='link'><collision name='c'><geometry><box><size>1.3786 1.1304 9.6251</size></box></geometry></collision><visual name='v'><geometry><box><size>1.3786 1.1304 9.6251</size></box></geometry><material><ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</diffuse></material></visual></link></model>
+  </world>
+</sdf>

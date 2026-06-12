@@ -6,6 +6,7 @@ mod planner;
 mod sampler;
 mod swarm;
 mod voxel_grid;
+mod world_memory;
 
 /// # Safety
 /// The caller must uphold this function's pointer and length contracts.
@@ -32,8 +33,20 @@ pub extern "C" fn aether_planner_init(
     drone_id: u32,
     swarm_penalty: f32,
     pheromone_decay_sec: f32,
+    gain_band_mode: u32,
+    flight_band_min_z: f32,
+    flight_band_max_z: f32,
+    gain_band_margin_z: f32,
 ) -> i32 {
-    planner::init(drone_id, swarm_penalty, pheromone_decay_sec)
+    planner::init_with_band(
+        drone_id,
+        swarm_penalty,
+        pheromone_decay_sec,
+        gain_band_mode,
+        flight_band_min_z,
+        flight_band_max_z,
+        gain_band_margin_z,
+    )
 }
 
 #[no_mangle]
