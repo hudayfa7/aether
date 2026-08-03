@@ -846,7 +846,7 @@ mod tests {
         );
         assert!(
             !band_window_intersection_is_empty(Some((0.0, 4.5)), -5.0, 0.2, 50),
-            "the demo gain band overlaps the initial window"
+            "the run-1..4 gain band overlaps the initial window"
         );
 
         assert!(
@@ -872,5 +872,100 @@ mod tests {
                 "disabled band reported empty at origin_z={origin_z}"
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_kernel_registered_wall_plane_zero_gain_beyond() {
+        if !cuda_available() {
+            return;
+        }
+
+        let build = |with_wall: bool| {
+            let mut grid = VoxelGrid::new(40, 40, 20, 0.2);
+            for ix in 0..20 {
+                for iy in 0..40 {
+                    for iz in 0..20 {
+                        grid.set_voxel(ix, iy, iz, FREE);
+                    }
+                }
+            }
+            if with_wall {
+                for iy in 0..40 {
+                    for iz in 0..20 {
+                        grid.set_voxel(20, iy, iz, OCCUPIED);
+                    }
+                }
+            }
+            grid
+        };
+        let band = Some((0.0_f32, 4.0));
+        let candidates = vec![[2.0_f32, 4.0, 2.0]];
+
+        let open = compute_gains(&build(false), &candidates, 40, band)
+            .expect("CUDA launch failed (control)");
+        assert!(
+            open[0] > 0,
+            "positive control failed: with the plane ABSENT the fixture \
+             mints no gain — the exact-zero assert below would be vacuous"
+        );
+
+        let walled = compute_gains(&build(true), &candidates, 40, band)
+            .expect("CUDA launch failed (walled)");
+        assert_eq!(
+            walled[0], 0,
+            "a fully-registered 1-voxel wall plane must stop EVERY \
+             counting ray — {} UNKNOWN voxels were counted beyond the \
+             plane (counting-march plane-skip regression)",
+            walled[0]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn test_kernel_down_going_band_entry_counts_far_side_unknown() {
+        if !cuda_available() {
+            return;
+        }
+
+        let band = Some((0.0_f32, 2.0));
+        let build = |full_z_wall: bool| {
+            let mut grid = VoxelGrid::new(40, 40, 30, 0.2);
+            for ix in 0..20 {
+                for iy in 0..40 {
+                    for iz in 0..30 {
+                        grid.set_voxel(ix, iy, iz, FREE);
+                    }
+                }
+            }
+            let wall_top = if full_z_wall { 30 } else { 11 };
+            for iy in 0..40 {
+                for iz in 0..wall_top {
+                    grid.set_voxel(20, iy, iz, OCCUPIED);
+                }
+            }
+            grid
+        };
+        let candidates = vec![[2.0_f32, 4.0, 4.1]];
+
+        let gapped = compute_gains(&build(false), &candidates, 40, band)
+            .expect("CUDA launch failed (gapped)");
+        let control = compute_gains(&build(true), &candidates, 40, band)
+            .expect("CUDA launch failed (control)");
+
+        assert!(
+            gapped[0] > 0,
+            "the DESIGNED down-going channel is dead: no ray crossed the \
+             plane at unregistered above-band z and counted far-side \
+             in-band UNKNOWN on band ENTRY — band-entry counting \
+             (raycast_kernel.cu:153-158) is broken, which would also zero \
+             legitimate below-band-candidate gain"
+        );
+        assert_eq!(
+            control[0], 0,
+            "full-z-registered control must score exactly 0 (got {}) — \
+             the channel widened past the registered plane",
+            control[0]
+        );
     }
 }

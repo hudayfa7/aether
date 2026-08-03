@@ -14,13 +14,17 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <cstdint>
 #include <cmath>
 #include <chrono>
 #include <algorithm>
+#include <array>
 
 extern "C" {
 #include "aether_ros_bridge/aether_core_ffi.h"
 }
+
+#include "aether_ros_bridge/odom_pairing.hpp"
 
 using namespace std::chrono_literals;
 
@@ -30,6 +34,10 @@ constexpr size_t MAX_VIZ_GRID_VOXELS = 1'000'000;
 constexpr size_t MAX_VIZ_GRAPH_NODES = 1024;
 constexpr size_t MAX_VIZ_GRAPH_EDGES = 4096;
 constexpr size_t MAX_VIZ_PATH_WAYPOINTS = 256;
+constexpr size_t MAX_VIZ_FRONTIER_CLUSTERS = 256;
+
+constexpr size_t ODOM_RING_CAPACITY = 128;
+constexpr int64_t ODOM_STALE_FALLBACK_NS = 500000000;
 }
 
 class ExplorationNode : public rclcpp::Node {
@@ -67,7 +75,7 @@ public:
         const double flight_band_max_z_param =
             declare_parameter<double>("flight_band_max_z", 3.5);
         const double gain_band_margin_z_param =
-            declare_parameter<double>("gain_band_margin_z", 1.0);
+            declare_parameter<double>("gain_band_margin_z", 0.0);
         const uint32_t gain_band_mode =
             static_cast<uint32_t>(gain_band_mode_param);
         const float flight_band_min_z =
@@ -97,7 +105,7 @@ public:
         odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
             "odom", rclcpp::SensorDataQoS(),
             [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
-                latest_odom_ = *msg;
+                push_odom_sample(*msg);
                 odom_received_ = true;
             });
 
@@ -124,6 +132,8 @@ public:
             "aether/viz/graph_edges", viz_qos);
         viz_global_path_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
             "aether/viz/global_path", viz_qos);
+        viz_frontiers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+            "aether/viz/frontiers", viz_qos);
 
         grid_buffer_.resize(MAX_VIZ_GRID_VOXELS);
         candidate_buffer_.resize(MAX_VIZ_CANDIDATES * 3);
@@ -132,6 +142,8 @@ public:
         graph_frontier_buffer_.resize(MAX_VIZ_GRAPH_NODES);
         graph_edge_buffer_.resize(MAX_VIZ_GRAPH_EDGES * 6);
         path_buffer_.resize(MAX_VIZ_PATH_WAYPOINTS * 3);
+        frontier_centroid_buffer_.resize(MAX_VIZ_FRONTIER_CLUSTERS * 3);
+        frontier_cell_count_buffer_.resize(MAX_VIZ_FRONTIER_CLUSTERS);
 
         viz_timer_ = create_wall_timer(
             200ms, [this]() { publish_visualization(); });
@@ -167,14 +179,24 @@ private:
             }
         }
 
-        float odom_flat[7];
-        odom_flat[0] = static_cast<float>(latest_odom_.pose.pose.position.x);
-        odom_flat[1] = static_cast<float>(latest_odom_.pose.pose.position.y);
-        odom_flat[2] = static_cast<float>(latest_odom_.pose.pose.position.z);
-        odom_flat[3] = static_cast<float>(latest_odom_.pose.pose.orientation.x);
-        odom_flat[4] = static_cast<float>(latest_odom_.pose.pose.orientation.y);
-        odom_flat[5] = static_cast<float>(latest_odom_.pose.pose.orientation.z);
-        odom_flat[6] = static_cast<float>(latest_odom_.pose.pose.orientation.w);
+        const int64_t cloud_stamp_ns =
+            rclcpp::Time(msg->header.stamp).nanoseconds();
+        const OdomPairing pairing = select_odom_for_cloud(
+            odom_ring_stamps_.data(), odom_ring_count_, odom_ring_last_,
+            cloud_stamp_ns, ODOM_STALE_FALLBACK_NS);
+        if (pairing.index < 0) {
+            return;
+        }
+        if (pairing.stale_fallback) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "odom pairing stale: nearest buffered odom older than cloud by > %lld ms"
+                " — planning on latest-arrival pose (%lld ms older than cloud)",
+                static_cast<long long>(ODOM_STALE_FALLBACK_NS / 1000000),
+                static_cast<long long>(
+                    (cloud_stamp_ns - odom_ring_stamps_[odom_ring_last_]) / 1000000));
+        }
+        const float* odom_flat =
+            odom_ring_flat_[static_cast<size_t>(pairing.index)].data();
 
         size_t point_step = cloud_ptr->point_step;
         size_t point_count = cloud_ptr->width * cloud_ptr->height;
@@ -221,6 +243,23 @@ private:
         target_pub_->publish(target_msg);
     }
 
+    void push_odom_sample(const nav_msgs::msg::Odometry& msg) {
+        const size_t i = odom_ring_next_;
+        odom_ring_stamps_[i] = rclcpp::Time(msg.header.stamp).nanoseconds();
+        odom_ring_flat_[i][0] = static_cast<float>(msg.pose.pose.position.x);
+        odom_ring_flat_[i][1] = static_cast<float>(msg.pose.pose.position.y);
+        odom_ring_flat_[i][2] = static_cast<float>(msg.pose.pose.position.z);
+        odom_ring_flat_[i][3] = static_cast<float>(msg.pose.pose.orientation.x);
+        odom_ring_flat_[i][4] = static_cast<float>(msg.pose.pose.orientation.y);
+        odom_ring_flat_[i][5] = static_cast<float>(msg.pose.pose.orientation.z);
+        odom_ring_flat_[i][6] = static_cast<float>(msg.pose.pose.orientation.w);
+        odom_ring_last_ = i;
+        odom_ring_next_ = (i + 1) % ODOM_RING_CAPACITY;
+        if (odom_ring_count_ < ODOM_RING_CAPACITY) {
+            ++odom_ring_count_;
+        }
+    }
+
     void publish_visualization() {
         publish_voxel_grid();
         publish_candidates();
@@ -228,6 +267,7 @@ private:
         publish_graph_nodes();
         publish_graph_edges();
         publish_global_path();
+        publish_frontiers();
     }
 
     void publish_voxel_grid() {
@@ -556,7 +596,12 @@ private:
         text.pose.position.z = drone_pos[2] + 1.0;
         text.pose.orientation.w = 1.0;
         text.scale.z = 0.5;
-        if (mode == 1) {
+        if (mode == 2) {
+            text.color.r = 0.2f;
+            text.color.g = 0.8f;
+            text.color.b = 1.0f;
+            text.text = "DONE streak=" + std::to_string(streak);
+        } else if (mode == 1) {
             text.color.r = 1.0f;
             text.color.g = 0.5f;
             text.color.b = 0.0f;
@@ -573,6 +618,53 @@ private:
         viz_global_path_pub_->publish(arr);
     }
 
+    void publish_frontiers() {
+        uint32_t cluster_count = 0;
+        int rc = aether_get_frontier_clusters(
+            frontier_centroid_buffer_.data(), frontier_centroid_buffer_.size(),
+            frontier_cell_count_buffer_.data(), frontier_cell_count_buffer_.size(),
+            &cluster_count);
+        if (rc != 0) {
+            return;
+        }
+
+        visualization_msgs::msg::MarkerArray arr;
+        visualization_msgs::msg::Marker clear_marker;
+        clear_marker.header.frame_id = target_frame_;
+        clear_marker.header.stamp = now();
+        clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        arr.markers.push_back(clear_marker);
+
+        arr.markers.reserve(cluster_count + 1);
+        for (uint32_t i = 0; i < cluster_count; ++i) {
+            visualization_msgs::msg::Marker m;
+            m.header.frame_id = target_frame_;
+            m.header.stamp = now();
+            m.ns = "aether_frontiers";
+            m.id = static_cast<int>(i);
+            m.type = visualization_msgs::msg::Marker::SPHERE;
+            m.action = visualization_msgs::msg::Marker::ADD;
+            m.pose.position.x = frontier_centroid_buffer_[i * 3 + 0];
+            m.pose.position.y = frontier_centroid_buffer_[i * 3 + 1];
+            m.pose.position.z = frontier_centroid_buffer_[i * 3 + 2];
+            m.pose.orientation.w = 1.0;
+            const float count_f =
+                static_cast<float>(frontier_cell_count_buffer_[i]);
+            const float diameter =
+                std::clamp(0.15f * std::cbrt(count_f), 0.3f, 1.5f);
+            m.scale.x = diameter;
+            m.scale.y = diameter;
+            m.scale.z = diameter;
+            m.color.r = 1.0f;
+            m.color.g = 0.0f;
+            m.color.b = 1.0f;
+            m.color.a = 0.55f;
+            arr.markers.push_back(m);
+        }
+
+        viz_frontiers_pub_->publish(arr);
+    }
+
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
@@ -583,9 +675,14 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_graph_nodes_pub_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr viz_graph_edges_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_global_path_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_frontiers_pub_;
     rclcpp::TimerBase::SharedPtr viz_timer_;
 
-    nav_msgs::msg::Odometry latest_odom_;
+    std::array<int64_t, ODOM_RING_CAPACITY> odom_ring_stamps_{};
+    std::array<std::array<float, 7>, ODOM_RING_CAPACITY> odom_ring_flat_{};
+    size_t odom_ring_count_ = 0;
+    size_t odom_ring_next_ = 0;
+    size_t odom_ring_last_ = 0;
     bool odom_received_ = false;
 
     std::string target_frame_;
@@ -599,6 +696,8 @@ private:
     std::vector<uint8_t> graph_frontier_buffer_;
     std::vector<float> graph_edge_buffer_;
     std::vector<float> path_buffer_;
+    std::vector<float> frontier_centroid_buffer_;
+    std::vector<uint32_t> frontier_cell_count_buffer_;
 };
 
 int main(int argc, char** argv) {

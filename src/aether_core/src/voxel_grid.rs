@@ -6,6 +6,8 @@ pub const UNKNOWN: u8 = 0;
 pub const FREE: u8 = 1;
 pub const OCCUPIED: u8 = 2;
 
+pub type DirtyBox = ([i32; 3], [i32; 3]);
+
 pub struct VoxelGrid {
     data: Vec<u8>,
     dim_x: usize,
@@ -118,6 +120,21 @@ impl VoxelGrid {
         ]
     }
 
+    pub fn get_voxel_world(&self, gv: [i32; 3]) -> Option<u8> {
+        let origin_voxel = self.origin_voxel();
+        let ix = i64::from(gv[0]) - i64::from(origin_voxel[0]);
+        let iy = i64::from(gv[1]) - i64::from(origin_voxel[1]);
+        let iz = i64::from(gv[2]) - i64::from(origin_voxel[2]);
+        if ix < 0 || iy < 0 || iz < 0 {
+            return None;
+        }
+        let (ix, iy, iz) = (ix as usize, iy as usize, iz as usize);
+        if !self.in_bounds(ix, iy, iz) {
+            return None;
+        }
+        Some(self.data[self.index(ix, iy, iz)])
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn world_memory(&self) -> Option<&WorldMemory> {
         self.memory.as_ref()
@@ -130,19 +147,49 @@ impl VoxelGrid {
         (ix, iy, iz)
     }
 
-    pub fn insert_cloud(&mut self, cloud: &[f32], origin: &[f32; 3]) {
+    pub fn insert_cloud(&mut self, cloud: &[f32], origin: &[f32; 3]) -> Option<DirtyBox> {
         if !origin[0].is_finite() || !origin[1].is_finite() || !origin[2].is_finite() {
-            return;
+            return None;
         }
         let (ox, oy, oz) = self.world_to_grid_signed(origin[0], origin[1], origin[2]);
+
+        let mut lo = [ox, oy, oz];
+        let mut hi = [ox, oy, oz];
+        let mut traced_any = false;
 
         for point in cloud.chunks_exact(3) {
             if !point[0].is_finite() || !point[1].is_finite() || !point[2].is_finite() {
                 continue;
             }
             let (px, py, pz) = self.world_to_grid_signed(point[0], point[1], point[2]);
+            lo = [lo[0].min(px), lo[1].min(py), lo[2].min(pz)];
+            hi = [hi[0].max(px), hi[1].max(py), hi[2].max(pz)];
+            traced_any = true;
             self.trace_ray(ox, oy, oz, px, py, pz);
         }
+
+        if !traced_any {
+            return None;
+        }
+
+        let dims = [
+            self.dim_x as isize,
+            self.dim_y as isize,
+            self.dim_z as isize,
+        ];
+        let origin_voxel = self.origin_voxel();
+        let mut min_gv = [0_i32; 3];
+        let mut max_gv = [0_i32; 3];
+        for axis in 0..3 {
+            let lo_w = lo[axis].max(0);
+            let hi_w = hi[axis].min(dims[axis] - 1);
+            if lo_w > hi_w {
+                return None;
+            }
+            min_gv[axis] = origin_voxel[axis] + lo_w as i32;
+            max_gv[axis] = origin_voxel[axis] + hi_w as i32;
+        }
+        Some((min_gv, max_gv))
     }
 
     fn trace_ray(&mut self, x0: isize, y0: isize, z0: isize, x1: isize, y1: isize, z1: isize) {
@@ -324,6 +371,96 @@ impl VoxelGrid {
         }
 
         !self.is_occupied_signed(x1, y1, z1)
+    }
+
+    pub fn supercover_line_of_sight(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        const TIE_EPS: f64 = 1e-6;
+        let origin = [
+            self.origin_x as f64,
+            self.origin_y as f64,
+            self.origin_z as f64,
+        ];
+        let res = self.resolution as f64;
+        let mut ua = [0.0_f64; 3];
+        let mut ub = [0.0_f64; 3];
+        for axis in 0..3 {
+            ua[axis] = (a[axis] as f64 - origin[axis]) / res;
+            ub[axis] = (b[axis] as f64 - origin[axis]) / res;
+        }
+        let start_cell = [
+            ua[0].floor() as isize,
+            ua[1].floor() as isize,
+            ua[2].floor() as isize,
+        ];
+        let d = [ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2]];
+        if d == [0.0, 0.0, 0.0] {
+            return true;
+        }
+
+        let mut events: Vec<f64> = vec![0.0, 1.0];
+        for axis in 0..3 {
+            if d[axis] == 0.0 {
+                continue;
+            }
+            let (lo, hi) = if ua[axis] <= ub[axis] {
+                (ua[axis], ub[axis])
+            } else {
+                (ub[axis], ua[axis])
+            };
+            let first = lo.ceil() as i64;
+            let last = hi.floor() as i64;
+            for k in first..=last {
+                let t = (k as f64 - ua[axis]) / d[axis];
+                if (0.0..=1.0).contains(&t) {
+                    events.push(t);
+                }
+            }
+        }
+        events.sort_by(|x, y| x.partial_cmp(y).expect("event times are finite"));
+
+        let blocked_at = |t: f64| -> bool {
+            let mut per_axis = [[None, None]; 3];
+            for axis in 0..3 {
+                let u = ua[axis] + t * d[axis];
+                let base = u.floor();
+                let cell = base as isize;
+                per_axis[axis][0] = Some(cell);
+                let frac = u - base;
+                if frac < TIE_EPS {
+                    per_axis[axis][1] = Some(cell - 1);
+                } else if frac > 1.0 - TIE_EPS {
+                    per_axis[axis][1] = Some(cell + 1);
+                }
+            }
+            for &cx in per_axis[0].iter().flatten() {
+                for &cy in per_axis[1].iter().flatten() {
+                    for &cz in per_axis[2].iter().flatten() {
+                        if [cx, cy, cz] == start_cell {
+                            continue;
+                        }
+                        if self.is_occupied_signed(cx, cy, cz) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        for pair in events.windows(2) {
+            if blocked_at((pair[0] + pair[1]) * 0.5) {
+                return false;
+            }
+        }
+        for &t in &events {
+            if blocked_at(t) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn needs_recenter(&self, wx: f32, wy: f32, wz: f32, margin_frac: f32) -> bool {
@@ -602,6 +739,31 @@ mod tests {
         let cloud2 = [0.5_f32, 0.1, 0.1];
         grid.insert_cloud(&cloud2, &origin);
         assert_eq!(grid.get_voxel(2, 0, 0), OCCUPIED);
+    }
+
+    #[test]
+    fn test_characterized_latest_wins_overshoot_erases_wall() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        let origin = [5.0_f32, 5.0, 5.0];
+
+        let cell_a = grid.world_to_grid(7.1, 5.0, 5.0).expect("cell A in window");
+        let cell_b = grid.world_to_grid(7.3, 5.0, 5.0).expect("cell B in window");
+        let cell_o = grid
+            .world_to_grid(5.0, 5.0, 5.0)
+            .expect("origin cell in window");
+        assert_eq!(cell_b.0, cell_a.0 + 1);
+        assert_eq!((cell_b.1, cell_b.2), (cell_a.1, cell_a.2));
+
+        grid.insert_cloud(&[7.1, 5.0, 5.0], &origin);
+        assert_eq!(grid.get_voxel(cell_a.0, cell_a.1, cell_a.2), OCCUPIED);
+
+        grid.insert_cloud(&[7.3, 5.0, 5.0], &origin);
+
+        assert_eq!(grid.get_voxel(cell_a.0, cell_a.1, cell_a.2), FREE);
+        assert_eq!(grid.get_voxel(cell_b.0, cell_b.1, cell_b.2), OCCUPIED);
+        for ix in cell_o.0..cell_a.0 {
+            assert_eq!(grid.get_voxel(ix, cell_a.1, cell_a.2), FREE);
+        }
     }
 
     #[test]
@@ -1313,5 +1475,423 @@ mod tests {
             "departing-and-returning voxel lost its state — capture/fill \
              GVox keys corrupted under the recenter chain"
         );
+    }
+
+    fn assert_changed_voxels_covered(grid: &VoxelGrid, before: &[u8], dirty: DirtyBox) -> usize {
+        let (dim_x, dim_y, _) = grid.dims();
+        let ov = grid.origin_voxel();
+        let (lo, hi) = dirty;
+        let mut changed = 0;
+        for (idx, (&b, &a)) in before.iter().zip(grid.data().iter()).enumerate() {
+            if b == a {
+                continue;
+            }
+            changed += 1;
+            let iz = idx / (dim_x * dim_y);
+            let rem = idx % (dim_x * dim_y);
+            let iy = rem / dim_x;
+            let ix = rem % dim_x;
+            let gv = [ov[0] + ix as i32, ov[1] + iy as i32, ov[2] + iz as i32];
+            for axis in 0..3 {
+                assert!(
+                    (lo[axis]..=hi[axis]).contains(&gv[axis]),
+                    "state-changed voxel at window ({ix},{iy},{iz}) / GVox \
+                     {gv:?} escapes the dirty box {lo:?}..={hi:?} on axis \
+                     {axis}",
+                );
+            }
+        }
+        changed
+    }
+
+    #[test]
+    fn test_dirty_box_covers_every_state_changed_voxel() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        grid.set_origin(-10.0, -10.0, -5.0);
+        let before: Vec<u8> = grid.data().to_vec();
+
+        let sensor = [0.1_f32, 0.1, 0.1];
+        let cloud = [
+            3.1_f32, 0.1, 0.1,
+            -2.9, 0.1, 0.1,
+            0.1, 3.1, 0.1,
+            0.1, -2.9, 0.1,
+            0.1, 0.1, 2.1,
+            0.1, 0.1, -1.9,
+            15.1, 0.1, 0.1,
+        ];
+        let dirty = grid
+            .insert_cloud(&cloud, &sensor)
+            .expect("finite segments traced — must return Some");
+
+        let changed = assert_changed_voxels_covered(&grid, &before, dirty);
+        assert!(
+            changed > 0,
+            "fixture must change voxels — a zero-change conservation \
+             check is vacuous"
+        );
+    }
+
+    #[test]
+    fn test_dirty_box_includes_sensor_origin_voxel() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        grid.set_origin(-10.0, -10.0, -5.0);
+
+        let sensor = [0.1_f32, 0.1, 0.1];
+        let cloud = [3.1_f32, 0.1, 0.1];
+        let (min_gv, max_gv) = grid
+            .insert_cloud(&cloud, &sensor)
+            .expect("one finite segment traced");
+
+        assert_eq!(grid.get_voxel(50, 50, 25), FREE);
+        assert_eq!(min_gv, [0, 0, 0], "origin cell GVox must be box.0");
+        assert_eq!(max_gv, [15, 0, 0], "endpoint cell GVox must be box.1");
+    }
+
+    #[test]
+    fn test_dirty_box_none_when_no_finite_segment() {
+        let mut grid = mem_grid();
+        grid.insert_cloud(&[7.1, 10.1, 5.1], &[5.1, 10.1, 5.1]);
+        let before: Vec<u8> = grid.data().to_vec();
+
+        assert_eq!(grid.insert_cloud(&[], &[10.1, 10.1, 5.1]), None);
+        assert_eq!(grid.data(), &before[..], "empty cloud must not touch data");
+
+        let junk = [
+            f32::INFINITY,
+            0.1,
+            0.1,
+            f32::NEG_INFINITY,
+            0.1,
+            0.1,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+        ];
+        assert_eq!(grid.insert_cloud(&junk, &[10.1, 10.1, 5.1]), None);
+        assert_eq!(grid.data(), &before[..], "junk cloud must not touch data");
+
+        assert_eq!(
+            grid.insert_cloud(&[7.1, 10.1, 5.1], &[f32::NAN, 10.1, 5.1]),
+            None
+        );
+        assert_eq!(
+            grid.data(),
+            &before[..],
+            "NaN origin must drop the whole cloud"
+        );
+    }
+
+    #[test]
+    fn test_dirty_box_ignores_non_finite_points_in_mixed_cloud() {
+        let mut mixed_grid = mem_grid();
+        let mut clean_grid = mem_grid();
+        let sensor = [10.1_f32, 10.1, 5.1];
+
+        let finite_a = [12.1_f32, 10.1, 5.1];
+        let finite_b = [10.1_f32, 8.1, 4.1];
+        let mixed = [
+            finite_a[0],
+            finite_a[1],
+            finite_a[2],
+            f32::INFINITY,
+            10.1,
+            5.1,
+            finite_b[0],
+            finite_b[1],
+            finite_b[2],
+            f32::NEG_INFINITY,
+            10.1,
+            5.1,
+            10.1,
+            f32::NAN,
+            5.1,
+        ];
+        let clean = [
+            finite_a[0],
+            finite_a[1],
+            finite_a[2],
+            finite_b[0],
+            finite_b[1],
+            finite_b[2],
+        ];
+
+        let box_mixed = mixed_grid.insert_cloud(&mixed, &sensor);
+        let box_clean = clean_grid.insert_cloud(&clean, &sensor);
+
+        assert!(box_clean.is_some(), "twin fixture must trace");
+        assert_eq!(
+            box_mixed, box_clean,
+            "non-finite points poisoned the box — saturating casts reached \
+             the min/max accumulation"
+        );
+        assert_eq!(
+            mixed_grid.data(),
+            clean_grid.data(),
+            "mixed cloud and its finite subset must produce identical grids"
+        );
+    }
+
+    #[test]
+    fn test_dirty_box_clamps_to_window() {
+        let mut grid = mem_grid();
+        let before: Vec<u8> = grid.data().to_vec();
+        let sensor = [10.1_f32, 10.1, 5.1];
+        let cloud = [60.1_f32, 10.1, 5.1];
+        let dirty = grid
+            .insert_cloud(&cloud, &sensor)
+            .expect("partial in-window ray must yield a box");
+        let ov = grid.origin_voxel();
+        let (dim_x, _, _) = grid.dims();
+        assert_eq!(
+            dirty.1[0],
+            ov[0] + dim_x as i32 - 1,
+            "box must clamp EXACTLY to the +x face (origin_voxel x + dim_x - 1)"
+        );
+        assert_eq!(dirty.0, [50, 50, 25], "min corner = sensor cell GVox");
+        assert_eq!(dirty.1, [99, 50, 25], "max corner = clamped face cell");
+        let changed = assert_changed_voxels_covered(&grid, &before, dirty);
+        assert!(changed > 0, "partial ray must have marked in-window cells");
+
+        let mut outside = mem_grid();
+        let before_out: Vec<u8> = outside.data().to_vec();
+        let result = outside.insert_cloud(&[32.1_f32, 10.1, 5.1], &[30.1, 10.1, 5.1]);
+        assert_eq!(
+            result, None,
+            "wholly out-of-window insertion must encode the empty \
+             intersection as None, never an inverted box"
+        );
+        assert_eq!(
+            outside.data(),
+            &before_out[..],
+            "wholly out-of-window insertion must leave the grid untouched"
+        );
+    }
+
+    #[test]
+    fn test_dirty_box_reobservation_returns_same_box_not_none() {
+        let mut grid = mem_grid();
+        let sensor = [10.1_f32, 10.1, 5.1];
+        let cloud = [12.1_f32, 10.1, 5.1, 10.1, 12.1, 5.1, 10.1, 10.1, 6.1];
+
+        let first = grid
+            .insert_cloud(&cloud, &sensor)
+            .expect("first insertion must yield a box");
+        let after_first: Vec<u8> = grid.data().to_vec();
+
+        let second = grid
+            .insert_cloud(&cloud, &sensor)
+            .expect("re-observation must still yield a box");
+        assert_eq!(
+            grid.data(),
+            &after_first[..],
+            "precondition: the second insertion must be a provable grid \
+             no-op (identical cloud, identical marks)"
+        );
+        assert_eq!(
+            second, first,
+            "re-observation must return the SAME box element-wise — \
+             coverage semantics, not a diff"
+        );
+    }
+
+    #[test]
+    fn test_dirty_box_unaffected_by_recenter_fill_history() {
+        let mut grid_a = mem_grid();
+        grid_a.set_origin(2.0, 0.0, 0.0);
+
+        let mut grid_b = mem_grid();
+        grid_b.insert_cloud(&[7.1, 10.1, 5.1], &[5.1, 10.1, 5.1]);
+        scroll_away_and_back_x(&mut grid_b);
+        grid_b.recenter(12.0, 10.0, 5.0);
+
+        assert_eq!(
+            grid_a.origin_voxel(),
+            grid_b.origin_voxel(),
+            "precondition: both grids must sit at the same window W"
+        );
+        assert_eq!(grid_a.origin_voxel(), [10, 0, 0]);
+        assert!(
+            grid_b.data().iter().any(|&v| v != UNKNOWN),
+            "precondition: B's window must hold fill-restored content \
+             (otherwise the history exercised nothing)"
+        );
+
+        let sensor = [12.1_f32, 10.1, 5.1];
+        let cloud = [14.1_f32, 10.1, 5.1, 12.1, 12.1, 5.1];
+        let box_a = grid_a.insert_cloud(&cloud, &sensor);
+        let box_b = grid_b.insert_cloud(&cloud, &sensor);
+
+        assert!(box_a.is_some(), "fixture must trace");
+        assert_eq!(
+            box_a, box_b,
+            "identical (cloud, origin, window) must yield identical boxes \
+             — a recenter-history dependence means a pending-dirty \
+             accumulator or a window-local box leaked in"
+        );
+    }
+
+    #[test]
+    fn test_get_voxel_world_matches_get_voxel_across_recenter_chain() {
+        let mut grid = mem_grid();
+        grid.set_voxel(50, 50, 25, OCCUPIED);
+        grid.set_voxel(50, 50, 7, FREE);
+
+        const CHAIN: [i32; 21] = [
+            -5, 3, 13, -5, 7, -3, -7, -5, -3, 5, -5, 13, -3, -7, -9, 9, 9, 7, -7, 5, -7,
+        ];
+        let mut k_cum: i32 = 0;
+        for step in CHAIN {
+            k_cum += step;
+            let cz = 5.0_f32 + (k_cum as f32) * 0.2_f32;
+            grid.recenter(10.0, 10.0, cz);
+        }
+        assert_eq!(k_cum, 5, "chain net shift drifted from the documented K");
+
+        let ov = grid.origin_voxel();
+        assert_eq!(ov, [0, 0, 5], "net +5 z shift must move origin_voxel");
+        for (i, j, k) in [
+            (0_i32, 0_i32, 0_i32),
+            (99, 99, 49),
+            (50, 50, 25),
+            (50, 50, 20),
+            (50, 50, 2),
+        ] {
+            assert_eq!(
+                grid.get_voxel_world([ov[0] + i, ov[1] + j, ov[2] + k]),
+                Some(grid.get_voxel(i as usize, j as usize, k as usize)),
+                "gv/window round-trip diverged at window ({i},{j},{k})"
+            );
+        }
+
+        assert_eq!(
+            grid.get_voxel_world([50, 50, 25]),
+            Some(OCCUPIED),
+            "in-window-throughout voxel lost its state under its GVox"
+        );
+        assert_eq!(
+            grid.get_voxel_world([50, 50, 7]),
+            Some(FREE),
+            "departed-and-returned voxel lost its state under its GVox"
+        );
+    }
+
+    #[test]
+    fn test_get_voxel_world_none_outside_window_not_unknown() {
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        grid.set_origin(-10.0, -10.0, -5.0);
+        let ov = grid.origin_voxel();
+        assert_eq!(ov, [-50, -50, -25]);
+
+        grid.set_voxel(0, 0, 0, FREE);
+        grid.set_voxel(99, 99, 49, OCCUPIED);
+        assert_eq!(grid.get_voxel_world(ov), Some(FREE));
+        assert_eq!(
+            grid.get_voxel_world([ov[0] + 99, ov[1] + 99, ov[2] + 49]),
+            Some(OCCUPIED)
+        );
+        let mid = [ov[0] + 50, ov[1] + 50, ov[2] + 25];
+        assert_eq!(grid.get_voxel_world(mid), Some(UNKNOWN));
+
+        for probe in [
+            [ov[0] - 1, mid[1], mid[2]],
+            [ov[0] + 100, mid[1], mid[2]],
+            [mid[0], ov[1] - 1, mid[2]],
+            [mid[0], ov[1] + 100, mid[2]],
+            [mid[0], mid[1], ov[2] - 1],
+            [mid[0], mid[1], ov[2] + 50],
+        ] {
+            assert_eq!(
+                grid.get_voxel_world(probe),
+                None,
+                "one-past-face gv {probe:?} must answer None — reusing \
+                 get_voxel's OOB-returns-UNKNOWN here would mint evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_voxel_world_scrolled_in_state_not_phantom_unknown() {
+        let mut grid = mem_grid();
+        grid.set_voxel(25, 50, 25, FREE);
+        grid.set_voxel(26, 50, 25, FREE);
+        grid.set_voxel(27, 50, 25, FREE);
+
+        scroll_away_and_back_x(&mut grid);
+
+        for gv in [[25, 50, 25], [26, 50, 25], [27, 50, 25]] {
+            assert_eq!(
+                grid.get_voxel_world(gv),
+                Some(FREE),
+                "remembered cell {gv:?} reads phantom UNKNOWN after \
+                 scroll-back — the EX3b fill regressed under the accessor"
+            );
+        }
+        assert_eq!(grid.get_voxel_world([70, 70, 40]), Some(UNKNOWN));
+
+        grid.recenter(22.0, 10.0, 5.0);
+        let (ix, iy, iz) = grid.world_to_grid(30.1, 10.1, 5.1).unwrap();
+        grid.set_voxel(ix, iy, iz, FREE);
+        grid.recenter(10.0, 10.0, 5.0);
+        assert_eq!(
+            grid.world_memory().unwrap().load([150, 50, 25]),
+            FREE,
+            "precondition: memory must hold the far cell"
+        );
+        assert_eq!(
+            grid.get_voxel_world([150, 50, 25]),
+            None,
+            "out-of-window remembered cell must answer None — the \
+             accessor consulted WorldMemory (G4/G5 violation)"
+        );
+    }
+
+    #[test]
+    fn test_supercover_blocks_corner_tunnel_bresenham_passes() {
+        let mut grid = VoxelGrid::new(20, 20, 4, 0.2);
+        for i in 6..=15 {
+            grid.set_voxel(i, 21 - i, 0, OCCUPIED);
+        }
+        let a = [5.5 * 0.2, 5.5 * 0.2, 0.1];
+        let b = [16.5 * 0.2, 16.5 * 0.2, 0.1];
+        assert!(
+            grid.line_of_sight(a, b),
+            "graph-edge Bresenham must still thread the corner gap — its \
+             corner-cuttable semantics are deliberately unchanged at EX9"
+        );
+        assert!(
+            !grid.supercover_line_of_sight(a, b),
+            "supercover must visit the orthogonal cells at the corner \
+             crossing and report blocked (the part_v_n class)"
+        );
+    }
+
+    #[test]
+    fn test_supercover_unknown_transparent_start_cell_excluded() {
+        let mut grid = VoxelGrid::new(20, 20, 4, 0.2);
+        for ix in 5..=10 {
+            grid.set_voxel(ix, 5, 1, FREE);
+        }
+        assert!(
+            grid.supercover_line_of_sight([1.1, 1.1, 0.3], [2.9, 1.1, 0.3]),
+            "a segment crossing only FREE and UNKNOWN cells must be clear"
+        );
+        grid.set_voxel(5, 10, 1, OCCUPIED);
+        assert!(
+            grid.supercover_line_of_sight([1.1, 2.1, 0.3], [1.9, 2.1, 0.3]),
+            "the cell containing the start point must never be tested \
+             (one-cell start exclusion)"
+        );
+        grid.set_voxel(6, 10, 1, OCCUPIED);
+        assert!(
+            !grid.supercover_line_of_sight([1.1, 2.1, 0.3], [1.9, 2.1, 0.3]),
+            "OCCUPIED beyond the start cell must block"
+        );
+        assert!(
+            grid.supercover_line_of_sight([3.5, 1.1, 0.3], [6.0, 1.1, 0.3]),
+            "out-of-window cells are no evidence, never blockers"
+        );
+        assert!(!grid.supercover_line_of_sight([f32::NAN, 1.1, 0.3], [1.9, 2.1, 0.3]));
+        assert!(!grid.supercover_line_of_sight([1.1, 2.1, 0.3], [f32::INFINITY, 1.1, 0.3]));
     }
 }

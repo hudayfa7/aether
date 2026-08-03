@@ -79,12 +79,13 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'gain_band_margin_z',
-            default_value='1.0',
+            default_value='0.0',
             description=(
                 'Gain-band carve margin, metres (planner-only quantity). '
                 'The Rust core derives the gain band as [flight_min - '
                 'margin, flight_max + margin]; the launch layer does NO '
-                'band arithmetic. Launch-arg literal default 1.0 (DEC-5).'
+                'band arithmetic. Launch-arg literal default 0.0 (DEC-5 '
+                'mechanism; value amended 1.0 -> 0.0 by run-4 FIX-1).'
             ),
         ),
         DeclareLaunchArgument(

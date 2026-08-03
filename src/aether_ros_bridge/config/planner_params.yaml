@@ -22,7 +22,8 @@
 # WHERE THE REAL DEFAULTS ACTUALLY LIVE:
 #   * Planner quantities (voxel resolution, grid dims, candidate/ray
 #     counts, sample radius, G_min gain threshold, hysteresis K, node
-#     spacing, edge length, ...): PlannerConfig::default() in
+#     spacing, edge length, frontier cluster_min / cluster_split_xy /
+#     max_cluster_visits, ...): PlannerConfig::default() in
 #     src/aether_core/src/planner.rs. Compiled into the Rust core; they
 #     are NOT ROS parameters.
 #   * Declared ROS parameters and their defaults (drone_id, swarm_penalty,

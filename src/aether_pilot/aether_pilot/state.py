@@ -5,12 +5,29 @@ from typing import Optional
 STALE_TARGET_TIMEOUT_SEC = 2.0
 OFFBOARD_RETRY_INTERVAL_SEC = 1.0
 
+TICK_SLOW_FACTOR = 2.0
+TICK_SLOW_STREAK_TICKS = 3
+
 
 def is_target_stale(
     target_age_sec: float,
     stale_target_timeout_sec: float,
 ) -> bool:
     return target_age_sec >= stale_target_timeout_sec
+
+
+def update_slow_tick_streak(
+    raw_dt_sec: float,
+    nominal_dt_sec: float,
+    streak: int,
+) -> int:
+    if raw_dt_sec >= TICK_SLOW_FACTOR * nominal_dt_sec:
+        return streak + 1
+    return 0
+
+
+def is_tick_slow(streak: int) -> bool:
+    return streak >= TICK_SLOW_STREAK_TICKS
 
 
 def should_send_offboard_request(

@@ -50,6 +50,7 @@ add_custom_command(
         ${AETHER_CORE_DIR}/src/graph.rs
         ${AETHER_CORE_DIR}/src/swarm.rs
         ${AETHER_CORE_DIR}/src/world_memory.rs
+        ${AETHER_CORE_DIR}/src/frontier.rs
         ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
         ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml
@@ -106,5 +107,21 @@ install(DIRECTORY config/
     DESTINATION share/${PROJECT_NAME}/config
     OPTIONAL
 )
+
+# ============================================================
+# Tests (R5C1) — hermetic gtest for the pure odom-pairing header.
+# Compiles ONLY test/test_odom_pairing.cpp against include/; links no
+# Rust lib, no cudart, needs no ROS context or GPU (brief S7). This
+# block adds the gtest target ONLY — the pre-existing ament_lint
+# test_depends in package.xml stay deliberately UNWIRED (W-2: no new
+# lint gates).
+# ============================================================
+if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_odom_pairing test/test_odom_pairing.cpp)
+    target_include_directories(test_odom_pairing PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+endif()
 
 ament_package()

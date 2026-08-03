@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod cuda_bridge;
+mod frontier;
 mod graph;
 mod planner;
 mod sampler;
@@ -206,6 +207,29 @@ pub unsafe extern "C" fn aether_get_mode_and_path(
             *mode_out = mode;
             *streak_out = streak;
             *path_count_out = n as u32;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_frontier_clusters(
+    centroids_xyz: *mut f32,
+    centroids_len: usize,
+    cell_counts: *mut u32,
+    cell_counts_len: usize,
+    count_out: *mut u32,
+) -> i32 {
+    // SAFETY: upheld by the caller's contract.
+    let centroids_buf = std::slice::from_raw_parts_mut(centroids_xyz, centroids_len);
+    // SAFETY: upheld by the caller's contract.
+    let counts_buf = std::slice::from_raw_parts_mut(cell_counts, cell_counts_len);
+    match planner::get_frontier_clusters(centroids_buf, counts_buf) {
+        Some(n) => {
+            *count_out = n as u32;
             0
         }
         None => -1,

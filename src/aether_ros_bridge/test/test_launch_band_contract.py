@@ -145,7 +145,7 @@ def test_n_drones_band_defaults_equal_altitude_constants(n_drones_mod):
     defaults = _declared_defaults(n_drones_mod)
     assert float(defaults["max_alt"]) == MAX_ALT_M_ENU
     assert float(defaults["takeoff_alt"]) == TAKEOFF_ALT_M_ENU
-    assert float(defaults["gain_band_margin_z"]) == 1.0
+    assert float(defaults["gain_band_margin_z"]) == 0.0
     assert px4_owned_str_to_bool(defaults["gain_band_enabled"]) is True
 
 
@@ -154,7 +154,7 @@ def test_explore_defaults_parity_and_disabled_and_no_dead_args(
 ):
     defaults = _declared_defaults(explore_mod)
     assert float(defaults["max_alt"]) == MAX_ALT_M_ENU
-    assert float(defaults["gain_band_margin_z"]) == 1.0
+    assert float(defaults["gain_band_margin_z"]) == 0.0
     assert px4_owned_str_to_bool(defaults["gain_band_enabled"]) is False
     assert "takeoff_alt" not in defaults
     assert "min_alt" not in defaults

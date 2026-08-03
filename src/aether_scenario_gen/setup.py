@@ -24,6 +24,7 @@ setup(
     entry_points={
         "console_scripts": [
             "generate = aether_scenario_gen.cli:main",
+            "coverage_eval = aether_scenario_gen.coverage_eval.cli:main",
         ],
     },
 )

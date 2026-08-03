@@ -82,3 +82,7 @@ def compute_ring_poses(
         theta = math.pi + 2.0 * math.pi * k / num_drones
         poses.append((radius * math.cos(theta), radius * math.sin(theta), z))
     return poses
+
+
+def format_spawn_pose(pose: Tuple[float, float, float]) -> str:
+    return f"{pose[0]:.6f},{pose[1]:.6f},{pose[2]:.6f}"

@@ -24,6 +24,7 @@ from n_drone_layout import (  # noqa: E402  (import after sys.path setup, by des
     build_bridge_entries,
     camera_frame_for,
     compute_ring_poses,
+    format_spawn_pose,
     px4_owned_str_to_bool,
     target_sys_id_for,
     world_name_from_sdf,
@@ -183,6 +184,20 @@ def _drone_rviz_group(drone_id: int) -> dict:
                 },
                 "Value": True,
             },
+            {
+                "Class": "rviz_default_plugins/MarkerArray",
+                "Enabled": True,
+                "Name": f"Frontiers (D{drone_id})",
+                "Namespaces": {},
+                "Topic": {
+                    "Depth": 1,
+                    "Durability Policy": "Transient Local",
+                    "History Policy": "Keep Last",
+                    "Reliability Policy": "Reliable",
+                    "Value": f"/{ns}/aether/viz/frontiers",
+                },
+                "Value": True,
+            },
         ],
     }
 
@@ -304,6 +319,7 @@ def _make_drone_entries(
     takeoff_alt,
     gain_band_margin_z,
     gain_band_mode,
+    spawn_pose_gz,
 ):
     namespace = f"drone_{drone_id}"
     camera_frame = camera_frame_for(drone_id)
@@ -338,6 +354,7 @@ def _make_drone_entries(
                 "--target-sys-id", str(target_sys_id_for(drone_id)),
                 "--max-alt", str(max_alt),
                 "--takeoff-alt", str(takeoff_alt),
+                "--expected-spawn-gz", format_spawn_pose(spawn_pose_gz),
             ],
             parameters=[{"use_sim_time": use_sim_time}],
             output="screen",
@@ -367,7 +384,7 @@ def _make_drone_entries(
     ]
 
 
-def _make_sim_entries(num_drones, world_name, radius, px4_dir):
+def _make_sim_entries(num_drones, world_name, poses, px4_dir):
     actions = [
         ExecuteProcess(
             cmd=["MicroXRCEAgent", "udp4", "-p", "8888"],
@@ -375,15 +392,12 @@ def _make_sim_entries(num_drones, world_name, radius, px4_dir):
         )
     ]
 
-    poses = compute_ring_poses(num_drones, radius, 0.1)
-
     for k in range(1, num_drones + 1):
-        x, y, z = poses[k - 1]
         px4_env = {
             "PX4_UXRCE_DDS_NS": f"drone_{k}",
             "PX4_SYS_AUTOSTART": "4002",
             "PX4_GZ_MODEL": "x500_depth",
-            "PX4_GZ_MODEL_POSE": f"{x:.6f},{y:.6f},{z:.6f}",
+            "PX4_GZ_MODEL_POSE": format_spawn_pose(poses[k - 1]),
         }
         if k == 1:
             px4_env["PX4_GZ_WORLD"] = world_name
@@ -430,6 +444,8 @@ def _launch_setup(context, *args, **kwargs):
 
     world_name = world_name_from_sdf(world_path)
 
+    poses = compute_ring_poses(num_drones, radius, 0.1)
+
     bridge_entries = build_bridge_entries(num_drones, world_name)
     bridge_yaml = tempfile.NamedTemporaryFile(
         mode="w", suffix="_aether_bridge.yaml", delete=False
@@ -449,7 +465,7 @@ def _launch_setup(context, *args, **kwargs):
     )
 
     if px4_owned:
-        actions = _make_sim_entries(num_drones, world_name, radius, px4_dir)
+        actions = _make_sim_entries(num_drones, world_name, poses, px4_dir)
     else:
         actions = []
     actions.append(bridge)
@@ -463,6 +479,7 @@ def _launch_setup(context, *args, **kwargs):
                 takeoff_alt,
                 gain_band_margin_z,
                 gain_band_mode,
+                poses[k - 1],
             )
         )
 
@@ -542,13 +559,14 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "gain_band_margin_z",
-            default_value="1.0",
+            default_value="0.0",
             description=(
                 "Gain-band carve margin, metres — exploration node param "
                 "ONLY (a planner quantity; the pilot has no margin). The "
                 "Rust core derives the gain band as [flight_min - margin, "
                 "flight_max + margin]; the launch layer does NO band "
-                "arithmetic. Launch-arg literal default 1.0 (DEC-5)."
+                "arithmetic. Launch-arg literal default 0.0 (DEC-5 "
+                "mechanism; value amended 1.0 -> 0.0 by run-4 FIX-1)."
             ),
         ),
         DeclareLaunchArgument(

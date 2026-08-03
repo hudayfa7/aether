@@ -72,4 +72,12 @@ int32_t aether_get_mode_and_path(float *path_buffer,
                                  uint32_t *streak_out,
                                  uint32_t *path_count_out);
 
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_frontier_clusters(float *centroids_xyz,
+                                     uintptr_t centroids_len,
+                                     uint32_t *cell_counts,
+                                     uintptr_t cell_counts_len,
+                                     uint32_t *count_out);
+
 #endif

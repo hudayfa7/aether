@@ -1,9 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 Vec3 = Tuple[float, float, float]
+
+
+MEASURED_DT_FLOOR_FACTOR = 0.5
+MEASURED_DT_MAX_SEC = 0.25
+
+
+def measured_dt(
+    now_sec: float,
+    prev_tick_sec: Optional[float],
+    nominal_dt: float,
+) -> float:
+    if prev_tick_sec is None:
+        return nominal_dt
+    raw_dt = now_sec - prev_tick_sec
+    return min(max(raw_dt, MEASURED_DT_FLOOR_FACTOR * nominal_dt), MEASURED_DT_MAX_SEC)
 
 
 def low_pass(current: Vec3, target: Vec3, tau: float, dt: float) -> Vec3:
@@ -53,6 +68,26 @@ def clamp_velocity(
         prev_pos[1] + delta[1] * factor,
         prev_pos[2] + delta[2] * factor,
     )
+
+
+def cap_speed(velocity: Vec3, max_speed: float) -> Vec3:
+    if not (
+        math.isfinite(velocity[0])
+        and math.isfinite(velocity[1])
+        and math.isfinite(velocity[2])
+    ):
+        return velocity
+    speed = math.sqrt(
+        velocity[0] ** 2 + velocity[1] ** 2 + velocity[2] ** 2
+    )
+    if speed > max_speed:
+        factor = max_speed / speed
+        return (
+            velocity[0] * factor,
+            velocity[1] * factor,
+            velocity[2] * factor,
+        )
+    return velocity
 
 
 def clamp_acceleration(

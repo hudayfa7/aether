@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
 
+import pytest
+
 from aether_pilot.smoothing import (
+    MEASURED_DT_MAX_SEC,
     clamp_acceleration,
     clamp_velocity,
     clamp_yaw_rate,
     low_pass,
+    measured_dt,
 )
 
 
@@ -122,3 +126,78 @@ def test_clamp_acceleration_returns_requested_if_within_limit():
     requested_v = (0.05, 0.0, 0.0)
     out = clamp_acceleration(prev_v, requested_v, max_accel=2.0, dt=0.05)
     assert out == requested_v
+
+
+def test_measured_dt_first_tick_nominal():
+    for nominal in (1.0 / 20.0, 1.0 / 50.0):
+        assert measured_dt(123.456, None, nominal) == nominal
+
+
+def test_measured_dt_passthrough_in_band():
+    nominal = 0.05
+    assert measured_dt(10.05, 10.0, nominal) == pytest.approx(0.05, abs=1e-12)
+    assert measured_dt(10.08, 10.0, nominal) == pytest.approx(0.08, abs=1e-12)
+
+
+def test_measured_dt_floor_and_strict_positivity():
+    nominal = 0.05
+    floor = 0.5 * nominal
+    for raw in (0.0, -1.0, 1e-6, floor):
+        got = measured_dt(100.0 + raw, 100.0, nominal)
+        assert got == pytest.approx(floor, abs=1e-12)
+        assert got > 0.0
+    assert measured_dt(100.0, 100.0, 1.0 / 50.0) == pytest.approx(0.01, abs=1e-12)
+
+
+def test_measured_dt_ceiling_bounds_catchup():
+    nominal = 0.05
+    for raw in (0.25, 0.43, 10.0, float("inf")):
+        assert measured_dt(500.0 + raw, 500.0, nominal) == MEASURED_DT_MAX_SEC
+    step = clamp_velocity(
+        (0.0, 0.0, 0.0),
+        (1000.0, 0.0, 0.0),
+        2.0,
+        measured_dt(500.0 + 10.0, 500.0, nominal),
+    )
+    assert step[0] == pytest.approx(2.0 * MEASURED_DT_MAX_SEC, abs=1e-12)
+
+
+def test_measured_dt_recovers_starved_cadence_speed_within_cap():
+    wall_dt = 0.43
+    nominal = 1.0 / 20.0
+    max_velocity = 2.0
+    ticks = 20
+    far_target = (1000.0, 0.0, 0.0)
+
+    measured_pos = (0.0, 0.0, 0.0)
+    hardcoded_pos = (0.0, 0.0, 0.0)
+    prev_tick = None
+    now = 0.0
+    per_tick_steps = []
+    for _ in range(ticks):
+        dt = measured_dt(now, prev_tick, nominal)
+        prev_tick = now
+        before = measured_pos
+        measured_pos = clamp_velocity(measured_pos, far_target, max_velocity, dt)
+        per_tick_steps.append(measured_pos[0] - before[0])
+        hardcoded_pos = clamp_velocity(
+            hardcoded_pos, far_target, max_velocity, nominal
+        )
+        now += wall_dt
+
+    elapsed = (ticks - 1) * wall_dt
+    measured_progress = measured_pos[0]
+    hardcoded_progress = hardcoded_pos[0]
+
+    assert hardcoded_progress == pytest.approx(
+        ticks * max_velocity * nominal, abs=1e-9
+    )
+    assert measured_progress >= 4.0 * hardcoded_progress, (
+        f"measured dt recovered only {measured_progress:.3f} m vs "
+        f"{hardcoded_progress:.3f} m hardcoded -- the starved-cadence "
+        "velocity collapse is still present"
+    )
+    assert measured_progress / elapsed <= max_velocity + 1e-9
+    for step in per_tick_steps:
+        assert step <= max_velocity * MEASURED_DT_MAX_SEC + 1e-9
+    assert hardcoded_progress / elapsed < 0.3 * max_velocity

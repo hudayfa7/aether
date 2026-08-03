@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::OnceLock;
 
-use crate::voxel_grid::{VoxelGrid, FREE, UNKNOWN};
+use crate::voxel_grid::{VoxelGrid, FREE};
 
 fn debug_graph_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -255,41 +255,6 @@ impl TopologicalGraph {
 
         None
     }
-
-    pub fn is_frontier(&self, id: NodeId, grid: &VoxelGrid) -> bool {
-        let Some(pos) = self.positions.get(&id).copied() else {
-            return false;
-        };
-        let res = grid.resolution();
-        let radius = 1.0_f32;
-        let steps = (radius / res).ceil() as i32;
-        for dz in -steps..=steps {
-            for dy in -steps..=steps {
-                for dx in -steps..=steps {
-                    let wx = pos.x + dx as f32 * res;
-                    let wy = pos.y + dy as f32 * res;
-                    let wz = pos.z + dz as f32 * res;
-                    if let Some((ix, iy, iz)) = grid.world_to_grid(wx, wy, wz) {
-                        if grid.get_voxel(ix, iy, iz) == UNKNOWN {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    pub fn nearest_frontier(&self, from: NodeId, grid: &VoxelGrid) -> Option<NodeId> {
-        let from_pos = *self.positions.get(&from)?;
-        self.positions
-            .iter()
-            .filter(|(id, _)| **id != from)
-            .filter(|(id, _)| self.is_frontier(**id, grid))
-            .map(|(id, pos)| (*id, pos.distance(from_pos)))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
-            .map(|(id, _)| id)
-    }
 }
 
 #[cfg(test)]
@@ -527,23 +492,6 @@ mod tests {
         graph
     }
 
-    fn fill_neighborhood(grid: &mut VoxelGrid, pos: [f32; 3], radius: f32, state: u8) {
-        let res = grid.resolution();
-        let steps = (radius / res).ceil() as i32;
-        for dz in -steps..=steps {
-            for dy in -steps..=steps {
-                for dx in -steps..=steps {
-                    let wx = pos[0] + dx as f32 * res;
-                    let wy = pos[1] + dy as f32 * res;
-                    let wz = pos[2] + dz as f32 * res;
-                    if let Some((ix, iy, iz)) = grid.world_to_grid(wx, wy, wz) {
-                        grid.set_voxel(ix, iy, iz, state);
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn test_astar_chain() {
         let graph = build_graph(
@@ -590,77 +538,5 @@ mod tests {
     fn test_astar_source_equals_target() {
         let graph = build_graph(&[(0, [0.0, 0.0, 0.0])], &[]);
         assert_eq!(graph.shortest_path(0, 0), Some(vec![0]));
-    }
-
-    #[test]
-    fn test_is_frontier_true_when_unknown_nearby() {
-        let mut grid = test_grid();
-        mark_free(&mut grid, [0.0, 0.0, 0.0]);
-        let mut graph = TopologicalGraph::new(5.0, 15.0);
-        let a = graph.insert_node_if_needed([0.0, 0.0, 0.0], &grid).unwrap();
-        assert!(
-            graph.is_frontier(a, &grid),
-            "a node whose 1m neighborhood is all UNKNOWN must be a frontier"
-        );
-    }
-
-    #[test]
-    fn test_is_frontier_false_when_all_known() {
-        let mut grid = test_grid();
-        fill_neighborhood(&mut grid, [0.0, 0.0, 0.0], 1.2, FREE);
-        let mut graph = TopologicalGraph::new(5.0, 15.0);
-        let a = graph.insert_node_if_needed([0.0, 0.0, 0.0], &grid).unwrap();
-        assert!(
-            !graph.is_frontier(a, &grid),
-            "a node with zero UNKNOWN voxels in its 1m neighborhood is NOT a frontier"
-        );
-    }
-
-    #[test]
-    fn test_nearest_frontier_returns_closest_other_frontier() {
-        let mut grid = test_grid();
-        mark_free(&mut grid, [0.0, 0.0, 0.0]);
-        mark_free(&mut grid, [6.0, 0.0, 0.0]);
-        mark_free(&mut grid, [12.0, 0.0, 0.0]);
-
-        let mut graph = TopologicalGraph::new(5.0, 15.0);
-        let a = graph.insert_node_if_needed([0.0, 0.0, 0.0], &grid).unwrap();
-        let b = graph.insert_node_if_needed([6.0, 0.0, 0.0], &grid).unwrap();
-        let c = graph
-            .insert_node_if_needed([12.0, 0.0, 0.0], &grid)
-            .unwrap();
-
-        assert!(graph.is_frontier(a, &grid));
-        assert!(graph.is_frontier(b, &grid));
-        assert!(graph.is_frontier(c, &grid));
-
-        assert_eq!(graph.nearest_frontier(a, &grid), Some(b));
-        assert_eq!(graph.nearest_frontier(c, &grid), Some(b));
-    }
-
-    #[test]
-    fn test_nearest_frontier_excludes_source() {
-        let mut grid = test_grid();
-        mark_free(&mut grid, [0.0, 0.0, 0.0]);
-        fill_neighborhood(&mut grid, [6.0, 0.0, 0.0], 1.2, FREE);
-
-        let mut graph = TopologicalGraph::new(5.0, 15.0);
-        let a = graph.insert_node_if_needed([0.0, 0.0, 0.0], &grid).unwrap();
-        let b = graph.insert_node_if_needed([6.0, 0.0, 0.0], &grid).unwrap();
-
-        assert!(
-            graph.is_frontier(a, &grid),
-            "A must be a frontier (UNKNOWN surroundings)"
-        );
-        assert!(
-            !graph.is_frontier(b, &grid),
-            "B must NOT be a frontier (FREE surroundings)"
-        );
-
-        assert_eq!(
-            graph.nearest_frontier(a, &grid),
-            None,
-            "source node must be excluded — no other frontier exists, return None"
-        );
     }
 }

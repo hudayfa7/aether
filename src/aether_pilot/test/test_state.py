@@ -2,8 +2,11 @@
 from aether_pilot.state import (
     OFFBOARD_RETRY_INTERVAL_SEC,
     STALE_TARGET_TIMEOUT_SEC,
+    TICK_SLOW_STREAK_TICKS,
     is_target_stale,
+    is_tick_slow,
     should_send_offboard_request,
+    update_slow_tick_streak,
 )
 
 
@@ -95,3 +98,30 @@ def test_should_send_offboard_retry_interval_boundary_is_due():
         last_attempt_age_sec=1.0,
         retry_interval_sec=1.0,
     ) is True
+
+
+def test_slow_tick_streak_reset_increment_boundary():
+    assert update_slow_tick_streak(0.049, 0.05, 7) == 0
+    assert update_slow_tick_streak(0.11, 0.05, 2) == 3
+    assert update_slow_tick_streak(0.10, 0.05, 0) == 1
+
+
+def test_tick_slow_arms_at_exactly_n_consecutive():
+    assert TICK_SLOW_STREAK_TICKS == 3
+    samples = [0.12, 0.12, 0.05, 0.12, 0.12, 0.12]
+    streak = 0
+    armed = []
+    for raw_dt in samples:
+        streak = update_slow_tick_streak(raw_dt, 0.05, streak)
+        armed.append(is_tick_slow(streak))
+    assert armed == [False, False, False, False, False, True]
+    assert streak == 3
+
+
+def test_tick_slow_silent_at_healthy_cadence():
+    streak = 0
+    jitter = (0.04, 0.05, 0.06)
+    for i in range(1000):
+        streak = update_slow_tick_streak(jitter[i % 3], 0.05, streak)
+        assert streak == 0
+        assert is_tick_slow(streak) is False

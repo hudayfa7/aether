@@ -11,8 +11,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from sensor_msgs.msg import PointCloud2
-from sensor_msgs_py.point_cloud2 import read_points
+from sensor_msgs.msg import PointCloud2, PointField
 
 try:
     from px4_msgs.msg import (
@@ -29,13 +28,24 @@ except ImportError:
     )
     sys.exit(1)
 
+try:
+    from aether_pilot.grid_parse import parse_occupied_cells
+except ImportError:
+    print(
+        "aether_pilot.grid_parse unavailable -- it requires numpy: "
+        "install python3-numpy (and check for a user-level numpy in "
+        "~/.local/lib/python3.*/site-packages shadowing the system one)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 from aether_pilot.altitude import (
     MIN_ALT_M_ENU,
     ascent_gate_active,
     clamp_altitude,
     validate_altitude_band,
 )
-from aether_pilot.cli import build_arg_parser
+from aether_pilot.cli import build_arg_parser, format_map_frame_line
 from aether_pilot.crash_guard import (
     ODOM_JUMP_FLOOR_M,
     ODOM_SPEED_MARGIN,
@@ -52,25 +62,36 @@ from aether_pilot.geometry import (
 )
 from aether_pilot.qos import px4_qos
 from aether_pilot.safety import (
+    GOV_LOOKAHEAD_M,
     STALE_GRID_TIMEOUT_SEC,
     VOXEL_RESOLUTION,
     WARN_THROTTLE_SEC,
-    is_occupied_rgb,
+    braking_arms_ok,
+    braking_probe_end,
+    first_blocking_cell,
+    free_distance_along,
+    governed_speed_limit,
+    is_held_target_valid,
+    is_path_safe,
     is_target_safe,
-    rgb_float_to_uint32,
+    should_log_accept,
     world_to_voxel_cell,
 )
 from aether_pilot.smoothing import (
+    cap_speed,
     clamp_acceleration,
     clamp_velocity,
     clamp_yaw_rate,
     low_pass,
+    measured_dt,
 )
 from aether_pilot.state import (
     OFFBOARD_RETRY_INTERVAL_SEC,
     STALE_TARGET_TIMEOUT_SEC,
     is_target_stale,
+    is_tick_slow,
     should_send_offboard_request,
+    update_slow_tick_streak,
 )
 
 
@@ -90,6 +111,7 @@ class AetherPilot(Node):
         smoothing_tau: float,
         max_alt: float,
         takeoff_alt: float,
+        expected_spawn_gz: "tuple | None",
     ):
         node_name = "aether_pilot" if not namespace else f"aether_pilot_{namespace}"
         super().__init__(node_name)
@@ -118,7 +140,7 @@ class AetherPilot(Node):
             VehicleCommand, f"{prefix}/fmu/in/vehicle_command", px4_profile
         )
         self.sub_target = self.create_subscription(
-            PoseStamped, f"{prefix}/aether/target", self.on_target, 10
+            PoseStamped, f"{prefix}/aether/target", self.on_target, 1
         )
         self.sub_odom = self.create_subscription(
             VehicleOdometry, f"{prefix}/fmu/out/vehicle_odometry", self.on_odom, px4_profile
@@ -144,6 +166,7 @@ class AetherPilot(Node):
         )
 
         self.current_ned = None
+        self.odom_velocity_ned = None
         self.target_ned = None
         self.have_target = False
         self.have_odom = False
@@ -173,6 +196,12 @@ class AetherPilot(Node):
         self.last_safe_target_pos = (0.0, 0.0, 0.0)
         self.last_safe_target_yaw = 0.0
         self.last_warn_time = 0.0
+        self.last_grid_reject_warn_time = 0.0
+
+        self.prev_tick_sec = None
+        self.slow_tick_streak = 0
+        self.last_tick_slow_warn_time = 0.0
+        self.last_speed_governed_log_time = 0.0
 
         self.heartbeat_count = 0
         self.last_offboard_attempt_time = 0.0
@@ -192,6 +221,7 @@ class AetherPilot(Node):
             f"stale_target_timeout={STALE_TARGET_TIMEOUT_SEC:.1f}s, "
             f"offboard_retry={OFFBOARD_RETRY_INTERVAL_SEC:.1f}s"
         )
+        self.get_logger().info(format_map_frame_line(expected_spawn_gz))
 
     def on_odom(self, msg: VehicleOdometry):
         self.current_ned = (
@@ -206,6 +236,16 @@ class AetherPilot(Node):
             self.last_safe_target_pos = self.current_ned
             self.last_safe_target_yaw = 0.0
             self.have_odom = True
+
+        self.odom_velocity_ned = (
+            (
+                float(msg.velocity[0]),
+                float(msg.velocity[1]),
+                float(msg.velocity[2]),
+            )
+            if msg.velocity_frame == VehicleOdometry.VELOCITY_FRAME_NED
+            else None
+        )
 
         guard_now_sec = self.get_clock().now().nanoseconds * 1e-9
         pos = self.current_ned
@@ -255,15 +295,44 @@ class AetherPilot(Node):
             self.guard_prev_odom_time = guard_now_sec
 
     def on_voxel_grid(self, msg: PointCloud2):
-        new_occupied = set()
-        for x, y, z, rgb_float in read_points(
-            msg, field_names=("x", "y", "z", "rgb"), skip_nans=True
-        ):
-            if is_occupied_rgb(rgb_float_to_uint32(float(rgb_float))):
-                cell = world_to_voxel_cell(
-                    (float(x), float(y), float(z)), VOXEL_RESOLUTION
+        fields_by_name = {f.name: f for f in msg.fields}
+        reject_cause = None
+        for needed in ("x", "y", "z", "rgb"):
+            field = fields_by_name.get(needed)
+            if field is None:
+                reject_cause = f"missing {needed!r} field"
+                break
+            if field.datatype != PointField.FLOAT32 or field.count != 1:
+                reject_cause = (
+                    f"field {needed!r} is datatype={field.datatype} "
+                    f"count={field.count}, expected FLOAT32 "
+                    f"({PointField.FLOAT32}) count=1"
                 )
-                new_occupied.add(cell)
+                break
+        if reject_cause is None and msg.is_bigendian:
+            reject_cause = "is_bigendian=true (payload must be little-endian)"
+        if reject_cause is not None:
+            now_sec = self.get_clock().now().nanoseconds * 1e-9
+            if now_sec - self.last_grid_reject_warn_time > WARN_THROTTLE_SEC:
+                self.get_logger().warn(
+                    f"voxel grid rejected: {reject_cause}. Keeping the "
+                    f"previous grid ({len(self.occupied_cells)} occupied "
+                    f"cells, have_grid={self.have_voxel_grid})."
+                )
+                self.last_grid_reject_warn_time = now_sec
+            return
+
+        offsets = {name: fields_by_name[name].offset for name in ("x", "y", "z", "rgb")}
+        new_occupied = parse_occupied_cells(
+            msg.data,
+            msg.point_step,
+            offsets["x"],
+            offsets["y"],
+            offsets["z"],
+            offsets["rgb"],
+            msg.width * msg.height,
+            VOXEL_RESOLUTION,
+        )
         self.occupied_cells = new_occupied
         self.have_voxel_grid = True
         self.last_voxel_grid_time = self.get_clock().now().nanoseconds * 1e-9
@@ -313,7 +382,29 @@ class AetherPilot(Node):
                 )
                 return
 
-        dt = 1.0 / STREAM_HZ
+        now_sec = self.get_clock().now().nanoseconds * 1e-9
+        nominal_dt = 1.0 / STREAM_HZ
+        raw_tick_dt = (
+            None if self.prev_tick_sec is None else now_sec - self.prev_tick_sec
+        )
+        dt = measured_dt(now_sec, self.prev_tick_sec, nominal_dt)
+        self.prev_tick_sec = now_sec
+
+        if raw_tick_dt is not None:
+            self.slow_tick_streak = update_slow_tick_streak(
+                raw_tick_dt, nominal_dt, self.slow_tick_streak
+            )
+            if (
+                is_tick_slow(self.slow_tick_streak)
+                and now_sec - self.last_tick_slow_warn_time > WARN_THROTTLE_SEC
+            ):
+                self.get_logger().warn(
+                    f"tick slow: {raw_tick_dt:.3f}s since previous tick vs "
+                    f"nominal {nominal_dt:.3f}s "
+                    f"({self.slow_tick_streak} consecutive) -- executor "
+                    f"starved; setpoint cadence degraded"
+                )
+                self.last_tick_slow_warn_time = now_sec
 
         if self.target_ned is not None:
             raw_pos = (self.target_ned[0], self.target_ned[1], self.target_ned[2])
@@ -351,9 +442,118 @@ class AetherPilot(Node):
 
         raw_pos = enu_to_ned_position(*raw_enu)
 
-        now_sec = self.get_clock().now().nanoseconds * 1e-9
         raw_pos_enu = enu_to_ned_position(*raw_pos)
         grid_age = now_sec - self.last_voxel_grid_time
+
+        brake_ok = True
+        cmd_ok = True
+        actual_ok = True
+        probe_end_enu = None
+        probe_end_actual_enu = None
+        if self.current_ned is not None:
+            revet_start_enu = enu_to_ned_position(*self.current_ned)
+            held_enu = enu_to_ned_position(*self.last_safe_target_pos)
+            start_finite = (
+                math.isfinite(revet_start_enu[0])
+                and math.isfinite(revet_start_enu[1])
+                and math.isfinite(revet_start_enu[2])
+            )
+            if start_finite:
+                vel_enu = enu_to_ned_position(*self.last_velocity)
+                actual_vel_enu = (
+                    None
+                    if self.odom_velocity_ned is None
+                    else enu_to_ned_position(*self.odom_velocity_ned)
+                )
+                probe_end_enu = braking_probe_end(
+                    revet_start_enu, vel_enu, self.max_accel
+                )
+                probe_end_actual_enu = (
+                    None
+                    if actual_vel_enu is None
+                    else braking_probe_end(
+                        revet_start_enu, actual_vel_enu, self.max_accel
+                    )
+                )
+                cmd_ok, actual_ok = braking_arms_ok(
+                    revet_start_enu,
+                    vel_enu,
+                    actual_vel_enu,
+                    self.max_accel,
+                    VOXEL_RESOLUTION,
+                    self.occupied_cells,
+                    self.have_voxel_grid,
+                    grid_age,
+                    STALE_GRID_TIMEOUT_SEC,
+                )
+                brake_ok = cmd_ok and actual_ok
+            if (
+                start_finite
+                and math.isfinite(held_enu[0])
+                and math.isfinite(held_enu[1])
+                and math.isfinite(held_enu[2])
+                and not (
+                    is_held_target_valid(
+                        held_enu,
+                        revet_start_enu,
+                        VOXEL_RESOLUTION,
+                        self.occupied_cells,
+                        self.have_voxel_grid,
+                        grid_age,
+                        STALE_GRID_TIMEOUT_SEC,
+                    )
+                    and brake_ok
+                )
+            ):
+                if now_sec - self.last_warn_time > WARN_THROTTLE_SEC:
+                    braking_cause = ""
+                    if not is_target_safe(
+                        held_enu,
+                        VOXEL_RESOLUTION,
+                        self.occupied_cells,
+                        self.have_voxel_grid,
+                        grid_age,
+                        STALE_GRID_TIMEOUT_SEC,
+                    ):
+                        held_block_cell = world_to_voxel_cell(
+                            held_enu, VOXEL_RESOLUTION
+                        )
+                    elif not is_path_safe(
+                        revet_start_enu,
+                        held_enu,
+                        VOXEL_RESOLUTION,
+                        self.occupied_cells,
+                        self.have_voxel_grid,
+                        grid_age,
+                        STALE_GRID_TIMEOUT_SEC,
+                    ):
+                        held_block_cell = first_blocking_cell(
+                            revet_start_enu, held_enu, VOXEL_RESOLUTION,
+                            self.occupied_cells,
+                        )
+                    elif not cmd_ok:
+                        held_block_cell = first_blocking_cell(
+                            revet_start_enu, probe_end_enu,
+                            VOXEL_RESOLUTION, self.occupied_cells,
+                        )
+                        braking_cause = " (braking margin)"
+                    else:
+                        held_block_cell = first_blocking_cell(
+                            revet_start_enu, probe_end_actual_enu,
+                            VOXEL_RESOLUTION, self.occupied_cells,
+                        )
+                        braking_cause = " (braking margin, actual)"
+                    self.get_logger().warn(
+                        f"held target invalidated: ENU=({held_enu[0]:.2f},"
+                        f"{held_enu[1]:.2f},{held_enu[2]:.2f}) "
+                        f"blocking OCCUPIED cell="
+                        f"{held_block_cell}{braking_cause}. "
+                        f"Hover-holding at current pose."
+                    )
+                    self.last_warn_time = now_sec
+                self.last_safe_target_pos = self.current_ned
+                self.last_safe_target_yaw = self.smoothed_yaw
+
         if not is_target_safe(
             raw_pos_enu,
             VOXEL_RESOLUTION,
@@ -374,8 +574,68 @@ class AetherPilot(Node):
             raw_pos = self.last_safe_target_pos
             raw_yaw = self.last_safe_target_yaw
         else:
-            self.last_safe_target_pos = raw_pos
-            self.last_safe_target_yaw = raw_yaw
+            path_blocked = False
+            start_enu = None
+            if self.current_ned is not None:
+                candidate_enu = enu_to_ned_position(*self.current_ned)
+                if (
+                    math.isfinite(candidate_enu[0])
+                    and math.isfinite(candidate_enu[1])
+                    and math.isfinite(candidate_enu[2])
+                ):
+                    start_enu = candidate_enu
+                    path_blocked = not is_path_safe(
+                        start_enu,
+                        raw_pos_enu,
+                        VOXEL_RESOLUTION,
+                        self.occupied_cells,
+                        self.have_voxel_grid,
+                        grid_age,
+                        STALE_GRID_TIMEOUT_SEC,
+                    )
+            if path_blocked:
+                if now_sec - self.last_warn_time > WARN_THROTTLE_SEC:
+                    blocking_cell = first_blocking_cell(
+                        start_enu, raw_pos_enu, VOXEL_RESOLUTION,
+                        self.occupied_cells,
+                    )
+                    self.get_logger().warn(
+                        f"path blocked: start ENU=({start_enu[0]:.2f},"
+                        f"{start_enu[1]:.2f},{start_enu[2]:.2f}) -> "
+                        f"target ENU=({raw_pos_enu[0]:.2f},"
+                        f"{raw_pos_enu[1]:.2f},{raw_pos_enu[2]:.2f}) "
+                        f"first OCCUPIED cell={blocking_cell}. "
+                        f"Holding last safe target."
+                    )
+                    self.last_warn_time = now_sec
+                raw_pos = self.last_safe_target_pos
+                raw_yaw = self.last_safe_target_yaw
+            elif not brake_ok:
+                raw_pos = self.last_safe_target_pos
+                raw_yaw = self.last_safe_target_yaw
+            else:
+                if (
+                    should_log_accept(
+                        raw_pos,
+                        raw_yaw,
+                        self.last_safe_target_pos,
+                        self.last_safe_target_yaw,
+                    )
+                    and self.target_ned is not None
+                ):
+                    grid_str = (
+                        f"grid_age={grid_age:.2f}s"
+                        if self.have_voxel_grid
+                        else "grid=NONE"
+                    )
+                    self.get_logger().info(
+                        f"target accepted: ENU=({raw_pos_enu[0]:.2f},"
+                        f"{raw_pos_enu[1]:.2f},{raw_pos_enu[2]:.2f}) "
+                        f"yaw_ned={raw_yaw:.2f} {grid_str} "
+                        f"occupied_cells={len(self.occupied_cells)}"
+                    )
+                self.last_safe_target_pos = raw_pos
+                self.last_safe_target_yaw = raw_yaw
 
         if self.have_target and self.current_ned is not None:
             target_age = now_sec - self.last_target_time
@@ -401,6 +661,43 @@ class AetherPilot(Node):
             (bounded_pos[1] - self.last_published_pos[1]) / dt,
             (bounded_pos[2] - self.last_published_pos[2]) / dt,
         )
+        gov_free_dist = None
+        if self.current_ned is not None:
+            gov_start_enu = enu_to_ned_position(*self.current_ned)
+            if (
+                math.isfinite(gov_start_enu[0])
+                and math.isfinite(gov_start_enu[1])
+                and math.isfinite(gov_start_enu[2])
+            ):
+                gov_free_dist = free_distance_along(
+                    gov_start_enu,
+                    enu_to_ned_position(*requested_velocity),
+                    GOV_LOOKAHEAD_M,
+                    VOXEL_RESOLUTION,
+                    self.occupied_cells,
+                    self.have_voxel_grid,
+                    grid_age,
+                    STALE_GRID_TIMEOUT_SEC,
+                )
+        if gov_free_dist is not None:
+            v_allow = governed_speed_limit(gov_free_dist, self.max_accel)
+            requested_speed = math.sqrt(
+                requested_velocity[0] * requested_velocity[0]
+                + requested_velocity[1] * requested_velocity[1]
+                + requested_velocity[2] * requested_velocity[2]
+            )
+            requested_velocity = cap_speed(requested_velocity, v_allow)
+            if (
+                requested_speed > v_allow
+                and now_sec - self.last_speed_governed_log_time
+                > WARN_THROTTLE_SEC
+            ):
+                self.get_logger().info(
+                    f"speed governed: {requested_speed:.2f} m/s -> "
+                    f"{v_allow:.2f} m/s (v_allow={v_allow:.3f} m/s, "
+                    f"free_dist={gov_free_dist:.2f} m)"
+                )
+                self.last_speed_governed_log_time = now_sec
         final_velocity = clamp_acceleration(
             self.last_velocity, requested_velocity, self.max_accel, dt
         )
@@ -498,6 +795,7 @@ def main():
         smoothing_tau=args.smoothing_tau,
         max_alt=args.max_alt,
         takeoff_alt=args.takeoff_alt,
+        expected_spawn_gz=args.expected_spawn_gz,
     )
     try:
         rclpy.spin(node)
