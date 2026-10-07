@@ -1,0 +1,26 @@
+# Build context for docker/Dockerfile (context = repo root). Everything the
+# image needs is source: src/, scripts/, worlds/, models/, check_env.sh.
+# Build artifacts and personal/local files never enter the context — the
+# image builds its own install/ and the manifest sha is baked via
+# --build-arg AETHER_GIT_SHA (no .git in the image).
+.git
+.github
+.claude
+.vscode
+.idea
+**/target/
+build/
+install/
+log/
+logs_local/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+worlds/generated/
+n1_flightcheck/
+rooms*_p*/
+*.local.md
+docs/archive/
+docs/*.docx
+docs/*.pdf
+docs/images/

@@ -3,9 +3,14 @@
 mod cuda_bridge;
 mod frontier;
 mod graph;
+mod gridpath;
+#[cfg(test)]
+mod h1_fixtures;
 mod planner;
+mod residue;
 mod sampler;
 mod swarm;
+mod viewpoint;
 mod voxel_grid;
 mod world_memory;
 
@@ -53,6 +58,43 @@ pub extern "C" fn aether_planner_init(
 #[no_mangle]
 pub extern "C" fn aether_planner_shutdown() {
     planner::shutdown();
+}
+
+#[no_mangle]
+pub extern "C" fn aether_planner_set_corridor(
+    corridor_clearance_cells: u32,
+    corridor_start_exempt_cells: f64,
+) -> i32 {
+    planner::set_corridor(corridor_clearance_cells, corridor_start_exempt_cells)
+}
+
+#[no_mangle]
+pub extern "C" fn aether_planner_set_heading_gate(heading_gate_floor_deg: f64) -> i32 {
+    planner::set_heading_gate(heading_gate_floor_deg)
+}
+
+#[no_mangle]
+pub extern "C" fn aether_planner_set_pilot_max_accel(pilot_max_accel: f64) -> i32 {
+    planner::set_pilot_max_accel(pilot_max_accel)
+}
+
+#[no_mangle]
+pub extern "C" fn aether_report_target_refused(x: f32, y: f32, z: f32) -> i32 {
+    planner::report_target_refused(x, y, z)
+}
+
+pub const AETHER_REFUSAL_TRANSIENT: u32 = 0;
+
+pub const AETHER_REFUSAL_FINAL: u32 = 1;
+
+#[no_mangle]
+pub extern "C" fn aether_report_target_refused_class(
+    x: f32,
+    y: f32,
+    z: f32,
+    refusal_class: u32,
+) -> i32 {
+    planner::report_target_refused_class(x, y, z, refusal_class)
 }
 
 /// # Safety
@@ -233,5 +275,53 @@ pub unsafe extern "C" fn aether_get_frontier_clusters(
             0
         }
         None => -1,
+    }
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_frontier_residue(count_out: *mut u32) -> i32 {
+    if count_out.is_null() {
+        return -2;
+    }
+    match planner::get_frontier_residue() {
+        Some(n) => {
+            // SAFETY: upheld by the caller's contract.
+            *count_out = u32::try_from(n).unwrap_or(u32::MAX);
+            0
+        }
+        None => -1,
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AetherDiagnostics {
+    pub cycle_time_ms: f32,
+    pub gain_effective: f32,
+    pub gain_raw: u32,
+    pub low_gain_streak: u32,
+    pub pheromone_count: u32,
+    pub peer_graph_node_count: u32,
+    pub graph_node_count: u32,
+    pub frontier_live: u32,
+    pub frontier_retired: u32,
+    pub mode: u8,
+}
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+#[no_mangle]
+pub unsafe extern "C" fn aether_get_diagnostics(out: *mut AetherDiagnostics) -> i32 {
+    if out.is_null() {
+        return -2;
+    }
+    // SAFETY: upheld by the caller's contract.
+    let out = &mut *out;
+    if planner::get_diagnostics(out) {
+        0
+    } else {
+        -1
     }
 }

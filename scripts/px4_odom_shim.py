@@ -4,6 +4,7 @@
 import argparse
 import math
 import sys
+import time
 
 import rclpy
 from geometry_msgs.msg import Quaternion, TransformStamped
@@ -33,12 +34,65 @@ NED_TO_ENU_Q = (0.0, math.sqrt(0.5), math.sqrt(0.5), 0.0)
 FRD_TO_FLU_Q = (0.0, 1.0, 0.0, 0.0)
 
 
-def stamp_from_sample(timestamp_sample_us: int, now_ns: int, anchor_ns):
-    if anchor_ns is None:
-        if now_ns > 0 and timestamp_sample_us > 0:
-            return now_ns, now_ns - timestamp_sample_us * 1000
-        return now_ns, None
-    return timestamp_sample_us * 1000 + anchor_ns, anchor_ns
+def map_frame_for(namespace: str) -> str:
+    return f"{namespace}/map" if namespace else "map"
+
+
+def base_frame_for(namespace: str) -> str:
+    return f"{namespace}/base_link" if namespace else "base_link"
+
+
+LATENCY_MAX_NS = 250_000_000
+SKEW_REPORT_PERIOD_NS = 30_000_000_000
+
+
+def stamp_from_sample(timestamp_sample_us: int, sim_now_ns: int, wall_now_ns: int):
+    if sim_now_ns <= 0 or timestamp_sample_us <= 0 or wall_now_ns <= 0:
+        return sim_now_ns, None
+    latency_ns = wall_now_ns - timestamp_sample_us * 1000
+    if 0 <= latency_ns <= LATENCY_MAX_NS and latency_ns <= sim_now_ns:
+        return sim_now_ns - latency_ns, latency_ns
+    return sim_now_ns, None
+
+
+def _fmt_ms(ns: int) -> str:
+    return f"{ns // 1_000_000}.{(ns % 1_000_000) // 100_000}"
+
+
+def _nearest_rank(sorted_vals, pct: int) -> int:
+    n = len(sorted_vals)
+    rank = (pct * n + 99) // 100
+    return sorted_vals[max(rank, 1) - 1]
+
+
+def skew_report(applied_latencies_ns, fallback_n: int, total_n: int) -> str:
+    if applied_latencies_ns:
+        s = sorted(applied_latencies_ns)
+        p50, p95 = _fmt_ms(_nearest_rank(s, 50)) + "ms", _fmt_ms(_nearest_rank(s, 95)) + "ms"
+    else:
+        p50 = p95 = "n/a"
+    return f"stamp skew: latency p50={p50} p95={p95} fallback={fallback_n}/{total_n}"
+
+
+class SkewWindow:
+    def __init__(self):
+        self._applied = []
+        self._fallback = 0
+        self._total = 0
+        self._last_report_ns = None
+
+    def observe(self, latency_ns, sim_now_ns: int):
+        self._total += 1
+        if latency_ns is None:
+            self._fallback += 1
+        else:
+            self._applied.append(latency_ns)
+        if self._last_report_ns is not None and sim_now_ns - self._last_report_ns < SKEW_REPORT_PERIOD_NS:
+            return None
+        line = skew_report(self._applied, self._fallback, self._total)
+        self._applied, self._fallback, self._total = [], 0, 0
+        self._last_report_ns = sim_now_ns
+        return line
 
 
 class PX4OdomShim(Node):
@@ -57,15 +111,17 @@ class PX4OdomShim(Node):
         in_topic = f"{prefix}/fmu/out/vehicle_odometry"
         out_topic = f"{prefix}/odom"
 
-        self.child_frame_id = f"{namespace}/base_link" if namespace else "base_link"
+        self.map_frame_id = map_frame_for(namespace)
+        self.child_frame_id = base_frame_for(namespace)
 
         self.sub = self.create_subscription(VehicleOdometry, in_topic, self.on_odom, qos)
         self.pub = self.create_publisher(Odometry, out_topic, 10)
         self.tf = TransformBroadcaster(self)
         self.count = 0
-        self.anchor_ns = None
+        self.skew = SkewWindow()
         self.get_logger().info(
-            f"px4_odom_shim up: {in_topic} → {out_topic} (child_frame_id={self.child_frame_id})"
+            f"px4_odom_shim up: {in_topic} → {out_topic} "
+            f"(frame_id={self.map_frame_id}, child_frame_id={self.child_frame_id})"
         )
 
     def on_odom(self, msg: VehicleOdometry):
@@ -81,22 +137,16 @@ class PX4OdomShim(Node):
         qw, qx, qy, qz = quat_mul(q_mid, FRD_TO_FLU_Q)
 
         out = Odometry()
-        first_anchor = self.anchor_ns is None
-        stamp_ns, self.anchor_ns = stamp_from_sample(
-            int(msg.timestamp_sample),
-            self.get_clock().now().nanoseconds,
-            self.anchor_ns,
-        )
-        if first_anchor and self.anchor_ns is not None:
-            self.get_logger().info(
-                f"stamp anchor: {self.anchor_ns} ns "
-                "(ROS now - timestamp_sample*1000; first-message transport "
-                "latency absorbed as constant bias)"
-            )
+        wall_now_ns = time.time_ns()
+        sim_now_ns = self.get_clock().now().nanoseconds
+        stamp_ns, latency_ns = stamp_from_sample(int(msg.timestamp_sample), sim_now_ns, wall_now_ns)
+        skew_line = self.skew.observe(latency_ns, sim_now_ns)
+        if skew_line is not None:
+            self.get_logger().info(skew_line)
         stamp_sec, stamp_nanosec = divmod(stamp_ns, 1_000_000_000)
         out.header.stamp.sec = stamp_sec
         out.header.stamp.nanosec = stamp_nanosec
-        out.header.frame_id = "map"
+        out.header.frame_id = self.map_frame_id
         out.child_frame_id = self.child_frame_id
         out.pose.pose.position.x = float(px)
         out.pose.pose.position.y = float(py)
@@ -109,7 +159,7 @@ class PX4OdomShim(Node):
 
         t = TransformStamped()
         t.header.stamp = out.header.stamp
-        t.header.frame_id = "map"
+        t.header.frame_id = self.map_frame_id
         t.child_frame_id = self.child_frame_id
         t.transform.translation.x = out.pose.pose.position.x
         t.transform.translation.y = out.pose.pose.position.y

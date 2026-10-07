@@ -128,3 +128,64 @@ def test_map_frame_line_unknown_fabricates_nothing():
     assert "MAP FRAME" in line
     assert "expected spawn gz=UNKNOWN" in line
     assert "gz=(" not in line
+
+
+def test_corridor_args_default_to_safety_constants():
+    from aether_pilot.safety import K_DILATION_EXEMPT_CELLS, R_DILATION_CELLS
+
+    args = build_arg_parser().parse_args([])
+    assert args.corridor_clearance_cells == R_DILATION_CELLS == 2
+    assert args.corridor_start_exempt_cells == K_DILATION_EXEMPT_CELLS == 2.0
+    assert isinstance(args.corridor_clearance_cells, int)
+    assert isinstance(args.corridor_start_exempt_cells, float)
+
+
+def test_corridor_args_parse_typed_and_independently():
+    args = build_arg_parser().parse_args(
+        ["--corridor-clearance-cells", "3", "--corridor-start-exempt-cells", "1.5"]
+    )
+    assert args.corridor_clearance_cells == 3
+    assert isinstance(args.corridor_clearance_cells, int)
+    assert args.corridor_start_exempt_cells == 1.5
+    args = build_arg_parser().parse_args(["--corridor-clearance-cells", "0"])
+    assert args.corridor_clearance_cells == 0
+    assert args.corridor_start_exempt_cells == 2.0
+
+
+def test_heading_gate_args_default_to_safety_constants():
+    from aether_pilot.safety import (
+        HEADING_GATE_FLOOR_DEG,
+        HEADING_GATE_FULL_DEG,
+        validate_heading_gate_params,
+    )
+
+    args = build_arg_parser().parse_args([])
+    assert args.heading_gate_full_deg == HEADING_GATE_FULL_DEG == 20.0
+    assert args.heading_gate_floor_deg == HEADING_GATE_FLOOR_DEG == 60.0
+    assert isinstance(args.heading_gate_full_deg, float)
+    assert isinstance(args.heading_gate_floor_deg, float)
+    validate_heading_gate_params(args.heading_gate_full_deg, args.heading_gate_floor_deg)
+
+
+def test_heading_gate_args_parse_typed_off_and_independently():
+    from aether_pilot.safety import validate_heading_gate_params
+
+    args = build_arg_parser().parse_args(
+        ["--heading-gate-full-deg", "15", "--heading-gate-floor-deg", "45.5"]
+    )
+    assert (args.heading_gate_full_deg, args.heading_gate_floor_deg) == (15.0, 45.5)
+    args = build_arg_parser().parse_args(["--heading-gate-floor-deg", "90"])
+    assert (args.heading_gate_full_deg, args.heading_gate_floor_deg) == (20.0, 90.0)
+    off = build_arg_parser().parse_args(
+        ["--heading-gate-full-deg", "0", "--heading-gate-floor-deg", "0"]
+    )
+    assert (off.heading_gate_full_deg, off.heading_gate_floor_deg) == (0.0, 0.0)
+    validate_heading_gate_params(off.heading_gate_full_deg, off.heading_gate_floor_deg)
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(["--heading-gate-full-deg", "twenty"])
+    lone = build_arg_parser().parse_args(["--heading-gate-full-deg", "0"])
+    assert (lone.heading_gate_full_deg, lone.heading_gate_floor_deg) == (0.0, 60.0)
+    with pytest.raises(ValueError, match="NOT off"):
+        validate_heading_gate_params(
+            lone.heading_gate_full_deg, lone.heading_gate_floor_deg
+        )

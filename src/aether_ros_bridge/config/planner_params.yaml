@@ -28,10 +28,22 @@
 #     are NOT ROS parameters.
 #   * Declared ROS parameters and their defaults (drone_id, swarm_penalty,
 #     pheromone_decay_sec, gain_band_mode, flight_band_min_z,
-#     flight_band_max_z, gain_band_margin_z):
+#     flight_band_max_z, gain_band_margin_z, corridor_clearance_cells,
+#     corridor_start_exempt_cells, heading_gate_floor_deg):
 #     src/aether_ros_bridge/src/exploration_node.cpp. Launch files
 #     override these via per-node parameter DICTS — the only routed path
 #     for namespaced nodes.
+#   * The corridor clearance R / K (P4): single-sourced from the pilot
+#     package constants in src/aether_pilot/aether_pilot/safety.py
+#     (R_DILATION_CELLS / K_DILATION_EXEMPT_CELLS) and wired by the
+#     N-drone launch: one override feeds every pilot's
+#     --corridor-clearance-cells / --corridor-start-exempt-cells AND every
+#     exploration node's corridor_* params.
+#   * The heading-gate floor (R5C6): single-sourced from the pilot package
+#     constant HEADING_GATE_FLOOR_DEG in safety.py and wired by the N-drone
+#     launch: one override feeds every pilot's --heading-gate-floor-deg AND
+#     every exploration node's heading_gate_floor_deg (the planner's LOCAL
+#     stall clock pauses while the heading error is at or past it).
 #   * The altitude band: single-sourced from the pilot package constants
 #     in src/aether_pilot/aether_pilot/altitude.py (MIN_ALT_M_ENU /
 #     MAX_ALT_M_ENU / TAKEOFF_ALT_M_ENU) and wired by the launch layer

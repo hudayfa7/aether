@@ -60,21 +60,37 @@ from aether_pilot.geometry import (
     enu_yaw_to_ned_yaw,
     yaw_from_quat_xyzw,
 )
+from aether_pilot.latch import (
+    ascent_floor_footprint_cells,
+    ascent_floor_takeoff_cell,
+    printed_triple,
+    without_ascent_floor_slab,
+)
 from aether_pilot.qos import px4_qos
 from aether_pilot.safety import (
+    BRAKE_PROBE_CAP_M,
     GOV_LOOKAHEAD_M,
+    HEADING_GATE_FLOOR_DEG,
+    HEADING_GATE_FULL_DEG,
+    K_DILATION_EXEMPT_CELLS,
+    R_DILATION_CELLS,
     STALE_GRID_TIMEOUT_SEC,
+    V_HEADING_FLOOR_M_S,
     VOXEL_RESOLUTION,
     WARN_THROTTLE_SEC,
     braking_arms_ok,
     braking_probe_end,
     first_blocking_cell,
-    free_distance_along,
     governed_speed_limit,
+    governor_horizon,
+    heading_gate_cap,
     is_held_target_valid,
     is_path_safe,
     is_target_safe,
     should_log_accept,
+    travel_heading_error,
+    validate_corridor_params,
+    validate_heading_gate_params,
     world_to_voxel_cell,
 )
 from aether_pilot.smoothing import (
@@ -112,11 +128,23 @@ class AetherPilot(Node):
         max_alt: float,
         takeoff_alt: float,
         expected_spawn_gz: "tuple | None",
+        corridor_clearance_cells: int = R_DILATION_CELLS,
+        corridor_start_exempt_cells: float = K_DILATION_EXEMPT_CELLS,
+        heading_gate_full_deg: float = HEADING_GATE_FULL_DEG,
+        heading_gate_floor_deg: float = HEADING_GATE_FLOOR_DEG,
     ):
         node_name = "aether_pilot" if not namespace else f"aether_pilot_{namespace}"
         super().__init__(node_name)
 
         validate_altitude_band(MIN_ALT_M_ENU, max_alt)
+        validate_corridor_params(corridor_clearance_cells, corridor_start_exempt_cells)
+        self.corridor_r_cells = corridor_clearance_cells
+        self.corridor_k_cells = corridor_start_exempt_cells
+        validate_heading_gate_params(heading_gate_full_deg, heading_gate_floor_deg)
+        self.heading_gate_full_deg = float(heading_gate_full_deg)
+        self.heading_gate_floor_deg = float(heading_gate_floor_deg)
+        self.heading_gate_full_rad = math.radians(heading_gate_full_deg)
+        self.heading_gate_floor_rad = math.radians(heading_gate_floor_deg)
 
         self.drone_id = drone_id
         self.target_sys_id = target_sys_id
@@ -138,6 +166,9 @@ class AetherPilot(Node):
         )
         self.pub_command = self.create_publisher(
             VehicleCommand, f"{prefix}/fmu/in/vehicle_command", px4_profile
+        )
+        self.pub_target_refused = self.create_publisher(
+            PoseStamped, f"{prefix}/aether/target_refused", 10
         )
         self.sub_target = self.create_subscription(
             PoseStamped, f"{prefix}/aether/target", self.on_target, 1
@@ -169,6 +200,16 @@ class AetherPilot(Node):
         self.odom_velocity_ned = None
         self.target_ned = None
         self.have_target = False
+        self.target_seq = 0
+        self.target_frame_id = "map"
+        self.held_planner_target = None
+        self.last_refusal_key = None
+        self.latched_tuples = set()
+        self.takeoff_cell = None
+        self.ascent_floor_footprint_cells = ascent_floor_footprint_cells(
+            self.corridor_r_cells, BRAKE_PROBE_CAP_M, VOXEL_RESOLUTION
+        )
+        self.last_latch_warn_time = 0.0
         self.have_odom = False
         self.last_target_time = 0.0
 
@@ -202,6 +243,7 @@ class AetherPilot(Node):
         self.slow_tick_streak = 0
         self.last_tick_slow_warn_time = 0.0
         self.last_speed_governed_log_time = 0.0
+        self.last_heading_governed_log_time = 0.0
 
         self.heartbeat_count = 0
         self.last_offboard_attempt_time = 0.0
@@ -222,6 +264,22 @@ class AetherPilot(Node):
             f"offboard_retry={OFFBOARD_RETRY_INTERVAL_SEC:.1f}s"
         )
         self.get_logger().info(format_map_frame_line(expected_spawn_gz))
+        self.get_logger().info(
+            f"corridor guard: R={self.corridor_r_cells} cells "
+            f"K={self.corridor_k_cells} cells (target-anchored; launch-sourced)"
+        )
+        if self.heading_gate_floor_deg > 0.0:
+            self.get_logger().info(
+                f"heading gate: full={self.heading_gate_full_deg:.1f} deg "
+                f"floor={self.heading_gate_floor_deg:.1f} deg (floor speed "
+                f"{V_HEADING_FLOOR_M_S:.2f} m/s; bearing from the vehicle "
+                f"pose, published yaw; launch-sourced)"
+            )
+        else:
+            self.get_logger().info(
+                "heading gate: OFF (--heading-gate-full-deg 0 "
+                "--heading-gate-floor-deg 0)"
+            )
 
     def on_odom(self, msg: VehicleOdometry):
         self.current_ned = (
@@ -353,6 +411,8 @@ class AetherPilot(Node):
         ned_yaw = enu_yaw_to_ned_yaw(enu_yaw)
 
         self.target_ned = (px_ned, py_ned, pz_ned, ned_yaw)
+        self.target_seq += 1
+        self.target_frame_id = msg.header.frame_id
         if not self.have_target:
             self.get_logger().info(
                 f"first /aether/target: ENU=({px_enu:.2f},{py_enu:.2f},{pz_enu:.2f}) "
@@ -417,6 +477,7 @@ class AetherPilot(Node):
             raw_yaw = 0.0
 
         raw_enu = enu_to_ned_position(*raw_pos)
+        planner_enu = raw_enu if self.target_ned is not None else None
 
         if self.current_ned is not None:
             current_alt_enu = -self.current_ned[2]
@@ -426,11 +487,15 @@ class AetherPilot(Node):
                 if self.gate_start_xy is None:
                     spawn_enu = enu_to_ned_position(*self.current_ned)
                     self.gate_start_xy = (spawn_enu[0], spawn_enu[1])
+                    self.takeoff_cell = ascent_floor_takeoff_cell(
+                        spawn_enu, VOXEL_RESOLUTION
+                    )
                 raw_enu = (
                     self.gate_start_xy[0],
                     self.gate_start_xy[1],
                     self.takeoff_alt,
                 )
+                planner_enu = None
             elif not self.ascent_released and math.isfinite(current_alt_enu):
                 self.ascent_released = True
 
@@ -450,6 +515,13 @@ class AetherPilot(Node):
         actual_ok = True
         probe_end_enu = None
         probe_end_actual_enu = None
+        revet_cells = self.occupied_cells
+        if not self.ascent_released and self.takeoff_cell is not None:
+            revet_cells = without_ascent_floor_slab(
+                self.occupied_cells,
+                self.takeoff_cell,
+                self.ascent_floor_footprint_cells,
+            )
         if self.current_ned is not None:
             revet_start_enu = enu_to_ned_position(*self.current_ned)
             held_enu = enu_to_ned_position(*self.last_safe_target_pos)
@@ -481,36 +553,42 @@ class AetherPilot(Node):
                     actual_vel_enu,
                     self.max_accel,
                     VOXEL_RESOLUTION,
-                    self.occupied_cells,
+                    revet_cells,
                     self.have_voxel_grid,
                     grid_age,
                     STALE_GRID_TIMEOUT_SEC,
+                    r_cells=self.corridor_r_cells,
+                    k_cells=self.corridor_k_cells,
                 )
                 brake_ok = cmd_ok and actual_ok
-            if (
-                start_finite
-                and math.isfinite(held_enu[0])
+            held_finite = (
+                math.isfinite(held_enu[0])
                 and math.isfinite(held_enu[1])
                 and math.isfinite(held_enu[2])
-                and not (
-                    is_held_target_valid(
-                        held_enu,
-                        revet_start_enu,
-                        VOXEL_RESOLUTION,
-                        self.occupied_cells,
-                        self.have_voxel_grid,
-                        grid_age,
-                        STALE_GRID_TIMEOUT_SEC,
-                    )
-                    and brake_ok
+            )
+            held_valid = True
+            if start_finite and held_finite:
+                held_valid = is_held_target_valid(
+                    held_enu,
+                    revet_start_enu,
+                    VOXEL_RESOLUTION,
+                    revet_cells,
+                    self.have_voxel_grid,
+                    grid_age,
+                    STALE_GRID_TIMEOUT_SEC,
+                    r_cells=self.corridor_r_cells,
+                    k_cells=self.corridor_k_cells,
                 )
-            ):
+            if start_finite and held_finite and not (held_valid and brake_ok):
+                geometry = not held_valid
+                if geometry and self.last_safe_target_pos != self._ascent_target_ned():
+                    self.latched_tuples.add(printed_triple(held_enu))
                 if now_sec - self.last_warn_time > WARN_THROTTLE_SEC:
                     braking_cause = ""
                     if not is_target_safe(
                         held_enu,
                         VOXEL_RESOLUTION,
-                        self.occupied_cells,
+                        revet_cells,
                         self.have_voxel_grid,
                         grid_age,
                         STALE_GRID_TIMEOUT_SEC,
@@ -522,25 +600,33 @@ class AetherPilot(Node):
                         revet_start_enu,
                         held_enu,
                         VOXEL_RESOLUTION,
-                        self.occupied_cells,
+                        revet_cells,
                         self.have_voxel_grid,
                         grid_age,
                         STALE_GRID_TIMEOUT_SEC,
+                        r_cells=self.corridor_r_cells,
+                        k_cells=self.corridor_k_cells,
                     ):
                         held_block_cell = first_blocking_cell(
                             revet_start_enu, held_enu, VOXEL_RESOLUTION,
-                            self.occupied_cells,
+                            revet_cells,
+                            r_cells=self.corridor_r_cells,
+                            k_cells=self.corridor_k_cells,
                         )
                     elif not cmd_ok:
                         held_block_cell = first_blocking_cell(
                             revet_start_enu, probe_end_enu,
-                            VOXEL_RESOLUTION, self.occupied_cells,
+                            VOXEL_RESOLUTION, revet_cells,
+                            r_cells=self.corridor_r_cells,
+                            k_cells=self.corridor_k_cells,
                         )
                         braking_cause = " (braking margin)"
                     else:
                         held_block_cell = first_blocking_cell(
                             revet_start_enu, probe_end_actual_enu,
-                            VOXEL_RESOLUTION, self.occupied_cells,
+                            VOXEL_RESOLUTION, revet_cells,
+                            r_cells=self.corridor_r_cells,
+                            k_cells=self.corridor_k_cells,
                         )
                         braking_cause = " (braking margin, actual)"
                     self.get_logger().warn(
@@ -551,6 +637,19 @@ class AetherPilot(Node):
                         f"Hover-holding at current pose."
                     )
                     self.last_warn_time = now_sec
+                held_planner = self.held_planner_target
+                if (
+                    held_planner is not None
+                    and held_planner[1] == self.last_safe_target_pos
+                ):
+                    self._publish_refusal(
+                        held_planner[0],
+                        "held-target-invalidated"
+                        if geometry
+                        else "held-target-invalidated-braking",
+                        final=geometry,
+                    )
+                self.held_planner_target = None
                 self.last_safe_target_pos = self.current_ned
                 self.last_safe_target_yaw = self.smoothed_yaw
 
@@ -571,6 +670,12 @@ class AetherPilot(Node):
                     f"Holding last safe target."
                 )
                 self.last_warn_time = now_sec
+            if planner_enu is not None:
+                self._publish_refusal(
+                    planner_enu,
+                    "target-cell-rejected",
+                    final=printed_triple(raw_pos_enu) in self.latched_tuples,
+                )
             raw_pos = self.last_safe_target_pos
             raw_yaw = self.last_safe_target_yaw
         else:
@@ -592,12 +697,16 @@ class AetherPilot(Node):
                         self.have_voxel_grid,
                         grid_age,
                         STALE_GRID_TIMEOUT_SEC,
+                        r_cells=self.corridor_r_cells,
+                        k_cells=self.corridor_k_cells,
                     )
             if path_blocked:
                 if now_sec - self.last_warn_time > WARN_THROTTLE_SEC:
                     blocking_cell = first_blocking_cell(
                         start_enu, raw_pos_enu, VOXEL_RESOLUTION,
                         self.occupied_cells,
+                        r_cells=self.corridor_r_cells,
+                        k_cells=self.corridor_k_cells,
                     )
                     self.get_logger().warn(
                         f"path blocked: start ENU=({start_enu[0]:.2f},"
@@ -608,9 +717,32 @@ class AetherPilot(Node):
                         f"Holding last safe target."
                     )
                     self.last_warn_time = now_sec
+                if planner_enu is not None:
+                    self._publish_refusal(
+                        planner_enu,
+                        "path-blocked",
+                        final=printed_triple(raw_pos_enu) in self.latched_tuples,
+                    )
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             elif not brake_ok:
+                raw_pos = self.last_safe_target_pos
+                raw_yaw = self.last_safe_target_yaw
+            elif (
+                planner_enu is not None
+                and printed_triple(raw_pos_enu) in self.latched_tuples
+            ):
+                if now_sec - self.last_latch_warn_time > WARN_THROTTLE_SEC:
+                    self.get_logger().warn(
+                        f"target latched: ENU=({raw_pos_enu[0]:.2f},"
+                        f"{raw_pos_enu[1]:.2f},{raw_pos_enu[2]:.2f}) was "
+                        f"invalidated for geometry earlier this flight -- "
+                        f"never accepted again. Holding last safe target."
+                    )
+                    self.last_latch_warn_time = now_sec
+                self._publish_refusal(
+                    planner_enu, "previously-invalidated", final=True
+                )
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             else:
@@ -636,6 +768,9 @@ class AetherPilot(Node):
                     )
                 self.last_safe_target_pos = raw_pos
                 self.last_safe_target_yaw = raw_yaw
+                self.held_planner_target = (
+                    None if planner_enu is None else (planner_enu, raw_pos)
+                )
 
         if self.have_target and self.current_ned is not None:
             target_age = now_sec - self.last_target_time
@@ -669,8 +804,9 @@ class AetherPilot(Node):
                 and math.isfinite(gov_start_enu[1])
                 and math.isfinite(gov_start_enu[2])
             ):
-                gov_free_dist = free_distance_along(
+                gov_free_dist = governor_horizon(
                     gov_start_enu,
+                    enu_to_ned_position(*self.last_published_pos),
                     enu_to_ned_position(*requested_velocity),
                     GOV_LOOKAHEAD_M,
                     VOXEL_RESOLUTION,
@@ -678,17 +814,33 @@ class AetherPilot(Node):
                     self.have_voxel_grid,
                     grid_age,
                     STALE_GRID_TIMEOUT_SEC,
+                    r_cells=self.corridor_r_cells,
+                    k_cells=self.corridor_k_cells,
                 )
+        v_heading = None
+        if self.current_ned is not None:
+            v_heading = heading_gate_cap(
+                self.current_ned,
+                raw_pos,
+                self.smoothed_yaw,
+                self.max_velocity,
+                self.heading_gate_full_rad,
+                self.heading_gate_floor_rad,
+            )
+        v_allow = None
         if gov_free_dist is not None:
             v_allow = governed_speed_limit(gov_free_dist, self.max_accel)
+        speed_caps = [cap for cap in (v_allow, v_heading) if cap is not None]
+        if speed_caps:
             requested_speed = math.sqrt(
                 requested_velocity[0] * requested_velocity[0]
                 + requested_velocity[1] * requested_velocity[1]
                 + requested_velocity[2] * requested_velocity[2]
             )
-            requested_velocity = cap_speed(requested_velocity, v_allow)
+            requested_velocity = cap_speed(requested_velocity, min(speed_caps))
             if (
-                requested_speed > v_allow
+                v_allow is not None
+                and requested_speed > v_allow
                 and now_sec - self.last_speed_governed_log_time
                 > WARN_THROTTLE_SEC
             ):
@@ -698,6 +850,23 @@ class AetherPilot(Node):
                     f"free_dist={gov_free_dist:.2f} m)"
                 )
                 self.last_speed_governed_log_time = now_sec
+            if (
+                v_heading is not None
+                and requested_speed > v_heading
+                and now_sec - self.last_heading_governed_log_time
+                > WARN_THROTTLE_SEC
+            ):
+                heading_dpsi = travel_heading_error(
+                    self.current_ned, raw_pos, self.smoothed_yaw
+                )
+                self.get_logger().info(
+                    f"speed governed (heading): {requested_speed:.2f} m/s "
+                    f"-> {v_heading:.2f} m/s (dpsi="
+                    f"{math.degrees(heading_dpsi):.1f} deg, gate "
+                    f"{self.heading_gate_full_deg:.0f}/"
+                    f"{self.heading_gate_floor_deg:.0f} deg)"
+                )
+                self.last_heading_governed_log_time = now_sec
         final_velocity = clamp_acceleration(
             self.last_velocity, requested_velocity, self.max_accel, dt
         )
@@ -748,6 +917,48 @@ class AetherPilot(Node):
             self._request_offboard()
             self.last_offboard_attempt_time = now_sec
 
+    def _publish_refusal(self, target_enu, cause: str, *, final: bool):
+        key = (
+            float(target_enu[0]),
+            float(target_enu[1]),
+            float(target_enu[2]),
+            self.target_seq,
+            bool(final),
+        )
+        if key == self.last_refusal_key:
+            return
+        self.last_refusal_key = key
+        now_ns = int(self.get_clock().now().nanoseconds)
+        msg = PoseStamped()
+        msg.header.stamp.sec = now_ns // 1_000_000_000
+        msg.header.stamp.nanosec = now_ns % 1_000_000_000
+        msg.header.frame_id = self.target_frame_id
+        msg.pose.position.x = key[0]
+        msg.pose.position.y = key[1]
+        msg.pose.position.z = key[2]
+        if final:
+            msg.pose.orientation.x = 1.0
+            msg.pose.orientation.y = 0.0
+            msg.pose.orientation.z = 0.0
+            msg.pose.orientation.w = 0.0
+        else:
+            msg.pose.orientation.w = 1.0
+        self.pub_target_refused.publish(msg)
+        self.get_logger().info(
+            f"target refusal published: ENU=({key[0]:.2f},{key[1]:.2f},"
+            f"{key[2]:.2f}) cause={cause} "
+            f"class={'final' if final else 'transient'}"
+        )
+
+    def _ascent_target_ned(self):
+        if self.gate_start_xy is None:
+            return None
+        return enu_to_ned_position(
+            self.gate_start_xy[0],
+            self.gate_start_xy[1],
+            clamp_altitude(self.takeoff_alt, MIN_ALT_M_ENU, self.max_alt),
+        )
+
     def _latch_crash(self, cause: str):
         if self.crash_latched:
             return
@@ -796,6 +1007,10 @@ def main():
         max_alt=args.max_alt,
         takeoff_alt=args.takeoff_alt,
         expected_spawn_gz=args.expected_spawn_gz,
+        corridor_clearance_cells=args.corridor_clearance_cells,
+        corridor_start_exempt_cells=args.corridor_start_exempt_cells,
+        heading_gate_full_deg=args.heading_gate_full_deg,
+        heading_gate_floor_deg=args.heading_gate_floor_deg,
     )
     try:
         rclpy.spin(node)

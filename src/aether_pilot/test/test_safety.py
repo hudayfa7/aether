@@ -2181,3 +2181,145 @@ def test_run3_tumble_dual_arm_fold_matches_single_arm_no_double_fire():
     assert both_fail >= 1
     assert held_dual == held_single
     assert held_dual != accepted_target
+
+
+def test_corridor_r_param_reduces_to_core_rule_at_zero_and_narrows_at_three():
+    res = 0.2
+    wall = {
+        (4, iy, iz)
+        for iy in range(-20, 21)
+        for iz in range(0, 16)
+        if not (0 <= iy <= 14)
+    }
+    one_in = ((0.1, 0.3, 1.1), (1.9, 0.3, 1.1))
+    minimal = ((0.1, 0.45, 1.1), (1.9, 0.45, 1.1))
+    assert segment_supercover_cells(*one_in, res).isdisjoint(wall)
+    assert is_path_safe(
+        *one_in, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC, r_cells=0
+    ) is True
+    assert first_blocking_cell(*one_in, res, wall, r_cells=0) is None
+    assert is_path_safe(*one_in, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC) is False
+    assert is_path_safe(
+        *one_in, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC, r_cells=2
+    ) is False
+    assert is_path_safe(*minimal, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC) is True
+    assert is_path_safe(
+        *minimal, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC, r_cells=3
+    ) is False
+    named = first_blocking_cell(*minimal, res, wall, r_cells=3)
+    assert named is not None and named in wall
+
+
+def test_corridor_k_param_moves_the_exemption_boundary():
+    res = 0.2
+    start = (0.1, 0.1, 0.1)
+    target = (1.9, 0.1, 0.1)
+    for k, wall, expect in (
+        (2.0, {(1, 1, 0)}, False),
+        (3.0, {(1, 1, 0)}, True),
+        (2.0, {(0, 1, 0)}, True),
+        (0.0, {(0, 1, 0)}, False),
+    ):
+        verdict = is_path_safe(
+            start, target, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC, k_cells=k
+        )
+        assert verdict is expect, f"K={k} wall={wall}: {verdict}"
+        named = first_blocking_cell(start, target, res, wall, k_cells=k)
+        assert (named is None) is expect, f"K={k}: None-iff-clear parity broke"
+
+
+def test_corridor_params_forward_through_every_delegate():
+    res = 0.2
+    wall = {
+        (4, iy, iz)
+        for iy in range(-20, 21)
+        for iz in range(0, 16)
+        if not (0 <= iy <= 14)
+    }
+    start, held = (0.1, 0.3, 1.1), (1.9, 0.3, 1.1)
+    common = (res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC)
+    assert is_held_target_valid(held, start, *common) is False
+    assert is_held_target_valid(held, start, *common, r_cells=0) is True
+    velocity = (1.0, 0.0, 0.0)
+    assert is_braking_path_safe(start, velocity, 2.0, *common) is False
+    assert is_braking_path_safe(start, velocity, 2.0, *common, r_cells=0) is True
+    assert braking_arms_ok(start, velocity, velocity, 2.0, *common) == (False, False)
+    assert braking_arms_ok(
+        start, velocity, velocity, 2.0, *common, r_cells=0
+    ) == (True, True)
+
+
+def test_validate_corridor_params_bounds_mirror_the_core():
+    from aether_pilot.safety import (
+        CORRIDOR_CLEARANCE_MAX_CELLS,
+        validate_corridor_params,
+    )
+
+    assert CORRIDOR_CLEARANCE_MAX_CELLS == 8
+    for r, k in ((0, 0.0), (8, 2.0), (2, 2.0), (2, 100.0)):
+        validate_corridor_params(r, k)
+    import pytest
+
+    for r, k in (
+        (-1, 2.0),
+        (9, 2.0),
+        (2.0, 2.0),
+        (True, 2.0),
+        (2, -0.5),
+        (2, float("nan")),
+        (2, float("inf")),
+        (2, "2"),
+    ):
+        with pytest.raises(ValueError):
+            validate_corridor_params(r, k)
+
+
+def test_pilot_node_forwards_corridor_params_at_every_guard_call_site():
+    import ast
+    import os
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "aether_pilot",
+        "pilot_node.py",
+    )
+    with open(path, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    guarded = {
+        "is_path_safe",
+        "first_blocking_cell",
+        "is_held_target_valid",
+        "braking_arms_ok",
+    }
+    seen = {name: 0 for name in guarded}
+    validated = False
+    threaded = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name in guarded:
+            seen[name] += 1
+            kws = {kw.arg: kw.value for kw in node.keywords}
+            for kw, attr in (("r_cells", "corridor_r_cells"), ("k_cells", "corridor_k_cells")):
+                assert kw in kws, f"{name} call at line {node.lineno} drops {kw}="
+                value = kws[kw]
+                assert (
+                    isinstance(value, ast.Attribute)
+                    and isinstance(value.value, ast.Name)
+                    and value.value.id == "self"
+                    and value.attr == attr
+                ), f"{name} call at line {node.lineno}: {kw} is not self.{attr}"
+        elif name == "validate_corridor_params":
+            validated = True
+        elif name == "AetherPilot":
+            threaded = {kw.arg for kw in node.keywords}
+    assert seen == {
+        "is_path_safe": 2,
+        "first_blocking_cell": 4,
+        "is_held_target_valid": 1,
+        "braking_arms_ok": 1,
+    }, seen
+    assert validated, "constructor must validate the corridor params"
+    assert {"corridor_clearance_cells", "corridor_start_exempt_cells"} <= threaded

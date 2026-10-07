@@ -6,11 +6,28 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define AETHER_REFUSAL_TRANSIENT 0
+
+#define AETHER_REFUSAL_FINAL 1
+
 #define UNKNOWN 0
 
 #define FREE 1
 
 #define OCCUPIED 2
+
+typedef struct AetherDiagnostics {
+    float cycle_time_ms;
+    float gain_effective;
+    uint32_t gain_raw;
+    uint32_t low_gain_streak;
+    uint32_t pheromone_count;
+    uint32_t peer_graph_node_count;
+    uint32_t graph_node_count;
+    uint32_t frontier_live;
+    uint32_t frontier_retired;
+    uint8_t mode;
+} AetherDiagnostics;
 
 /// # Safety
 /// The caller must uphold this function's pointer and length contracts.
@@ -29,6 +46,17 @@ int32_t aether_planner_init(uint32_t drone_id,
                             float gain_band_margin_z);
 
 void aether_planner_shutdown(void);
+
+int32_t aether_planner_set_corridor(uint32_t corridor_clearance_cells,
+                                    double corridor_start_exempt_cells);
+
+int32_t aether_planner_set_heading_gate(double heading_gate_floor_deg);
+
+int32_t aether_planner_set_pilot_max_accel(double pilot_max_accel);
+
+int32_t aether_report_target_refused(float x, float y, float z);
+
+int32_t aether_report_target_refused_class(float x, float y, float z, uint32_t refusal_class);
 
 /// # Safety
 /// The caller must uphold this function's pointer and length contracts.
@@ -79,5 +107,13 @@ int32_t aether_get_frontier_clusters(float *centroids_xyz,
                                      uint32_t *cell_counts,
                                      uintptr_t cell_counts_len,
                                      uint32_t *count_out);
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_frontier_residue(uint32_t *count_out);
+
+/// # Safety
+/// The caller must uphold this function's pointer and length contracts.
+int32_t aether_get_diagnostics(struct AetherDiagnostics *out);
 
 #endif

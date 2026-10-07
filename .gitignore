@@ -38,6 +38,7 @@ docs/archive/
 # Python bytecode (pytest / import side effects)
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # Scenario-generator scratch worlds (seed sweeps during tuning).
 # worlds/demo/ stays TRACKED (the canonical demo seed lives there); only

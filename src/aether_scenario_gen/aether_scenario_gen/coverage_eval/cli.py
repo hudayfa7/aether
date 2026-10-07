@@ -20,7 +20,7 @@ from ..world_model import (
 from .bands import DEFAULT_GAIN_MARGIN, resolve_band_source
 from .evaluate import evaluate_coverage, render_json, render_text
 from .ground_truth import DEFAULT_RESOLUTION, build_ground_truth
-from .snapshot import Snapshot, decode_cloud, parse_snapshot, serialize_snapshot
+from .snapshot import LatticeUnion, decode_cloud, parse_snapshot, serialize_snapshot
 
 DEFAULT_TOPIC = "/drone_1/aether/viz/voxel_grid"
 
@@ -249,7 +249,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=(
             "Read every message on --topic from a rosbag2 bag, decode the "
             "voxel-grid PointCloud2 cells, and write their union (observed "
-            "= ever-present, state = last-seen-wins) as a snapshot file. "
+            "= ever-present, state = last-seen-wins) as a snapshot file, "
+            "keyed on the integer lattice bin so float twins of one cell "
+            "across a grid recentre collapse onto the last-in-time state. "
             "Requires a sourced ROS 2 environment; all ROS imports are "
             "lazy inside this subcommand."
         ),
@@ -368,7 +370,7 @@ def _cmd_bag2snapshot(
                 output_serialization_format="cdr",
             ),
         )
-        cells = {}
+        union = LatticeUnion(args.resolution)
         messages = 0
         while reader.has_next():
             topic, raw, _stamp = reader.read_next()
@@ -391,8 +393,7 @@ def _cmd_bag2snapshot(
                 offsets["rgb"],
                 msg.width * msg.height,
             )
-            for (x, y, z, state) in points:
-                cells[(x, y, z)] = state
+            union.add_frame(points)
             messages += 1
         if messages == 0:
             raise ValueError(
@@ -400,7 +401,7 @@ def _cmd_bag2snapshot(
                 f"{args.bag!r} (wrong --topic, or the bag list missed the "
                 "viz grid?)"
             )
-        snap = Snapshot(resolution=args.resolution, cells=cells)
+        snap = union.to_snapshot()
         parent = os.path.dirname(args.output)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -410,7 +411,7 @@ def _cmd_bag2snapshot(
         parser.error(str(exc))
         return 2
 
-    print(f"wrote {args.output} ({len(cells)} cells from {messages} messages)")
+    print(f"wrote {args.output} ({union.bins} cells from {messages} messages)")
     return 0
 
 

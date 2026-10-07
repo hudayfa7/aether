@@ -10,6 +10,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)  # C12: aether/diagnostics
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
 
@@ -51,6 +52,8 @@ add_custom_command(
         ${AETHER_CORE_DIR}/src/swarm.rs
         ${AETHER_CORE_DIR}/src/world_memory.rs
         ${AETHER_CORE_DIR}/src/frontier.rs
+        ${AETHER_CORE_DIR}/src/viewpoint.rs
+        ${AETHER_CORE_DIR}/src/residue.rs
         ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
         ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml
@@ -87,6 +90,7 @@ ament_target_dependencies(exploration_node
     nav_msgs
     geometry_msgs
     visualization_msgs
+    diagnostic_msgs
     tf2_ros
     tf2_sensor_msgs
 )
@@ -122,6 +126,32 @@ if(BUILD_TESTING)
     target_include_directories(test_odom_pairing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
+    # C12: hermetic gtest for the pure diagnostics builder. Links the
+    # diagnostic_msgs typesupport only — no Rust lib, no cudart, no ROS
+    # context (the cbindgen header is included for the struct layout;
+    # no FFI function is called).
+    ament_add_gtest(test_diagnostics test/test_diagnostics.cpp)
+    target_include_directories(test_diagnostics PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    ament_target_dependencies(test_diagnostics diagnostic_msgs)
+    # P2: hermetic gtest for the subscription QoS factories. Links rclcpp
+    # for the rclcpp::QoS type only — no rclcpp::init, no node, no RMW
+    # participant (never joins a co-running sim's discovery).
+    ament_add_gtest(test_bridge_qos test/test_bridge_qos.cpp)
+    target_include_directories(test_bridge_qos PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    ament_target_dependencies(test_bridge_qos rclcpp)
+    # S3-3: hermetic gtest for the refusal-class decode. Links the
+    # geometry_msgs typesupport only — no Rust lib, no cudart, no ROS
+    # context (the cbindgen header supplies the two class constants; no
+    # FFI function is called).
+    ament_add_gtest(test_refusal_class test/test_refusal_class.cpp)
+    target_include_directories(test_refusal_class PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    ament_target_dependencies(test_refusal_class geometry_msgs)
 endif()
 
 ament_package()

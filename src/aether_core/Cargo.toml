@@ -20,6 +20,13 @@ crate-type = ["staticlib"]
 # crates.io before any manual bump.
 zenoh = "=1.9.0"
 
+[dev-dependencies]
+# P4: reader for testdata/corridor_parity_golden.json (the cross-language
+# corridor-rule golden emitted by the pilot's test_corridor_parity_golden.py).
+# Tests only — never linked into the staticlib. Already in Cargo.lock as a
+# zenoh transitive dependency, so this pins no new crate.
+serde_json = "1"
+
 [build-dependencies]
 # Nothing yet — NVCC invocation added in Phase 3
 

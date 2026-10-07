@@ -5,6 +5,8 @@ from typing import Optional, Tuple
 
 Vec3 = Tuple[float, float, float]
 
+MAX_ACCEL_MPS2 = 2.0
+
 
 MEASURED_DT_FLOOR_FACTOR = 0.5
 MEASURED_DT_MAX_SEC = 0.25

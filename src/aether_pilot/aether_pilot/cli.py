@@ -5,6 +5,13 @@ import re
 from typing import Optional, Tuple
 
 from aether_pilot.altitude import MAX_ALT_M_ENU, TAKEOFF_ALT_M_ENU
+from aether_pilot.safety import (
+    HEADING_GATE_FLOOR_DEG,
+    HEADING_GATE_FULL_DEG,
+    K_DILATION_EXEMPT_CELLS,
+    R_DILATION_CELLS,
+)
+from aether_pilot.smoothing import MAX_ACCEL_MPS2
 
 
 def parse_spawn_pose_gz(text: str) -> Tuple[float, float, float]:
@@ -89,8 +96,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-accel",
         type=float,
-        default=2.0,
-        help="Per-tick velocity-change cap, m/s^2 (Euclidean). Default 2.0 (~1s ramp 0 to max_velocity).",
+        default=MAX_ACCEL_MPS2,
+        help=(
+            "Per-tick velocity-change cap, m/s^2 (Euclidean). Default "
+            f"{MAX_ACCEL_MPS2} (~1s ramp 0 to max_velocity; "
+            "aether_pilot.smoothing.MAX_ACCEL_MPS2). The N-drone launch "
+            "passes the SAME value to the planner's stop model."
+        ),
     )
     parser.add_argument(
         "--max-yaw-rate",
@@ -126,6 +138,61 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"the captured spawn (x, y) and climbs to this altitude before "
             f"releasing horizontal control. SPEC-ADJACENT default "
             f"{TAKEOFF_ALT_M_ENU} (inside the band [1.0, max_alt])."
+        ),
+    )
+
+    parser.add_argument(
+        "--corridor-clearance-cells",
+        type=int,
+        default=R_DILATION_CELLS,
+        help=(
+            f"Path-guard clearance shell radius, Chebyshev CELLS "
+            f"(0 = no dilation, core supercover rule only). SPEC-ADJACENT "
+            f"default {R_DILATION_CELLS} (= 0.4 m at 0.2 m for the 0.35 m "
+            f"rotor disk). Single-sourced with the planner's "
+            f"corridor_clearance_cells via the launch."
+        ),
+    )
+    parser.add_argument(
+        "--corridor-start-exempt-cells",
+        type=float,
+        default=K_DILATION_EXEMPT_CELLS,
+        help=(
+            f"Path-guard start-anchored walk exemption, CELLS: traversed "
+            f"cells first touched within this walk distance of the start "
+            f"skip the shell rule (the target cell never borrows it). "
+            f"SPEC-ADJACENT default {K_DILATION_EXEMPT_CELLS}. "
+            f"Single-sourced with the planner's "
+            f"corridor_start_exempt_cells via the launch."
+        ),
+    )
+
+    parser.add_argument(
+        "--heading-gate-full-deg",
+        type=float,
+        default=HEADING_GATE_FULL_DEG,
+        help=(
+            f"Heading gate: full speed while the travel bearing is within "
+            f"this many degrees of the published yaw. SPEC-ADJACENT default "
+            f"{HEADING_GATE_FULL_DEG} (73 deg HFOV depth camera). Set BOTH "
+            f"heading-gate args to 0 to disable the gate (LiDAR); a lone 0 "
+            f"here with a nonzero floor is rejected (it is a stricter gate, "
+            f"not off). The gate assumes the upstream target's yaw faces the "
+            f"target; the pilot never turns toward the bearing by itself -- "
+            f"for an upstream that emits other yaws, disable the gate (both 0)."
+        ),
+    )
+    parser.add_argument(
+        "--heading-gate-floor-deg",
+        type=float,
+        default=HEADING_GATE_FLOOR_DEG,
+        help=(
+            f"Heading gate: at or beyond this many degrees of travel-heading "
+            f"error the commanded speed is held at the 0.10 m/s floor (the "
+            f"vehicle pivots first); linear in between. SPEC-ADJACENT "
+            f"default {HEADING_GATE_FLOOR_DEG}. 0 (with the full arg 0) = "
+            f"gate OFF. Must satisfy 0 <= full <= floor <= 180, and full > 0 "
+            f"unless both are 0."
         ),
     )
 

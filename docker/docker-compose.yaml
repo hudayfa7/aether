@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# AETHER dev/sim compose (C13, x86_64 dev box). Two services on one image:
+#
+#   sim  — one headless acceptance run (scripts/sim_headless.sh --no-build),
+#          GPU rendering via the NVIDIA container toolkit, artifacts under
+#          the host's logs_local/runs/<run-id>/. Extra harness args come
+#          from AETHER_HARNESS_ARGS, e.g.
+#            AETHER_HARNESS_ARGS="--run-id docker_f1 --max-flight-s 300" \
+#              docker compose -f docker/docker-compose.yaml run --rm sim
+#   dev  — interactive shell in the same image (stack pre-sourced by
+#          ~/.bashrc); the host checkout is bind-mounted read-only at
+#          /home/aether/aether_host for copying patches/worlds in.
+#
+# ISOLATION: network_mode none — the container has only loopback, so DDS
+# discovery, Zenoh multicast scouting and gz-transport discovery cannot
+# reach the host's stack or a sibling container (this is what lets K
+# harness runs fly in parallel on one box: scripts/sim_parallel.sh). The
+# harness's own preflight (foreign gz worlds / /clock publishers) is the
+# tripwire if isolation ever leaks. Verified: the whole harness (FastDDS,
+# Zenoh, gz-transport, rosbag2) works over loopback alone.
+#
+# Build: `docker compose -f docker/docker-compose.yaml build`
+#        (pass AETHER_GIT_SHA=$(git rev-parse HEAD) in the env to bake the sha).
+
+x-aether: &aether
+  image: aether:dev
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+    args:
+      AETHER_GIT_SHA: ${AETHER_GIT_SHA:-unknown}
+  network_mode: none
+  gpus: all
+  # tini as PID 1: sim_headless.sh exec's the harness, which would otherwise
+  # BE PID 1 and never reap the orphans ros2 launch / px4 -d leave behind
+  # (they show up as un-killable zombies in the harness's teardown sweep).
+  init: true
+  environment:
+    NVIDIA_DRIVER_CAPABILITIES: all
+    AETHER_WS: /home/aether/aether_ws
+  # FastDDS shared-memory transport + a 640x480 depth cloud at 30 Hz: the
+  # 64 MB default /dev/shm is too small.
+  shm_size: 2g
+  volumes:
+    - ../logs_local/runs:/home/aether/aether_ws/logs_local/runs
+
+services:
+  sim:
+    <<: *aether
+    command: scripts/sim_headless.sh --no-build ${AETHER_HARNESS_ARGS:-}
+
+  dev:
+    <<: *aether
+    stdin_open: true
+    tty: true
+    volumes:
+      - ../logs_local/runs:/home/aether/aether_ws/logs_local/runs
+      - ..:/home/aether/aether_host:ro
+    command: bash

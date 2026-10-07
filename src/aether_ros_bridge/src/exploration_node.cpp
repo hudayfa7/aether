@@ -7,6 +7,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
@@ -15,16 +16,22 @@
 #include <string>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <thread>
+#include <optional>
 
 extern "C" {
 #include "aether_ros_bridge/aether_core_ffi.h"
 }
 
 #include "aether_ros_bridge/odom_pairing.hpp"
+#include "aether_ros_bridge/diagnostics.hpp"
+#include "aether_ros_bridge/bridge_qos.hpp"
+#include "aether_ros_bridge/refusal_class.hpp"
 
 using namespace std::chrono_literals;
 
@@ -36,7 +43,6 @@ constexpr size_t MAX_VIZ_GRAPH_EDGES = 4096;
 constexpr size_t MAX_VIZ_PATH_WAYPOINTS = 256;
 constexpr size_t MAX_VIZ_FRONTIER_CLUSTERS = 256;
 
-constexpr size_t ODOM_RING_CAPACITY = 128;
 constexpr int64_t ODOM_STALE_FALLBACK_NS = 500000000;
 }
 
@@ -55,6 +61,7 @@ public:
         }
         const uint32_t drone_id = static_cast<uint32_t>(drone_id_param);
         RCLCPP_INFO(get_logger(), "drone_id = %u", drone_id);
+        drone_id_ = drone_id;
 
         const double swarm_penalty_param =
             declare_parameter<double>("swarm_penalty", 0.5);
@@ -91,6 +98,26 @@ public:
             gain_band_mode, flight_band_min_z, flight_band_max_z,
             gain_band_margin_z);
 
+        const int corridor_clearance_cells_param =
+            declare_parameter<int>("corridor_clearance_cells", 2);
+        const double corridor_start_exempt_cells =
+            declare_parameter<double>("corridor_start_exempt_cells", 2.0);
+        const uint32_t corridor_clearance_cells =
+            static_cast<uint32_t>(corridor_clearance_cells_param);
+        RCLCPP_INFO(
+            get_logger(),
+            "corridor_clearance_cells = %u, corridor_start_exempt_cells = %.4f",
+            corridor_clearance_cells, corridor_start_exempt_cells);
+
+        const double heading_gate_floor_deg =
+            declare_parameter<double>("heading_gate_floor_deg", 60.0);
+        RCLCPP_INFO(get_logger(), "heading_gate_floor_deg = %.4f",
+                    heading_gate_floor_deg);
+
+        const double pilot_max_accel =
+            declare_parameter<double>("pilot_max_accel", 2.0);
+        RCLCPP_INFO(get_logger(), "pilot_max_accel = %.4f", pilot_max_accel);
+
         tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
         tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
 
@@ -101,22 +128,65 @@ public:
             RCLCPP_FATAL(get_logger(), "Failed to initialize AETHER planner (rc=%d)", rc);
             throw std::runtime_error("Planner init failed");
         }
+        rc = aether_planner_set_corridor(corridor_clearance_cells,
+                                         corridor_start_exempt_cells);
+        if (rc != 0) {
+            RCLCPP_FATAL(
+                get_logger(),
+                "Failed to set AETHER corridor clearance (rc=%d): "
+                "corridor_clearance_cells must be 0..8, "
+                "corridor_start_exempt_cells finite and >= 0",
+                rc);
+            throw std::runtime_error("Planner corridor config failed");
+        }
+        rc = aether_planner_set_heading_gate(heading_gate_floor_deg);
+        if (rc != 0) {
+            RCLCPP_FATAL(
+                get_logger(),
+                "Failed to set AETHER heading gate (rc=%d): "
+                "heading_gate_floor_deg must be finite and within [0, 180]",
+                rc);
+            throw std::runtime_error("Planner heading gate config failed");
+        }
+        rc = aether_planner_set_pilot_max_accel(pilot_max_accel);
+        if (rc != 0) {
+            RCLCPP_FATAL(
+                get_logger(),
+                "Failed to set AETHER stop model (rc=%d): "
+                "pilot_max_accel must be finite and > 0",
+                rc);
+            throw std::runtime_error("Planner stop model config failed");
+        }
 
+        odom_group_ = create_callback_group(
+            rclcpp::CallbackGroupType::MutuallyExclusive,
+            /*automatically_add_to_executor_with_node=*/false);
+        rclcpp::SubscriptionOptions odom_opts;
+        odom_opts.callback_group = odom_group_;
         odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-            "odom", rclcpp::SensorDataQoS(),
+            "odom", aether_qos::odom_qos(),
             [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
                 push_odom_sample(*msg);
-                odom_received_ = true;
-            });
+            },
+            odom_opts);
 
         cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-            "cloud", rclcpp::SensorDataQoS(),
+            "cloud", aether_qos::cloud_qos(),
             [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
                 on_cloud(msg);
             });
 
         target_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
             "aether/target", 10);
+
+        refusal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+            "aether/target_refused", aether_qos::refusal_qos(),
+            [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+                on_target_refused(*msg);
+            });
+
+        diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+            "aether/diagnostics", 10);
 
         auto viz_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
 
@@ -156,12 +226,38 @@ public:
         RCLCPP_INFO(get_logger(), "AETHER shut down.");
     }
 
+    rclcpp::CallbackGroup::SharedPtr odom_callback_group() const { return odom_group_; }
+
 private:
     void on_cloud(const sensor_msgs::msg::PointCloud2::SharedPtr& msg) {
-        if (!odom_received_) {
+        const int64_t cloud_stamp_ns =
+            rclcpp::Time(msg->header.stamp).nanoseconds();
+        const OdomRing::Selection sel =
+            odom_ring_.select(cloud_stamp_ns, ODOM_STALE_FALLBACK_NS);
+        if (sel.pairing.index < 0) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                 "Waiting for first odometry message...");
             return;
+        }
+
+        const int64_t cloud_age_ns = sel.newest_stamp_ns - cloud_stamp_ns;
+        if (should_drop_cloud(sel.newest_stamp_ns, cloud_stamp_ns, CLOUD_STALE_DROP_NS)) {
+            ++clouds_dropped_stale_;
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "cloud stale dropped: age=%lld ms behind the newest odom stamp"
+                " (> %lld ms) — not planned on (dropped=%llu)",
+                static_cast<long long>(cloud_age_ns / 1000000),
+                static_cast<long long>(CLOUD_STALE_DROP_NS / 1000000),
+                static_cast<unsigned long long>(clouds_dropped_stale_));
+            return;
+        }
+        if (sel.pairing.stale_fallback) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "odom pairing stale: nearest buffered odom older than cloud by > %lld ms"
+                " — planning on latest-arrival pose (%lld ms older than cloud)",
+                static_cast<long long>(ODOM_STALE_FALLBACK_NS / 1000000),
+                static_cast<long long>(
+                    (cloud_stamp_ns - sel.paired_stamp_ns) / 1000000));
         }
 
         const sensor_msgs::msg::PointCloud2* cloud_ptr = msg.get();
@@ -172,54 +268,65 @@ private:
                                       tf2::durationFromSec(0.1));
                 cloud_ptr = &transformed;
             } catch (const tf2::TransformException& ex) {
+                ++tf_drops_;
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                    "TF transform '%s' -> '%s' failed: %s — dropping cloud",
-                    msg->header.frame_id.c_str(), target_frame_.c_str(), ex.what());
+                    "TF transform '%s' -> '%s' failed: %s — dropping cloud (tf_drops=%llu)",
+                    msg->header.frame_id.c_str(), target_frame_.c_str(), ex.what(),
+                    static_cast<unsigned long long>(tf_drops_));
                 return;
             }
         }
 
-        const int64_t cloud_stamp_ns =
-            rclcpp::Time(msg->header.stamp).nanoseconds();
-        const OdomPairing pairing = select_odom_for_cloud(
-            odom_ring_stamps_.data(), odom_ring_count_, odom_ring_last_,
-            cloud_stamp_ns, ODOM_STALE_FALLBACK_NS);
-        if (pairing.index < 0) {
-            return;
+        const uint32_t width = cloud_ptr->width;
+        const uint32_t height = cloud_ptr->height;
+        if (!cloud_is_organized(height) && !flat_cloud_warned_) {
+            flat_cloud_warned_ = true;
+            RCLCPP_WARN(get_logger(),
+                "cloud is unorganized (width=%u, height=%u): stride-%u decimation keeps"
+                " every %u-th point along the width with no image-space meaning",
+                width, height, CLOUD_DECIMATION_STRIDE, CLOUD_DECIMATION_STRIDE);
         }
-        if (pairing.stale_fallback) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                "odom pairing stale: nearest buffered odom older than cloud by > %lld ms"
-                " — planning on latest-arrival pose (%lld ms older than cloud)",
-                static_cast<long long>(ODOM_STALE_FALLBACK_NS / 1000000),
-                static_cast<long long>(
-                    (cloud_stamp_ns - odom_ring_stamps_[odom_ring_last_]) / 1000000));
-        }
-        const float* odom_flat =
-            odom_ring_flat_[static_cast<size_t>(pairing.index)].data();
-
-        size_t point_step = cloud_ptr->point_step;
-        size_t point_count = cloud_ptr->width * cloud_ptr->height;
+        const size_t point_step = cloud_ptr->point_step;
+        const size_t point_count =
+            decimated_point_count(width, height, CLOUD_DECIMATION_STRIDE);
         std::vector<float> xyz(point_count * 3);
 
-        for (size_t i = 0; i < point_count; ++i) {
+        for (size_t k = 0; k < point_count; ++k) {
+            const size_t i = decimated_point_index(k, width, height, CLOUD_DECIMATION_STRIDE);
             const uint8_t* ptr = &cloud_ptr->data[i * point_step];
-            std::memcpy(&xyz[i * 3 + 0], ptr + 0, sizeof(float));
-            std::memcpy(&xyz[i * 3 + 1], ptr + 4, sizeof(float));
-            std::memcpy(&xyz[i * 3 + 2], ptr + 8, sizeof(float));
+            std::memcpy(&xyz[k * 3 + 0], ptr + 0, sizeof(float));
+            std::memcpy(&xyz[k * 3 + 1], ptr + 4, sizeof(float));
+            std::memcpy(&xyz[k * 3 + 2], ptr + 8, sizeof(float));
         }
 
         const uint64_t timestamp_nanos =
             static_cast<uint64_t>(rclcpp::Time(msg->header.stamp).nanoseconds());
 
+        const uint64_t ring_count = odom_ring_.take_push_count();
+
+        drain_target_refusals();
+
         float target[4] = {0};
         int rc = aether_plan_next_target(
-            odom_flat,
+            sel.pose.data(),
             xyz.data(),
             point_count,
             timestamp_nanos,
             target
         );
+
+        aether_diag::BridgeTiming timing;
+        timing.cloud_age_ms = static_cast<float>(static_cast<double>(cloud_age_ns) / 1e6);
+        timing.odom_pair_dt_ms = static_cast<float>(
+            static_cast<double>(std::llabs(sel.paired_stamp_ns - cloud_stamp_ns)) / 1e6);
+        timing.ring_span_ms = static_cast<float>(
+            static_cast<double>(sel.newest_stamp_ns - sel.oldest_stamp_ns) / 1e6);
+        timing.ring_count = ring_count;
+        timing.cloud_points_in = static_cast<uint64_t>(point_count);
+        timing.clouds_dropped_stale = clouds_dropped_stale_;
+        timing.tf_drops = tf_drops_;
+        timing.target_refusals_unmatched = target_refusals_unmatched_;
+        publish_diagnostics(timing);
 
         if (rc != 0) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
@@ -243,21 +350,71 @@ private:
         target_pub_->publish(target_msg);
     }
 
-    void push_odom_sample(const nav_msgs::msg::Odometry& msg) {
-        const size_t i = odom_ring_next_;
-        odom_ring_stamps_[i] = rclcpp::Time(msg.header.stamp).nanoseconds();
-        odom_ring_flat_[i][0] = static_cast<float>(msg.pose.pose.position.x);
-        odom_ring_flat_[i][1] = static_cast<float>(msg.pose.pose.position.y);
-        odom_ring_flat_[i][2] = static_cast<float>(msg.pose.pose.position.z);
-        odom_ring_flat_[i][3] = static_cast<float>(msg.pose.pose.orientation.x);
-        odom_ring_flat_[i][4] = static_cast<float>(msg.pose.pose.orientation.y);
-        odom_ring_flat_[i][5] = static_cast<float>(msg.pose.pose.orientation.z);
-        odom_ring_flat_[i][6] = static_cast<float>(msg.pose.pose.orientation.w);
-        odom_ring_last_ = i;
-        odom_ring_next_ = (i + 1) % ODOM_RING_CAPACITY;
-        if (odom_ring_count_ < ODOM_RING_CAPACITY) {
-            ++odom_ring_count_;
+    void drain_target_refusals() {
+        if (!refusal_sub_) {
+            return;
         }
+        geometry_msgs::msg::PoseStamped msg;
+        rclcpp::MessageInfo info;
+        try {
+            while (refusal_sub_->take(msg, info)) {
+                on_target_refused(msg);
+            }
+        } catch (const rclcpp::exceptions::RCLError& ex) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "target refusal drain failed: %s — left to the subscription callback",
+                ex.what());
+        }
+    }
+
+    void on_target_refused(const geometry_msgs::msg::PoseStamped& msg) {
+        const bool frame_ok =
+            msg.header.frame_id.empty() || msg.header.frame_id == target_frame_;
+        const uint32_t refusal_class = aether_refusal::refusal_class(msg.pose.orientation);
+        int rc = -2;
+        if (frame_ok) {
+            rc = aether_report_target_refused_class(
+                static_cast<float>(msg.pose.position.x),
+                static_cast<float>(msg.pose.position.y),
+                static_cast<float>(msg.pose.position.z),
+                refusal_class);
+        }
+        if (rc == 1) {
+            return;
+        }
+        ++target_refusals_unmatched_;
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000,
+            "target refusal unmatched (rc=%d%s, %s): (%.2f, %.2f, %.2f) names no live "
+            "LOCAL commitment and no recent GLOBAL waypoint (unmatched=%llu)",
+            rc, frame_ok ? "" : ", frame mismatch",
+            refusal_class == AETHER_REFUSAL_FINAL ? "final" : "transient",
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z,
+            static_cast<unsigned long long>(target_refusals_unmatched_));
+    }
+
+    void push_odom_sample(const nav_msgs::msg::Odometry& msg) {
+        OdomPose pose;
+        pose[0] = static_cast<float>(msg.pose.pose.position.x);
+        pose[1] = static_cast<float>(msg.pose.pose.position.y);
+        pose[2] = static_cast<float>(msg.pose.pose.position.z);
+        pose[3] = static_cast<float>(msg.pose.pose.orientation.x);
+        pose[4] = static_cast<float>(msg.pose.pose.orientation.y);
+        pose[5] = static_cast<float>(msg.pose.pose.orientation.z);
+        pose[6] = static_cast<float>(msg.pose.pose.orientation.w);
+        odom_ring_.push(rclcpp::Time(msg.header.stamp).nanoseconds(), pose);
+    }
+
+    void publish_diagnostics(const aether_diag::BridgeTiming& timing) {
+        AetherDiagnostics d{};
+        if (aether_get_diagnostics(&d) != 0) {
+            return;
+        }
+        std::optional<uint32_t> residue;
+        uint32_t residue_count = 0;
+        if (aether_get_frontier_residue(&residue_count) == 0) {
+            residue = residue_count;
+        }
+        diag_pub_->publish(aether_diag::build_array(d, drone_id_, now(), timing, residue));
     }
 
     void publish_visualization() {
@@ -668,6 +825,9 @@ private:
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr refusal_sub_;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
+    uint32_t drone_id_ = 0;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr viz_grid_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_candidates_pub_;
@@ -678,12 +838,12 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_frontiers_pub_;
     rclcpp::TimerBase::SharedPtr viz_timer_;
 
-    std::array<int64_t, ODOM_RING_CAPACITY> odom_ring_stamps_{};
-    std::array<std::array<float, 7>, ODOM_RING_CAPACITY> odom_ring_flat_{};
-    size_t odom_ring_count_ = 0;
-    size_t odom_ring_next_ = 0;
-    size_t odom_ring_last_ = 0;
-    bool odom_received_ = false;
+    rclcpp::CallbackGroup::SharedPtr odom_group_;
+    OdomRing odom_ring_{ODOM_RING_CAPACITY};
+    uint64_t clouds_dropped_stale_ = 0;
+    uint64_t tf_drops_ = 0;
+    uint64_t target_refusals_unmatched_ = 0;
+    bool flat_cloud_warned_ = false;
 
     std::string target_frame_;
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -703,7 +863,18 @@ private:
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<ExplorationNode>();
-    rclcpp::spin(node);
+
+    rclcpp::executors::SingleThreadedExecutor planner_executor;
+    planner_executor.add_node(node);
+    rclcpp::executors::SingleThreadedExecutor odom_executor;
+    odom_executor.add_callback_group(node->odom_callback_group(),
+                                     node->get_node_base_interface());
+    std::thread odom_thread([&odom_executor]() { odom_executor.spin(); });
+
+    planner_executor.spin();
+
+    odom_executor.cancel();
+    odom_thread.join();
     rclcpp::shutdown();
     return 0;
 }

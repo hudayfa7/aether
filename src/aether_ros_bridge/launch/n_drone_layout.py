@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
+import os
 import re
 from typing import Dict, List, Tuple
 
+
+WORLD_FRAME = "world"
 
 _CLOUD_GZ_TYPE = "gz.msgs.PointCloudPacked"
 _CLOUD_ROS_TYPE = "sensor_msgs/msg/PointCloud2"
@@ -74,14 +77,73 @@ def sim_action_count(px4_owned: bool, num_drones: int) -> int:
     return num_drones + 1 if px4_owned else 0
 
 
+PX4_READY_TOKEN = "Ready for takeoff!"
+INDOOR_EKF_SCRIPT = "px4_indoor_ekf.py"
+
+
+class ReadyOnce:
+    def __init__(self, token: str = PX4_READY_TOKEN) -> None:
+        if not token:
+            raise ValueError("ReadyOnce needs a non-empty token")
+        self._token = token
+        self._tail = ""
+        self.fired = False
+
+    def feed(self, chunk: str) -> bool:
+        if self.fired:
+            return False
+        window = self._tail + chunk
+        if self._token in window:
+            self.fired = True
+            self._tail = ""
+            return True
+        keep = len(self._token) - 1
+        self._tail = window[-keep:] if keep > 0 else ""
+        return False
+
+
+def indoor_ekf_cmd(scripts_dir: str, drone_id: int, px4_dir: str) -> List[str]:
+    return [
+        "python3",
+        os.path.join(scripts_dir, INDOOR_EKF_SCRIPT),
+        "--instance", str(drone_id),
+        "--px4-dir", px4_dir,
+    ]
+
+
+def ekf_hook_count(px4_owned: bool, num_drones: int) -> int:
+    return num_drones if px4_owned else 0
+
+
 def compute_ring_poses(
-    num_drones: int, radius: float, z: float
+    num_drones: int, radius: float, z: float, spawn_angle_deg: float = 0.0
 ) -> List[Tuple[float, float, float]]:
     poses: List[Tuple[float, float, float]] = []
+    alpha = math.radians(spawn_angle_deg)
     for k in range(num_drones):
-        theta = math.pi + 2.0 * math.pi * k / num_drones
+        theta = math.pi + alpha + 2.0 * math.pi * k / num_drones
         poses.append((radius * math.cos(theta), radius * math.sin(theta), z))
     return poses
+
+
+def map_frame_for(drone_id: int) -> str:
+    return f"drone_{drone_id}/map"
+
+
+def world_anchor_tf_args(
+    drone_id: int, pose: Tuple[float, float, float]
+) -> List[str]:
+    x, y, z = format_spawn_pose(pose).split(",")
+    return [
+        "--x", x, "--y", y, "--z", z,
+        "--frame-id", WORLD_FRAME,
+        "--child-frame-id", map_frame_for(drone_id),
+    ]
+
+
+def gz_resource_path(models_dir: str, existing: str) -> str:
+    entries = [e for e in existing.split(":") if e and e != models_dir]
+    return ":".join([models_dir, *entries])
 
 
 def format_spawn_pose(pose: Tuple[float, float, float]) -> str:

@@ -2,7 +2,7 @@
 import math
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 STATE_FREE = "FREE"
 STATE_OCCUPIED = "OCCUPIED"
@@ -83,6 +83,73 @@ def parse_snapshot(
             f"evaluation resolution {expected_resolution!r}"
         )
     return Snapshot(resolution=resolution, cells=cells)
+
+
+LatticeIndex = Tuple[int, int, int]
+
+
+def lattice_index(x: float, y: float, z: float, resolution: float) -> LatticeIndex:
+    return (
+        int(round(x / resolution - 0.5)),
+        int(round(y / resolution - 0.5)),
+        int(round(z / resolution - 0.5)),
+    )
+
+
+def lattice_center(index: LatticeIndex, resolution: float) -> Tuple[float, float, float]:
+    return (
+        (index[0] + 0.5) * resolution,
+        (index[1] + 0.5) * resolution,
+        (index[2] + 0.5) * resolution,
+    )
+
+
+class LatticeUnion:
+    def __init__(self, resolution: float) -> None:
+        if not (math.isfinite(resolution) and resolution > 0.0):
+            raise ValueError(f"resolution must be a finite value > 0, got {resolution!r}")
+        self.resolution = resolution
+        self._states: Dict[LatticeIndex, str] = {}
+        self.frames = 0
+
+    def add_frame(self, points: Iterable[Tuple[float, float, float, str]]) -> None:
+        res = self.resolution
+        states = self._states
+        for x, y, z, state in points:
+            if state not in _STATES:
+                raise ValueError(f"unknown state {state!r} (expected one of {_STATES})")
+            states[lattice_index(x, y, z, res)] = state
+        self.frames += 1
+
+    @property
+    def bins(self) -> int:
+        return len(self._states)
+
+    def state_of(self, index: LatticeIndex) -> Optional[str]:
+        return self._states.get(index)
+
+    def to_snapshot(self) -> Snapshot:
+        res = self.resolution
+        return Snapshot(
+            resolution=res,
+            cells={lattice_center(idx, res): st for idx, st in self._states.items()},
+        )
+
+
+LATTICE_TWIN_EPS_M = 1e-4
+
+
+def count_lattice_twins(snapshot: Snapshot, eps: float = LATTICE_TWIN_EPS_M) -> int:
+    seen: Dict[LatticeIndex, List[Tuple[float, float, float]]] = {}
+    twins = 0
+    for (x, y, z) in snapshot.cells:
+        idx = lattice_index(x, y, z, snapshot.resolution)
+        members = seen.setdefault(idx, [])
+        if any(abs(x - mx) <= eps and abs(y - my) <= eps and abs(z - mz) <= eps for (mx, my, mz) in members):
+            twins += 1
+        else:
+            members.append((x, y, z))
+    return twins
 
 
 def merge_snapshots(snapshots: Sequence[Snapshot]) -> Snapshot:

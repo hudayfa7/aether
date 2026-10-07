@@ -118,6 +118,21 @@ impl PeerGraphNodes {
     }
 }
 
+pub(crate) const WIRE_VERSION: u8 = 1;
+
+const WIRE_HEADER_LEN: usize = 1;
+
+fn versioned_body(bytes: &[u8], wire_len: usize) -> Option<&[u8]> {
+    if bytes.len() != wire_len {
+        return None;
+    }
+    let (&tag, body) = bytes.split_first()?;
+    if tag != WIRE_VERSION {
+        return None;
+    }
+    Some(body)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IntentMessage {
     pub drone_id: DroneId,
@@ -127,29 +142,29 @@ pub struct IntentMessage {
     pub timestamp: Timestamp,
 }
 
-pub const INTENT_WIRE_LEN: usize = 24;
+pub const INTENT_WIRE_LEN: usize = WIRE_HEADER_LEN + 24;
 
 impl IntentMessage {
     pub fn encode(&self) -> [u8; INTENT_WIRE_LEN] {
+        const H: usize = WIRE_HEADER_LEN;
         let mut buf = [0u8; INTENT_WIRE_LEN];
-        buf[0..4].copy_from_slice(&self.drone_id.to_le_bytes());
-        buf[4..8].copy_from_slice(&self.x.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.y.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.z.to_le_bytes());
-        buf[16..24].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[0] = WIRE_VERSION;
+        buf[H..H + 4].copy_from_slice(&self.drone_id.to_le_bytes());
+        buf[H + 4..H + 8].copy_from_slice(&self.x.to_le_bytes());
+        buf[H + 8..H + 12].copy_from_slice(&self.y.to_le_bytes());
+        buf[H + 12..H + 16].copy_from_slice(&self.z.to_le_bytes());
+        buf[H + 16..H + 24].copy_from_slice(&self.timestamp.to_le_bytes());
         buf
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != INTENT_WIRE_LEN {
-            return None;
-        }
+        let body = versioned_body(bytes, INTENT_WIRE_LEN)?;
         Some(Self {
-            drone_id: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
-            x: f32::from_le_bytes(bytes[4..8].try_into().ok()?),
-            y: f32::from_le_bytes(bytes[8..12].try_into().ok()?),
-            z: f32::from_le_bytes(bytes[12..16].try_into().ok()?),
-            timestamp: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+            drone_id: u32::from_le_bytes(body[0..4].try_into().ok()?),
+            x: f32::from_le_bytes(body[4..8].try_into().ok()?),
+            y: f32::from_le_bytes(body[8..12].try_into().ok()?),
+            z: f32::from_le_bytes(body[12..16].try_into().ok()?),
+            timestamp: u64::from_le_bytes(body[16..24].try_into().ok()?),
         })
     }
 }
@@ -168,31 +183,31 @@ pub struct GraphNodeMessage {
     pub timestamp: Timestamp,
 }
 
-pub const GRAPH_NODE_WIRE_LEN: usize = 28;
+pub const GRAPH_NODE_WIRE_LEN: usize = WIRE_HEADER_LEN + 28;
 
 impl GraphNodeMessage {
     pub fn encode(&self) -> [u8; GRAPH_NODE_WIRE_LEN] {
+        const H: usize = WIRE_HEADER_LEN;
         let mut buf = [0u8; GRAPH_NODE_WIRE_LEN];
-        buf[0..4].copy_from_slice(&self.drone_id.to_le_bytes());
-        buf[4..8].copy_from_slice(&self.peer_node_id.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.x.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.y.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.z.to_le_bytes());
-        buf[20..28].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[0] = WIRE_VERSION;
+        buf[H..H + 4].copy_from_slice(&self.drone_id.to_le_bytes());
+        buf[H + 4..H + 8].copy_from_slice(&self.peer_node_id.to_le_bytes());
+        buf[H + 8..H + 12].copy_from_slice(&self.x.to_le_bytes());
+        buf[H + 12..H + 16].copy_from_slice(&self.y.to_le_bytes());
+        buf[H + 16..H + 20].copy_from_slice(&self.z.to_le_bytes());
+        buf[H + 20..H + 28].copy_from_slice(&self.timestamp.to_le_bytes());
         buf
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != GRAPH_NODE_WIRE_LEN {
-            return None;
-        }
+        let body = versioned_body(bytes, GRAPH_NODE_WIRE_LEN)?;
         Some(Self {
-            drone_id: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
-            peer_node_id: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
-            x: f32::from_le_bytes(bytes[8..12].try_into().ok()?),
-            y: f32::from_le_bytes(bytes[12..16].try_into().ok()?),
-            z: f32::from_le_bytes(bytes[16..20].try_into().ok()?),
-            timestamp: u64::from_le_bytes(bytes[20..28].try_into().ok()?),
+            drone_id: u32::from_le_bytes(body[0..4].try_into().ok()?),
+            peer_node_id: u32::from_le_bytes(body[4..8].try_into().ok()?),
+            x: f32::from_le_bytes(body[8..12].try_into().ok()?),
+            y: f32::from_le_bytes(body[12..16].try_into().ok()?),
+            z: f32::from_le_bytes(body[16..20].try_into().ok()?),
+            timestamp: u64::from_le_bytes(body[20..28].try_into().ok()?),
         })
     }
 }
@@ -220,6 +235,8 @@ pub struct SwarmState {
     graph_inbox: GraphNodeInbox,
     #[cfg(test)]
     published_graph_log: Arc<Mutex<Vec<GraphNodeMessage>>>,
+    #[cfg(test)]
+    published_intent_log: Arc<Mutex<Vec<IntentMessage>>>,
 }
 
 pub fn filter_incoming(payload: &[u8], self_drone_id: DroneId) -> Option<IntentMessage> {
@@ -287,6 +304,8 @@ impl SwarmState {
             graph_inbox,
             #[cfg(test)]
             published_graph_log: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            published_intent_log: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -310,6 +329,7 @@ impl SwarmState {
             _graph_subscriber: None,
             graph_inbox: Arc::new(Mutex::new(VecDeque::new())),
             published_graph_log: Arc::new(Mutex::new(Vec::new())),
+            published_intent_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -318,6 +338,12 @@ impl SwarmState {
         msg: &IntentMessage,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use zenoh::Wait;
+        #[cfg(test)]
+        {
+            if let Ok(mut log) = self.published_intent_log.lock() {
+                log.push(*msg);
+            }
+        }
         if let Some(pubr) = &self.intent_publisher {
             let bytes = msg.encode();
             pubr.put(bytes.to_vec()).wait()?;
@@ -374,6 +400,14 @@ impl SwarmState {
     #[cfg(test)]
     pub fn published_graph_nodes_for_test(&self) -> Vec<GraphNodeMessage> {
         self.published_graph_log
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn published_intents_for_test(&self) -> Vec<IntentMessage> {
+        self.published_intent_log
             .lock()
             .map(|log| log.clone())
             .unwrap_or_default()
@@ -554,16 +588,95 @@ mod tests {
         };
         let bytes = msg.encode();
         assert_eq!(bytes.len(), INTENT_WIRE_LEN);
-        assert_eq!(INTENT_WIRE_LEN, 24);
+        assert_eq!(INTENT_WIRE_LEN, 25, "C14: 1 tag byte + 24-byte body");
+        assert_eq!(bytes[0], WIRE_VERSION, "byte 0 is the version tag");
         let decoded = IntentMessage::decode(&bytes).expect("round-trip decode");
         assert_eq!(decoded, msg);
     }
 
     #[test]
+    fn test_wire_version_tag_is_v1_on_both_messages() {
+        assert_eq!(WIRE_VERSION, 1);
+        let intent = IntentMessage {
+            drone_id: 3,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 9,
+        };
+        let node = GraphNodeMessage {
+            drone_id: 3,
+            peer_node_id: 4,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            timestamp: 9,
+        };
+        assert_eq!(intent.encode()[0], 1);
+        assert_eq!(node.encode()[0], 1);
+        assert_ne!(WIRE_VERSION, 0);
+    }
+
+    #[test]
     fn test_intent_decode_rejects_wrong_length() {
-        assert!(IntentMessage::decode(&[0u8; 23]).is_none());
-        assert!(IntentMessage::decode(&[0u8; 25]).is_none());
+        let msg = IntentMessage {
+            drone_id: WIRE_VERSION as DroneId,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 4,
+        };
+        let valid = msg.encode();
+        assert!(
+            IntentMessage::decode(&valid).is_some(),
+            "control: valid frame decodes"
+        );
+
+        let legacy: Vec<u8> = valid[1..].to_vec();
+        assert_eq!(legacy.len(), 24);
+        assert_eq!(
+            legacy[0], WIRE_VERSION,
+            "adversarial: legacy byte 0 mimics the tag"
+        );
+        assert!(
+            IntentMessage::decode(&legacy).is_none(),
+            "24-byte legacy frame rejected"
+        );
+
+        assert!(IntentMessage::decode(&valid[..INTENT_WIRE_LEN - 1]).is_none());
+        let mut long = valid.to_vec();
+        long.push(0);
+        assert_eq!(long.len(), 26);
+        assert!(
+            IntentMessage::decode(&long).is_none(),
+            "26-byte frame rejected"
+        );
         assert!(IntentMessage::decode(&[]).is_none());
+    }
+
+    #[test]
+    fn test_intent_decode_rejects_unknown_version() {
+        let msg = IntentMessage {
+            drone_id: 7,
+            x: 1.5,
+            y: -2.25,
+            z: 0.5,
+            timestamp: 1_234_567_890,
+        };
+        let mut bytes = msg.encode();
+        for bad_tag in [0u8, WIRE_VERSION + 1, 0x7F, 0xFF] {
+            bytes[0] = bad_tag;
+            assert!(
+                IntentMessage::decode(&bytes).is_none(),
+                "tag {bad_tag:#04x} must be rejected"
+            );
+            assert!(
+                filter_incoming(&bytes, 1).is_none(),
+                "callback filter must propagate the version rejection"
+            );
+        }
+        bytes[0] = WIRE_VERSION;
+        assert_eq!(IntentMessage::decode(&bytes), Some(msg));
     }
 
     #[test]
@@ -576,12 +689,13 @@ mod tests {
             timestamp: 0x0807_0605_0403_0201,
         };
         let bytes = msg.encode();
-        assert_eq!(&bytes[0..4], &[0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(&bytes[4..8], &1.0f32.to_le_bytes());
-        assert_eq!(&bytes[8..12], &2.0f32.to_le_bytes());
-        assert_eq!(&bytes[12..16], &3.0f32.to_le_bytes());
+        assert_eq!(bytes[0], WIRE_VERSION);
+        assert_eq!(&bytes[1..5], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&bytes[5..9], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[9..13], &2.0f32.to_le_bytes());
+        assert_eq!(&bytes[13..17], &3.0f32.to_le_bytes());
         assert_eq!(
-            &bytes[16..24],
+            &bytes[17..25],
             &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
         );
     }
@@ -615,9 +729,13 @@ mod tests {
 
     #[test]
     fn test_filter_incoming_rejects_malformed() {
-        assert!(filter_incoming(&[0u8; 23], 1).is_none());
-        assert!(filter_incoming(&[0u8; 25], 1).is_none());
-        assert!(filter_incoming(&[], 1).is_none());
+        assert!(filter_incoming(&[0u8; 24], 1).is_none(), "legacy length");
+        assert!(filter_incoming(&[0u8; 26], 1).is_none(), "one byte long");
+        assert!(filter_incoming(&[], 1).is_none(), "empty");
+        assert!(
+            filter_incoming(&[0u8; INTENT_WIRE_LEN], 1).is_none(),
+            "tag 0"
+        );
     }
 
     #[test]
@@ -632,14 +750,70 @@ mod tests {
         };
         let bytes = msg.encode();
         assert_eq!(bytes.len(), GRAPH_NODE_WIRE_LEN);
+        assert_eq!(GRAPH_NODE_WIRE_LEN, 29, "C14: 1 tag byte + 28-byte body");
+        assert_eq!(bytes[0], WIRE_VERSION, "byte 0 is the version tag");
         assert_eq!(GraphNodeMessage::decode(&bytes), Some(msg));
     }
 
     #[test]
     fn test_graph_node_decode_rejects_wrong_length() {
-        assert!(GraphNodeMessage::decode(&[0u8; 27]).is_none());
-        assert!(GraphNodeMessage::decode(&[0u8; 29]).is_none());
+        let msg = GraphNodeMessage {
+            drone_id: WIRE_VERSION as DroneId,
+            peer_node_id: 2,
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            timestamp: 4,
+        };
+        let valid = msg.encode();
+        assert!(GraphNodeMessage::decode(&valid).is_some(), "control");
+
+        let legacy: Vec<u8> = valid[1..].to_vec();
+        assert_eq!(legacy.len(), 28);
+        assert_eq!(
+            legacy[0], WIRE_VERSION,
+            "adversarial: legacy byte 0 mimics the tag"
+        );
+        assert!(
+            GraphNodeMessage::decode(&legacy).is_none(),
+            "28-byte legacy frame rejected"
+        );
+
+        assert!(GraphNodeMessage::decode(&valid[..GRAPH_NODE_WIRE_LEN - 2]).is_none());
+        let mut long = valid.to_vec();
+        long.push(0);
+        assert_eq!(long.len(), 30);
+        assert!(
+            GraphNodeMessage::decode(&long).is_none(),
+            "30-byte frame rejected"
+        );
         assert!(GraphNodeMessage::decode(&[]).is_none());
+    }
+
+    #[test]
+    fn test_graph_node_decode_rejects_unknown_version() {
+        let msg = GraphNodeMessage {
+            drone_id: 7,
+            peer_node_id: 12_345,
+            x: 1.5,
+            y: -2.25,
+            z: 0.5,
+            timestamp: 1_234_567_890,
+        };
+        let mut bytes = msg.encode();
+        for bad_tag in [0u8, WIRE_VERSION + 1, 0x7F, 0xFF] {
+            bytes[0] = bad_tag;
+            assert!(
+                GraphNodeMessage::decode(&bytes).is_none(),
+                "tag {bad_tag:#04x} must be rejected"
+            );
+            assert!(
+                filter_incoming_graph(&bytes, 1).is_none(),
+                "callback filter must propagate the version rejection"
+            );
+        }
+        bytes[0] = WIRE_VERSION;
+        assert_eq!(GraphNodeMessage::decode(&bytes), Some(msg));
     }
 
     #[test]
@@ -653,15 +827,212 @@ mod tests {
             timestamp: 0x100F_0E0D_0C0B_0A09,
         };
         let bytes = msg.encode();
-        assert_eq!(&bytes[0..4], &[0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(&bytes[4..8], &[0x05, 0x06, 0x07, 0x08]);
-        assert_eq!(&bytes[8..12], &1.0f32.to_le_bytes());
-        assert_eq!(&bytes[12..16], &2.0f32.to_le_bytes());
-        assert_eq!(&bytes[16..20], &3.0f32.to_le_bytes());
+        assert_eq!(bytes[0], WIRE_VERSION);
+        assert_eq!(&bytes[1..5], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&bytes[5..9], &[0x05, 0x06, 0x07, 0x08]);
+        assert_eq!(&bytes[9..13], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[13..17], &2.0f32.to_le_bytes());
+        assert_eq!(&bytes[17..21], &3.0f32.to_le_bytes());
         assert_eq!(
-            &bytes[20..28],
+            &bytes[21..29],
             &[0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10]
         );
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next_u64() as u8).collect()
+        }
+    }
+
+    #[derive(Default, Debug)]
+    struct FuzzTally {
+        accepted: usize,
+        rejected_len: usize,
+        rejected_tag: usize,
+    }
+
+    trait WireMsg: Sized + std::fmt::Debug {
+        const WIRE_LEN: usize;
+        fn decode_bytes(bytes: &[u8]) -> Option<Self>;
+        fn encode_vec(&self) -> Vec<u8>;
+        fn sender(&self) -> DroneId;
+        fn filter(bytes: &[u8], self_id: DroneId) -> Option<Self>;
+    }
+
+    impl WireMsg for IntentMessage {
+        const WIRE_LEN: usize = INTENT_WIRE_LEN;
+        fn decode_bytes(bytes: &[u8]) -> Option<Self> {
+            IntentMessage::decode(bytes)
+        }
+        fn encode_vec(&self) -> Vec<u8> {
+            self.encode().to_vec()
+        }
+        fn sender(&self) -> DroneId {
+            self.drone_id
+        }
+        fn filter(bytes: &[u8], self_id: DroneId) -> Option<Self> {
+            filter_incoming(bytes, self_id)
+        }
+    }
+
+    impl WireMsg for GraphNodeMessage {
+        const WIRE_LEN: usize = GRAPH_NODE_WIRE_LEN;
+        fn decode_bytes(bytes: &[u8]) -> Option<Self> {
+            GraphNodeMessage::decode(bytes)
+        }
+        fn encode_vec(&self) -> Vec<u8> {
+            self.encode().to_vec()
+        }
+        fn sender(&self) -> DroneId {
+            self.drone_id
+        }
+        fn filter(bytes: &[u8], self_id: DroneId) -> Option<Self> {
+            filter_incoming_graph(bytes, self_id)
+        }
+    }
+
+    fn check_frame<M: WireMsg>(bytes: &[u8], self_id: DroneId, tally: &mut FuzzTally) {
+        let decoded = M::decode_bytes(bytes);
+        let len_ok = bytes.len() == M::WIRE_LEN;
+        let tag_ok = bytes.first() == Some(&WIRE_VERSION);
+        assert_eq!(
+            decoded.is_some(),
+            len_ok && tag_ok,
+            "accept-set mismatch: len={} tag={:?} decoded={:?}",
+            bytes.len(),
+            bytes.first(),
+            decoded
+        );
+        let filtered = M::filter(bytes, self_id);
+        match &decoded {
+            Some(m) => {
+                tally.accepted += 1;
+                assert_eq!(
+                    m.encode_vec(),
+                    bytes,
+                    "decode must be an exact inverse of encode"
+                );
+                let expect_pass = m.sender() != self_id;
+                assert_eq!(
+                    filtered.is_some(),
+                    expect_pass,
+                    "filter/decode disagreement"
+                );
+                if expect_pass {
+                    let passed = filtered.as_ref().expect("filter passed");
+                    assert_eq!(
+                        passed.encode_vec(),
+                        bytes,
+                        "filter must hand back the bit-exact decoded frame"
+                    );
+                }
+            }
+            None => {
+                if !len_ok {
+                    tally.rejected_len += 1;
+                } else {
+                    tally.rejected_tag += 1;
+                }
+                assert!(
+                    filtered.is_none(),
+                    "filter must never pass what decode rejects"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wire_decode_fuzz_accept_set_is_exactly_versioned_frames() {
+        const ITERATIONS: u64 = 60_000;
+        const SEED: u64 = 0xC14_0000_2026_0929;
+        let mut rng = SplitMix64(SEED);
+        let mut intent_tally = FuzzTally::default();
+        let mut graph_tally = FuzzTally::default();
+
+        for i in 0..ITERATIONS {
+            let self_id = rng.below(4) as DroneId;
+            let payload: Vec<u8> = match i % 3 {
+                0 => {
+                    let len = rng.below(80) as usize;
+                    rng.bytes(len)
+                }
+                1 => {
+                    let mut frame: Vec<u8> = if rng.below(2) == 0 {
+                        IntentMessage {
+                            drone_id: rng.next_u64() as u32,
+                            x: f32::from_bits(rng.next_u64() as u32),
+                            y: f32::from_bits(rng.next_u64() as u32),
+                            z: f32::from_bits(rng.next_u64() as u32),
+                            timestamp: rng.next_u64(),
+                        }
+                        .encode()
+                        .to_vec()
+                    } else {
+                        GraphNodeMessage {
+                            drone_id: rng.next_u64() as u32,
+                            peer_node_id: rng.next_u64() as u32,
+                            x: f32::from_bits(rng.next_u64() as u32),
+                            y: f32::from_bits(rng.next_u64() as u32),
+                            z: f32::from_bits(rng.next_u64() as u32),
+                            timestamp: rng.next_u64(),
+                        }
+                        .encode()
+                        .to_vec()
+                    };
+                    match rng.below(5) {
+                        0 => {
+                            let idx = rng.below(frame.len() as u64) as usize;
+                            frame[idx] ^= 1 << rng.below(8);
+                        }
+                        1 => {
+                            let cut = rng.below(4) as usize;
+                            frame.truncate(frame.len().saturating_sub(cut));
+                        }
+                        2 => {
+                            let extra = rng.below(4) as usize;
+                            frame.extend(rng.bytes(extra));
+                        }
+                        3 => frame[0] = rng.next_u64() as u8,
+                        _ => {}
+                    }
+                    frame
+                }
+                _ => {
+                    let len = if rng.below(2) == 0 {
+                        INTENT_WIRE_LEN
+                    } else {
+                        GRAPH_NODE_WIRE_LEN
+                    };
+                    let mut frame = rng.bytes(len);
+                    frame[0] = WIRE_VERSION;
+                    frame
+                }
+            };
+
+            check_frame::<IntentMessage>(&payload, self_id, &mut intent_tally);
+            check_frame::<GraphNodeMessage>(&payload, self_id, &mut graph_tally);
+        }
+
+        for (name, t) in [("intent", &intent_tally), ("graph", &graph_tally)] {
+            assert!(t.accepted > 0, "{name}: no frame ever accepted — {t:?}");
+            assert!(t.rejected_len > 0, "{name}: no length rejection — {t:?}");
+            assert!(t.rejected_tag > 0, "{name}: no version rejection — {t:?}");
+        }
     }
 
     #[test]
@@ -696,9 +1067,19 @@ mod tests {
 
     #[test]
     fn test_filter_incoming_graph_rejects_malformed() {
-        assert!(filter_incoming_graph(&[0u8; 27], 1).is_none());
-        assert!(filter_incoming_graph(&[0u8; 29], 1).is_none());
-        assert!(filter_incoming_graph(&[], 1).is_none());
+        assert!(
+            filter_incoming_graph(&[0u8; 28], 1).is_none(),
+            "legacy length"
+        );
+        assert!(
+            filter_incoming_graph(&[0u8; 30], 1).is_none(),
+            "one byte long"
+        );
+        assert!(filter_incoming_graph(&[], 1).is_none(), "empty");
+        assert!(
+            filter_incoming_graph(&[0u8; GRAPH_NODE_WIRE_LEN], 1).is_none(),
+            "tag 0"
+        );
     }
 
     fn make_graph_msg(
@@ -950,6 +1331,17 @@ mod tests {
         assert!(peers_b.get((1, 10)).is_some());
     }
 
+    fn versioned_zero_graph_payload() -> Vec<u8> {
+        let mut p = vec![0u8; GRAPH_NODE_WIRE_LEN];
+        p[0] = WIRE_VERSION;
+        assert_eq!(
+            GraphNodeMessage::decode(&p).map(|m| m.drone_id),
+            Some(0),
+            "symptom payload must decode to drone_id 0"
+        );
+        p
+    }
+
     #[test]
     #[ignore]
     fn test_swarm_isolated_cross_session_excludes_foreign_flood() {
@@ -976,7 +1368,7 @@ mod tests {
                     .wait()
                     .expect("foreign publisher");
                 while !stop.load(Ordering::Relaxed) {
-                    if p.put(vec![0u8; GRAPH_NODE_WIRE_LEN]).wait().is_ok() {
+                    if p.put(versioned_zero_graph_payload()).wait().is_ok() {
                         foreign_puts.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_micros(150));
@@ -1076,6 +1468,7 @@ mod tests {
         const GARBAGE_PEERS: usize = 4;
         const ITERATIONS: usize = 25;
         const GARBAGE_PATTERN_DRONE_ID: DroneId = 0x0403_0201;
+        const FUTURE_VERSION_DRONE_ID: DroneId = 0x4433_2211;
 
         let net = IsolatedTestNet::claim();
         let drone_a = SwarmState::new_isolated_for_test(1, &net).expect("drone A isolated session");
@@ -1128,10 +1521,18 @@ mod tests {
                     .expect("isolated garbage publisher");
                 let mut ctr: u32 = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    let payload: Vec<u8> = if (k + ctr as usize).is_multiple_of(2) {
-                        (1..=GRAPH_NODE_WIRE_LEN as u8).collect()
-                    } else {
-                        vec![0xABu8; 16]
+                    let payload: Vec<u8> = match (k + ctr as usize) % 3 {
+                        0 => {
+                            let mut f = vec![WIRE_VERSION];
+                            f.extend(1..=(GRAPH_NODE_WIRE_LEN - 1) as u8);
+                            f
+                        }
+                        1 => vec![0xABu8; 16],
+                        _ => {
+                            let mut f = vec![WIRE_VERSION + 1, 0x11, 0x22, 0x33, 0x44];
+                            f.resize(GRAPH_NODE_WIRE_LEN, 0x55);
+                            f
+                        }
                     };
                     if p.put(payload).wait().is_ok() {
                         contention_puts.fetch_add(1, Ordering::Relaxed);
@@ -1154,7 +1555,7 @@ mod tests {
                     .wait()
                     .expect("foreign publisher");
                 while !stop.load(Ordering::Relaxed) {
-                    if p.put(vec![0u8; GRAPH_NODE_WIRE_LEN]).wait().is_ok() {
+                    if p.put(versioned_zero_graph_payload()).wait().is_ok() {
                         foreign_puts.fetch_add(1, Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_micros(150));
@@ -1170,9 +1571,13 @@ mod tests {
         let mut zero_nodes_at_b = 0usize;
         let mut garbage_pattern_arrivals = 0usize;
         let mut peer_node_arrivals = 0usize;
+        let mut future_version_arrivals = 0usize;
         let mut note_arrival = |m: &GraphNodeMessage| {
             if m.drone_id == GARBAGE_PATTERN_DRONE_ID {
                 garbage_pattern_arrivals += 1;
+            }
+            if m.drone_id == FUTURE_VERSION_DRONE_ID {
+                future_version_arrivals += 1;
             }
             if (100..100 + REAL_PEERS as DroneId).contains(&m.drone_id) {
                 peer_node_arrivals += 1;
@@ -1267,7 +1672,8 @@ mod tests {
              {GARBAGE_PEERS} garbage peers, A_drops={a_drops}, B_drops={b_drops}, \
              zero_nodes_at_A={zero_nodes_at_a}, zero_nodes_at_B={zero_nodes_at_b}, \
              garbage_pattern_arrivals={garbage_pattern_arrivals}, \
-             peer_node_arrivals={peer_node_arrivals}"
+             peer_node_arrivals={peer_node_arrivals}, \
+             future_version_arrivals={future_version_arrivals}"
         );
         assert_eq!(
             a_drops + b_drops,
@@ -1294,6 +1700,13 @@ mod tests {
             "no real-peer node (drone_id in 100..{}) ever reached A or B — the peer load \
              is not on the pair's claimed net (dead-group hollowing)",
             100 + REAL_PEERS
+        );
+        assert_eq!(
+            future_version_arrivals,
+            0,
+            "a future-version (tag {}) frame decoded and reached A or B — the C14 \
+             version check is not rejecting unknown tags on the live fabric",
+            WIRE_VERSION + 1
         );
     }
 }

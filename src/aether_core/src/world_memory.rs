@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::voxel_grid::{OCCUPIED, UNKNOWN};
@@ -117,6 +118,13 @@ impl WorldMemory {
         all
     }
 
+    fn chunk(&self, key: ChunkKey) -> Option<&[u8; CHUNK_BYTES]> {
+        match &self.hot {
+            Some((k, c)) if *k == key => Some(&**c),
+            _ => self.chunks.get(&key).map(|c| &**c),
+        }
+    }
+
     fn hot_is(&self, key: ChunkKey) -> bool {
         matches!(&self.hot, Some((k, _)) if *k == key)
     }
@@ -131,6 +139,35 @@ impl WorldMemory {
 impl Default for WorldMemory {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+type ChunkRef<'a> = Option<&'a [u8; CHUNK_BYTES]>;
+
+pub(crate) struct MemoryReader<'a> {
+    mem: &'a WorldMemory,
+    last: Cell<Option<(ChunkKey, ChunkRef<'a>)>>,
+}
+
+impl<'a> MemoryReader<'a> {
+    pub(crate) fn new(mem: &'a WorldMemory) -> Self {
+        Self {
+            mem,
+            last: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn load(&self, gvox: [i32; 3]) -> u8 {
+        let (key, linear) = split_gvox(gvox);
+        let chunk = match self.last.get() {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = self.mem.chunk(key);
+                self.last.set(Some((key, c)));
+                c
+            }
+        };
+        chunk.map_or(UNKNOWN, |c| read_slot(c, linear))
     }
 }
 
@@ -333,6 +370,41 @@ mod tests {
             assert_eq!(mem.load(mk(15)), FREE, "axis {axis}: GVox 15 aliased");
             assert_eq!(mem.load(mk(16)), OCCUPIED, "axis {axis}: GVox 16 aliased");
         }
+    }
+
+    #[test]
+    fn test_s35_memory_reader_answers_load_and_never_mutates() {
+        let mut mem = WorldMemory::new();
+        let mut rng = crate::sampler::Pcg32::new(0x5335_0001);
+        let coord =
+            |rng: &mut crate::sampler::Pcg32| [0, 1, 2].map(|_| (rng.next_u32() % 48) as i32 - 24);
+        for i in 0..4000 {
+            let c = coord(&mut rng);
+            if c[0] < 16 {
+                mem.store(c, if i % 3 == 0 { OCCUPIED } else { FREE });
+            }
+        }
+        let (chunks, snap) = (mem.chunk_count(), mem.snapshot_for_test());
+        let hot_before = mem.hot.as_ref().map(|(k, _)| *k);
+        let reader = MemoryReader::new(&mem);
+        let mut seen = [0usize; 3];
+        for _ in 0..20_000 {
+            let c = coord(&mut rng);
+            let got = reader.load(c);
+            assert_eq!(got, mem.load(c), "reader != load at {c:?}");
+            seen[got as usize] += 1;
+        }
+        assert!(
+            seen.iter().all(|&n| n > 100),
+            "every state probed: {seen:?}"
+        );
+        assert_eq!(mem.chunk_count(), chunks, "the reader allocated");
+        assert_eq!(mem.snapshot_for_test(), snap, "the reader changed contents");
+        assert_eq!(
+            mem.hot.as_ref().map(|(k, _)| *k),
+            hot_before,
+            "the hot slot moved"
+        );
     }
 
     fn cuda_available() -> bool {

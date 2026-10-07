@@ -7,7 +7,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from ..world_model import WorldModel
 from .bands import BandSource, gain_band
 from .ground_truth import GroundTruth, cell_center, cell_of, point_in_interior, point_in_solid
-from .snapshot import STATE_FREE, STATE_OCCUPIED, Snapshot, merge_snapshots, serialize_snapshot
+from .snapshot import (
+    STATE_FREE,
+    STATE_OCCUPIED,
+    Snapshot,
+    count_lattice_twins,
+    merge_snapshots,
+    serialize_snapshot,
+)
+
+
+BIN_TIE_BREAK_M = 1e-5
 
 
 def _pct(covered: int, denominator: int) -> str:
@@ -47,10 +57,21 @@ def evaluate_coverage(
     else:
         merged = Snapshot(resolution=resolution, cells={})
 
+    twins = count_lattice_twins(merged)
+    if twins:
+        raise ValueError(
+            f"snapshot union carries {twins} row(s) sharing a lattice bin "
+            "with another row (float twins across a grid recentre): the "
+            "last-in-time state is unrecoverable from a coordinate-sorted "
+            "file -- regenerate the snapshot with the lattice-keyed "
+            "bag2snapshot"
+        )
+
     dx, dy, dz = frame_offset
+    eps = BIN_TIE_BREAK_M
     observed: Dict[Tuple[int, int, int], str] = {}
     for (x, y, z), state in sorted(merged.cells.items()):
-        cell = cell_of(x + dx, y + dy, z + dz, resolution)
+        cell = cell_of(x + dx + eps, y + dy + eps, z + dz + eps, resolution)
         observed[cell] = state
 
     denominator_cells = {

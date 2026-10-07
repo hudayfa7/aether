@@ -4,9 +4,15 @@ import math
 import pytest
 
 from n_drone_layout import (
+    INDOOR_EKF_SCRIPT,
+    PX4_READY_TOKEN,
+    ReadyOnce,
     build_bridge_entries,
     camera_frame_for,
     compute_ring_poses,
+    ekf_hook_count,
+    format_spawn_pose,
+    indoor_ekf_cmd,
     px4_owned_str_to_bool,
     sim_action_count,
     target_sys_id_for,
@@ -147,6 +153,29 @@ def test_ring_poses_n4_four_distinct_poses():
     assert min(dists) > 0.0
 
 
+def test_ring_poses_spawn_angle_zero_is_the_pre_p3_layout_bit_for_bit():
+    for n in (1, 2, 4):
+        assert compute_ring_poses(n, 2.5, 0.1) == compute_ring_poses(n, 2.5, 0.1, 0.0)
+    assert format_spawn_pose(compute_ring_poses(1, 2.5, 0.1, 0.0)[0]) == "-2.500000,0.000000,0.100000"
+
+
+def test_ring_poses_spawn_angle_is_a_rigid_rotation_of_the_whole_ring():
+    for n in (1, 2, 4):
+        base = compute_ring_poses(n, 2.5, 0.1)
+        for deg in (37.0, 90.0, -120.0, 360.0):
+            a = math.radians(deg)
+            rot = compute_ring_poses(n, 2.5, 0.1, deg)
+            assert len(rot) == n
+            for (x, y, z), (x0, y0, z0) in zip(rot, base):
+                assert abs(x - (x0 * math.cos(a) - y0 * math.sin(a))) < 1e-9
+                assert abs(y - (x0 * math.sin(a) + y0 * math.cos(a))) < 1e-9
+                assert z == z0
+                assert abs(math.hypot(x, y) - 2.5) < 1e-9
+    x, y, z = compute_ring_poses(1, 2.5, 0.1, 90.0)[0]
+    assert abs(x) < 1e-9 and abs(y + 2.5) < 1e-9 and z == 0.1
+    assert format_spawn_pose((x, y, z)) in ("0.000000,-2.500000,0.100000", "-0.000000,-2.500000,0.100000")
+
+
 def test_ring_poses_n1_single_pose_on_ring_no_special_case():
     poses = compute_ring_poses(1, 2.5, 0.1)
     assert len(poses) == 1
@@ -179,3 +208,43 @@ def test_sim_action_count_owned_is_n_plus_one():
 def test_sim_action_count_unowned_is_zero():
     for n in (1, 2, 4):
         assert sim_action_count(False, n) == 0
+
+
+def test_ready_once_fires_exactly_once_on_the_px4_ready_token():
+    t = ReadyOnce()
+    assert t.feed("INFO  [init] PX4_GZ_MODEL_POSE set, spawning at: -2.5,0,0.1\n") is False
+    assert t.fired is False
+    assert t.feed(f"INFO  [commander] {PX4_READY_TOKEN}\n") is True
+    assert t.fired is True
+    assert t.feed(f"pxh> INFO  [commander] {PX4_READY_TOKEN}\n") is False
+    assert t.feed(f"{PX4_READY_TOKEN}{PX4_READY_TOKEN}") is False
+    assert PX4_READY_TOKEN == "Ready for takeoff!"
+
+
+def test_ready_once_is_chunk_safe_across_a_split_token():
+    t = ReadyOnce()
+    assert t.feed("INFO  [commander] Ready fo") is False
+    assert t.feed("r takeoff!\n") is True
+    assert t.feed("r takeoff!\n") is False
+    for cut in range(1, len(PX4_READY_TOKEN)):
+        u = ReadyOnce()
+        assert u.feed(PX4_READY_TOKEN[:cut]) is False
+        assert u.feed(PX4_READY_TOKEN[cut:]) is True
+    with pytest.raises(ValueError):
+        ReadyOnce("")
+
+
+def test_indoor_ekf_cmd_is_the_helper_with_instance_k_and_px4_dir():
+    argv = indoor_ekf_cmd("/ws/scripts", 3, "/home/u/PX4-Autopilot")
+    assert argv == ["python3", "/ws/scripts/px4_indoor_ekf.py", "--instance", "3", "--px4-dir", "/home/u/PX4-Autopilot"]
+    assert INDOOR_EKF_SCRIPT == "px4_indoor_ekf.py"
+    for k in (1, 2, 4):
+        a = indoor_ekf_cmd("/s", k, "/p")
+        assert a[a.index("--instance") + 1] == str(k)
+
+
+def test_ekf_hook_count_one_per_px4_in_owned_mode_zero_unowned():
+    for n in (1, 2, 4):
+        assert ekf_hook_count(True, n) == n
+        assert ekf_hook_count(False, n) == 0
+        assert sim_action_count(True, n) == n + 1
