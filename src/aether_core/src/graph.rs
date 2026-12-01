@@ -3,15 +3,17 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
+use crate::gridpath;
 use crate::voxel_grid::{CorridorPolicy, DirtyBox, VoxelGrid, FREE};
 
 pub(crate) const CRUMB_MIN_SPACING: f32 = 1.0;
 pub(crate) const CRUMB_REATTACH_RADIUS: f32 = 2.5;
 pub(crate) const CRUMB_MARGIN_CELLS: u32 = 1;
 pub(crate) const EDGE_SEVER_GRIDS: u32 = 10;
+pub(crate) const JOIN_SPLIT_PAIRS: usize = 4;
 
 fn debug_graph_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -96,6 +98,44 @@ pub struct TopologicalGraph {
     spacing_exempt: HashSet<NodeId>,
     exempt_keep_out_cells: i64,
     replacements: HashSet<NodeId>,
+    chain_gap: Option<ChainGap>,
+    chain_bridges: HashSet<NodeId>,
+    sever_bridged: HashSet<(NodeId, NodeId)>,
+    split_joined: HashSet<(NodeId, NodeId)>,
+    #[cfg(test)]
+    chain_bridge_off: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChainGap {
+    pub(crate) node: NodeId,
+    pub(crate) attached: NodeId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ChainBridge {
+    Bridged {
+        gap: ChainGap,
+        nodes: Vec<NodeId>,
+        margin: bool,
+        metres: f32,
+    },
+    Broken { gap: ChainGap },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SeverBridge {
+    pub(crate) a: NodeId,
+    pub(crate) b: NodeId,
+    pub(crate) bridge: Option<(Vec<NodeId>, gridpath::Via)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SplitJoin {
+    pub(crate) a: NodeId,
+    pub(crate) m: NodeId,
+    pub(crate) nodes: Vec<NodeId>,
+    pub(crate) via: gridpath::Via,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,7 +205,33 @@ impl TopologicalGraph {
             spacing_exempt: HashSet::new(),
             exempt_keep_out_cells: 0,
             replacements: HashSet::new(),
+            chain_gap: None,
+            chain_bridges: HashSet::new(),
+            sever_bridged: HashSet::new(),
+            split_joined: HashSet::new(),
+            #[cfg(test)]
+            chain_bridge_off: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_chain_bridge_off(&mut self, off: bool) {
+        self.chain_bridge_off = off;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_attachment_for_test(
+        &mut self,
+        node: NodeId,
+        last_visible: [f32; 3],
+        last_clear: [f32; 3],
+    ) {
+        assert!(self.positions.contains_key(&node), "attach to a node");
+        self.attach = Some(Attachment {
+            node,
+            last_visible,
+            last_clear,
+        });
     }
 
     #[cfg(test)]
@@ -480,6 +546,7 @@ impl TopologicalGraph {
         policy: CorridorPolicy,
     ) -> Vec<Minted> {
         let mut minted = Vec::new();
+        self.chain_gap = None;
         if !self.pose_admits(pos, grid) {
             return minted;
         }
@@ -532,8 +599,15 @@ impl TopologicalGraph {
         let attached = self.attach.map(|a| a.node);
         if let Some(id) = self.insert_node_if_needed(pos, grid) {
             if let Some(a) = attached {
-                if self.has_edge(id, a) && Self::leg_verified(grid, pos, self.pos_of(a), policy) {
-                    self.mark_flown(id, a);
+                if Self::leg_verified(grid, pos, self.pos_of(a), policy) {
+                    if self.has_edge(id, a) {
+                        self.mark_flown(id, a);
+                    }
+                } else {
+                    self.chain_gap = Some(ChainGap {
+                        node: id,
+                        attached: a,
+                    });
                 }
             }
             minted.push(Minted {
@@ -716,7 +790,172 @@ impl TopologicalGraph {
     }
 
     pub(crate) fn stranded_replacement(&self, id: NodeId) -> bool {
-        self.replacements.contains(&id) && self.admissible_edges(id).next().is_none()
+        (self.replacements.contains(&id) || self.chain_bridges.contains(&id))
+            && self.admissible_edges(id).next().is_none()
+    }
+
+    pub(crate) fn chain_gap(&self) -> Option<ChainGap> {
+        self.chain_gap
+    }
+
+    pub(crate) fn is_chain_bridge(&self, id: NodeId) -> bool {
+        self.chain_bridges.contains(&id)
+    }
+
+    pub(crate) fn bridge_chain_gap(
+        &mut self,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        routing: CorridorPolicy,
+    ) -> Option<ChainBridge> {
+        let gap = self.chain_gap.take()?;
+        #[cfg(test)]
+        if self.chain_bridge_off {
+            return None;
+        }
+        Some(
+            match self.bridge_between(gap.attached, gap.node, grid, policy, routing) {
+                Some((nodes, via)) => ChainBridge::Bridged {
+                    gap,
+                    nodes,
+                    margin: via.margin,
+                    metres: via.metres,
+                },
+                None => ChainBridge::Broken { gap },
+            },
+        )
+    }
+
+    pub(crate) fn bridge_severed_edge(
+        &mut self,
+        a: NodeId,
+        b: NodeId,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        routing: CorridorPolicy,
+    ) -> Option<SeverBridge> {
+        let flown = self
+            .edge_watch
+            .get(&edge_key(a, b))
+            .is_some_and(|w| w.chain);
+        if !flown || self.sever_bridged.contains(&edge_key(a, b)) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.chain_bridge_off {
+            return None;
+        }
+        let bridge = self
+            .bridge_between(a, b, grid, policy, routing)
+            .filter(|(nodes, _)| !nodes.is_empty());
+        if bridge.is_some() {
+            self.sever_bridged.insert(edge_key(a, b));
+        }
+        Some(SeverBridge { a, b, bridge })
+    }
+
+    pub(crate) fn reachable_from(&self, from: NodeId) -> HashSet<NodeId> {
+        let mut seen: HashSet<NodeId> = HashSet::from([from]);
+        let mut queue: VecDeque<NodeId> = VecDeque::from([from]);
+        while let Some(id) = queue.pop_front() {
+            for edge in self.admissible_edges(id) {
+                if seen.insert(edge.to) {
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        seen
+    }
+
+    fn outside_of(&self, component: &HashSet<NodeId>) -> Vec<NodeId> {
+        self.node_ids()
+            .filter(|id| {
+                !component.contains(id)
+                    && !self.stranded_replacement(*id)
+                    && !self.spacing_exempt.contains(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn split_from(&self, seed: NodeId) -> bool {
+        !self.outside_of(&self.reachable_from(seed)).is_empty()
+    }
+
+    pub(crate) fn join_across_split(
+        &mut self,
+        seed: NodeId,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        routing: CorridorPolicy,
+    ) -> Option<SplitJoin> {
+        #[cfg(test)]
+        if self.chain_bridge_off {
+            return None;
+        }
+        let component = self.reachable_from(seed);
+        let in_window = |p: [f32; 3]| grid.world_to_grid(p[0], p[1], p[2]).is_some();
+        let mut pairs: Vec<(f32, NodeId, NodeId)> = self
+            .outside_of(&component)
+            .into_iter()
+            .filter_map(|m| {
+                let pm = self.pos_of(m);
+                let (d, a) = component
+                    .iter()
+                    .filter(|a| !self.spacing_exempt.contains(a))
+                    .map(|&a| (dist(self.pos_of(a), pm), a))
+                    .min_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)))?;
+                // shortcut: a pair whose edge exists but is blocked is not bridged
+                // round here (it waits for observe_edges); bridge it if a flight
+                // ever ends early on such a split.
+                (d <= gridpath::GRIDPATH_REACH_M
+                    && in_window(pm)
+                    && in_window(self.pos_of(a))
+                    && !self.has_edge(a, m)
+                    && !self.split_joined.contains(&edge_key(a, m)))
+                .then_some((d, a, m))
+            })
+            .collect();
+        pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+        for (_, a, m) in pairs.into_iter().take(JOIN_SPLIT_PAIRS) {
+            if let Some((nodes, via)) = self.bridge_between(a, m, grid, policy, routing) {
+                self.split_joined.insert(edge_key(a, m));
+                return Some(SplitJoin { a, m, nodes, via });
+            }
+        }
+        None
+    }
+
+    fn bridge_between(
+        &mut self,
+        from_id: NodeId,
+        to_id: NodeId,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        routing: CorridorPolicy,
+    ) -> Option<(Vec<NodeId>, gridpath::Via)> {
+        let (from, to) = (self.pos_of(from_id), self.pos_of(to_id));
+        let q = gridpath::Query {
+            grid,
+            rule: policy,
+            margin: self.margin_policy(policy),
+            flight_band: self.flight_band,
+            blocks: &[],
+        };
+        let res = grid.resolution();
+        let via = gridpath::find_chain_bridge(&q, from, to, |w| {
+            self.pose_admits(w, grid) && !self.in_exempt_keep_out(w, res)
+        })?;
+        let mut nodes = Vec::with_capacity(via.points().len());
+        let mut prev = from_id;
+        for &w in via.points() {
+            let id = self.add_node(w.into());
+            self.chain_bridges.insert(id);
+            self.join_walked(prev, id, grid, routing);
+            nodes.push(id);
+            prev = id;
+        }
+        self.join_walked(prev, to_id, grid, routing);
+        Some((nodes, via))
     }
 
     pub(crate) fn join_walked(
@@ -3133,5 +3372,528 @@ mod grefb_tests {
         grid.set_voxel(ix, iy, iz, FREE);
         g.observe_edges(&grid, policy, None, true);
         assert!(!g.stranded_replacement(w), "re-admitted");
+    }
+}
+
+#[cfg(test)]
+mod chain_bridge_tests {
+    use super::*;
+    use crate::voxel_grid::{OCCUPIED, UNKNOWN};
+
+    const BAND: Option<(f32, f32)> = Some((1.0, 3.5));
+
+    fn r2k2() -> CorridorPolicy {
+        CorridorPolicy::dilated(2, 2.0)
+    }
+
+    fn routing() -> CorridorPolicy {
+        r2k2().remembered()
+    }
+
+    fn world(dims: [usize; 3], fill: u8) -> VoxelGrid {
+        let mut g = VoxelGrid::new(dims[0], dims[1], dims[2], 0.2);
+        g.set_origin(0.0, 0.0, 0.0);
+        for x in 0..dims[0] {
+            for y in 0..dims[1] {
+                for z in 0..dims[2] {
+                    g.set_voxel(x, y, z, fill);
+                }
+            }
+        }
+        g
+    }
+
+    fn boxed(g: &mut VoxelGrid, x: [usize; 2], y: [usize; 2], s: u8) {
+        let (_, _, dz) = g.dims();
+        for xx in x[0]..=x[1] {
+            for yy in y[0]..=y[1] {
+                for z in 0..dz {
+                    g.set_voxel(xx, yy, z, s);
+                }
+            }
+        }
+    }
+
+    fn c(x: usize, y: usize, z: usize) -> [f32; 3] {
+        [
+            (x as f32 + 0.5) * 0.2,
+            (y as f32 + 0.5) * 0.2,
+            (z as f32 + 0.5) * 0.2,
+        ]
+    }
+
+    fn l_corridor(w: usize) -> (VoxelGrid, [f32; 3], [f32; 3]) {
+        let mut g = world([70, 70, 20], OCCUPIED);
+        boxed(&mut g, [3, 49 + w], [2, 1 + w], FREE);
+        boxed(&mut g, [50, 49 + w], [2, 65], FREE);
+        (g, c(6, 2 + w / 2, 11), c(50 + w / 2, 50, 11))
+    }
+
+    fn after_jump(grid: &VoxelGrid, a: [f32; 3], n: [f32; 3]) -> TopologicalGraph {
+        let mut g = TopologicalGraph::new(5.0, 15.0, BAND);
+        assert_eq!(g.track_pose(a, grid, r2k2()).len(), 1, "node 0 at A");
+        g.track_pose(n, grid, r2k2());
+        g
+    }
+
+    fn reach(g: &TopologicalGraph, from: NodeId) -> HashSet<NodeId> {
+        let mut seen = HashSet::from([from]);
+        let mut queue = vec![from];
+        while let Some(u) = queue.pop() {
+            for e in g.admissible_edges(u) {
+                if seen.insert(e.to) {
+                    queue.push(e.to);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn test_chain_bridge_joins_a_hidden_mint_round_the_corner() {
+        let (grid, a, n) = l_corridor(16);
+        let mut g = after_jump(&grid, a, n);
+        assert!(
+            !TopologicalGraph::leg_verified(&grid, n, a, r2k2()),
+            "premise"
+        );
+        assert_eq!(g.len(), 2);
+        assert_eq!(g.attached_node(), Some(1));
+        assert_eq!(
+            g.chain_gap(),
+            Some(ChainGap {
+                node: 1,
+                attached: 0
+            })
+        );
+        let Some(ChainBridge::Bridged {
+            gap,
+            nodes,
+            margin,
+            metres,
+        }) = g.bridge_chain_gap(&grid, r2k2(), routing())
+        else {
+            panic!("bridged");
+        };
+        assert_eq!(
+            gap,
+            ChainGap {
+                node: 1,
+                attached: 0
+            }
+        );
+        assert!(margin, "the wide L: R + 1");
+        assert!((1..=gridpath::GRIDPATH_VIA_MAX).contains(&nodes.len()));
+        assert_eq!(nodes, (2..2 + nodes.len() as NodeId).collect::<Vec<_>>());
+        assert_eq!(g.len(), 2 + nodes.len());
+        let chain: Vec<NodeId> = std::iter::once(0)
+            .chain(nodes.iter().copied())
+            .chain(std::iter::once(1))
+            .collect();
+        let mut sum = 0.0;
+        for w in chain.windows(2) {
+            let (p, q) = (g.pos_of(w[0]), g.pos_of(w[1]));
+            assert!(g.has_edge(w[0], w[1]), "{w:?} joined");
+            assert!(!g.is_chain_edge(w[0], w[1]), "{w:?}: an S7-kind join");
+            assert!(g.edge_admissible(w[0], w[1]) && g.edge_preferred(w[0], w[1]));
+            assert!(TopologicalGraph::leg_verified(&grid, p, q, r2k2()), "{w:?}");
+            sum += dist(p, q);
+        }
+        assert!((sum - metres).abs() < 1e-3);
+        for &w in &nodes {
+            assert!(g.is_chain_bridge(w) && !g.is_crumb(w));
+            assert!(g.pose_admits(g.pos_of(w), &grid));
+        }
+        assert!(!g.is_chain_bridge(0) && !g.is_chain_bridge(1));
+        assert!(reach(&g, 1).contains(&0));
+        assert_eq!(g.chain_gap(), None, "consumed");
+        assert_eq!(g.bridge_chain_gap(&grid, r2k2(), routing()), None);
+        assert_eq!(g.attached_node(), Some(1));
+        assert!(
+            g.observe_edges(&grid, routing(), None, true).is_empty(),
+            "the walk agrees"
+        );
+
+        let mut parent = after_jump(&grid, a, n);
+        parent.set_chain_bridge_off(true);
+        assert_eq!(parent.bridge_chain_gap(&grid, r2k2(), routing()), None);
+        assert_eq!(parent.len(), 2);
+        assert_eq!(reach(&parent, 1), HashSet::from([1]));
+    }
+
+    #[test]
+    fn test_chain_bridge_joins_are_walked_at_once() {
+        let (grid, a, n) = l_corridor(5);
+        let mut g = after_jump(&grid, a, n);
+        let Some(ChainBridge::Bridged { nodes, margin, .. }) =
+            g.bridge_chain_gap(&grid, r2k2(), routing())
+        else {
+            panic!("bridged");
+        };
+        assert!(!margin, "the narrow L: R only");
+        let first = nodes[0];
+        assert!(g.edge_admissible(0, first) && !g.edge_preferred(0, first));
+        assert!(g.observe_edges(&grid, routing(), None, true).is_empty());
+        assert!(g.edge_admissible(0, first) && !g.edge_preferred(0, first));
+    }
+
+    #[test]
+    fn test_chain_bridge_a_visible_mint_keeps_its_flown_edge_and_searches_nothing() {
+        let grid = world([60, 60, 20], FREE);
+        let (a, n) = (c(10, 10, 11), c(10, 45, 11));
+        let mut g = after_jump(&grid, a, n);
+        assert_eq!(g.len(), 2);
+        assert!(g.is_chain_edge(0, 1), "the flown edge");
+        assert_eq!(g.chain_gap(), None);
+        assert_eq!(g.bridge_chain_gap(&grid, r2k2(), routing()), None);
+        assert_eq!(g.len(), 2);
+    }
+
+    #[test]
+    fn test_chain_bridge_waits_ended_by_a_crumb_or_a_reattachment_are_no_gap() {
+        let mut grid = world([70, 70, 20], FREE);
+        boxed(&mut grid, [34, 35], [0, 44], OCCUPIED);
+        let corners = [
+            c(30, 36, 11),
+            c(30, 50, 11),
+            c(40, 50, 11),
+            c(40, 10, 11),
+            c(40, 50, 11),
+            c(30, 50, 11),
+            c(30, 36, 11),
+        ];
+        let mut path: Vec<[f32; 3]> = Vec::new();
+        for w in corners.windows(2) {
+            let k = (dist(w[0], w[1]) / 0.2).round() as usize;
+            path.extend((0..k).map(|i| {
+                let t = i as f32 / k as f32;
+                [0, 1, 2].map(|j| w[0][j] + (w[1][j] - w[0][j]) * t)
+            }));
+        }
+        path.push(corners[6]);
+        let run = |off: bool| {
+            let mut g = TopologicalGraph::new(5.0, 15.0, BAND);
+            g.set_chain_bridge_off(off);
+            let (mut crumbs, mut mints, mut reattached) = (0, 0, 0);
+            for &p in &path {
+                let before = g.attached_node();
+                let minted = g.track_pose(p, &grid, r2k2());
+                for m in &minted {
+                    if m.crumb {
+                        crumbs += 1;
+                    } else {
+                        mints += 1;
+                    }
+                }
+                if minted.is_empty() && before.is_some() && g.attached_node() != before {
+                    reattached += 1;
+                }
+                assert_eq!(g.chain_gap(), None, "no gap at {p:?}");
+                assert_eq!(g.bridge_chain_gap(&grid, r2k2(), routing()), None);
+                g.observe_edges(&grid, routing(), None, true);
+            }
+            (g, crumbs, mints, reattached)
+        };
+        let ((child, crumbs, mints, reattached), (parent, ..)) = (run(false), run(true));
+        assert!(
+            crumbs >= 1 && mints >= 2 && reattached >= 1,
+            "premise: {crumbs} crumbs, {mints} 5 m mints, {reattached} re-attachments"
+        );
+        let mut ids: Vec<NodeId> = child.node_ids().collect();
+        ids.sort_unstable();
+        assert_eq!(ids.len(), parent.len());
+        for id in ids {
+            assert_eq!(child.position(id), parent.position(id));
+            let mut ce: Vec<NodeId> = child.edges(id).iter().map(|e| e.to).collect();
+            let mut pe: Vec<NodeId> = parent.edges(id).iter().map(|e| e.to).collect();
+            ce.sort_unstable();
+            pe.sort_unstable();
+            assert_eq!(ce, pe, "node {id}");
+        }
+    }
+
+    #[test]
+    fn test_chain_bridge_a_sealed_or_unseen_door_is_broken() {
+        for door in [FREE, OCCUPIED, UNKNOWN] {
+            let mut grid = world([70, 70, 20], FREE);
+            boxed(&mut grid, [0, 69], [34, 36], OCCUPIED);
+            boxed(&mut grid, [3, 18], [34, 36], door);
+            let (a, n) = (c(10, 15, 11), c(60, 55, 11));
+            let mut g = after_jump(&grid, a, n);
+            assert_eq!(
+                g.chain_gap(),
+                Some(ChainGap {
+                    node: 1,
+                    attached: 0
+                }),
+                "door {door}"
+            );
+            let out = g.bridge_chain_gap(&grid, r2k2(), routing());
+            if door == FREE {
+                assert!(matches!(out, Some(ChainBridge::Bridged { .. })), "{out:?}");
+                assert!(reach(&g, 1).contains(&0));
+            } else {
+                assert_eq!(
+                    out,
+                    Some(ChainBridge::Broken {
+                        gap: ChainGap {
+                            node: 1,
+                            attached: 0
+                        }
+                    }),
+                    "door {door}"
+                );
+                assert_eq!(g.len(), 2);
+                assert_eq!(reach(&g, 1), HashSet::from([1]));
+            }
+            assert_eq!(g.chain_gap(), None);
+        }
+    }
+
+    #[test]
+    fn test_chain_bridge_a_gap_never_outlives_its_cycle() {
+        let (grid, a, n) = l_corridor(16);
+        let mut g = after_jump(&grid, a, n);
+        assert!(g.chain_gap().is_some());
+        g.track_pose([n[0], n[1] + 0.2, n[2]], &grid, r2k2());
+        assert_eq!(g.chain_gap(), None);
+        assert_eq!(g.bridge_chain_gap(&grid, r2k2(), routing()), None);
+        assert_eq!(g.len(), 2);
+    }
+
+    #[test]
+    fn test_chain_bridge_a_bridge_node_whose_joins_are_blocked_is_stranded() {
+        let (mut grid, a, n) = l_corridor(16);
+        let mut g = after_jump(&grid, a, n);
+        let Some(ChainBridge::Bridged { nodes, .. }) = g.bridge_chain_gap(&grid, r2k2(), routing())
+        else {
+            panic!("bridged");
+        };
+        let w = nodes[0];
+        assert!(!g.stranded_replacement(w));
+        let cw = g.pos_of(w).map(|v| (v / 0.2).floor() as usize);
+        grid.set_voxel(cw[0] + 1, cw[1], cw[2], OCCUPIED);
+        g.observe_edges(&grid, routing(), None, true);
+        assert!(g.admissible_edges(w).next().is_none(), "every join blocked");
+        assert!(g.stranded_replacement(w));
+    }
+
+    #[test]
+    fn test_chain_bridge_joins_its_nodes_in_order_from_the_attachment() {
+        let mut grid = world([60, 60, 20], OCCUPIED);
+        boxed(&mut grid, [5, 19], [5, 54], FREE);
+        boxed(&mut grid, [5, 54], [40, 54], FREE);
+        boxed(&mut grid, [40, 54], [5, 54], FREE);
+        let (a, n) = (c(12, 8, 11), c(47, 8, 11));
+        let mut g = after_jump(&grid, a, n);
+        let Some(ChainBridge::Bridged { nodes, .. }) = g.bridge_chain_gap(&grid, r2k2(), routing())
+        else {
+            panic!("bridged");
+        };
+        assert_eq!(nodes, vec![2, 3], "two turns");
+        for (p, q) in [(0, 2), (2, 3), (3, 1)] {
+            assert!(g.has_edge(p, q), "{p}-{q}");
+            assert!(TopologicalGraph::leg_verified(
+                &grid,
+                g.pos_of(p),
+                g.pos_of(q),
+                r2k2()
+            ));
+        }
+        assert!(!g.has_edge(0, 3) && !g.has_edge(2, 1) && !g.has_edge(0, 1));
+        assert!(reach(&g, 1).contains(&0));
+    }
+
+    #[test]
+    fn test_chain_bridge_a_hidden_mint_without_a_wait_is_a_gap_too() {
+        let (grid, a, n) = l_corridor(16);
+        let p1 = c(30, 10, 11);
+        let mut g = TopologicalGraph::new(5.0, 15.0, BAND);
+        g.track_pose(a, &grid, r2k2());
+        assert!(
+            g.track_pose(p1, &grid, r2k2()).is_empty(),
+            "P1: A visible, < 5 m"
+        );
+        let minted = g.track_pose(n, &grid, r2k2());
+        assert_eq!(minted.len(), 2, "a crumb and N: {minted:?}");
+        assert!(minted[0].crumb && minted[0].joined_to == Some(0));
+        assert_eq!(g.wait_cycles(), 0, "no wait");
+        assert_eq!(
+            g.chain_gap(),
+            Some(ChainGap {
+                node: 2,
+                attached: 1
+            })
+        );
+        assert!(matches!(
+            g.bridge_chain_gap(&grid, r2k2(), routing()),
+            Some(ChainBridge::Bridged { .. })
+        ));
+        assert!(reach(&g, 2).contains(&0));
+    }
+
+    #[test]
+    fn test_chain_bridge_never_places_a_node_inside_a_banned_nodes_keep_out() {
+        let (grid, a, n) = l_corridor(16);
+        let mut free = after_jump(&grid, a, n);
+        let Some(ChainBridge::Bridged { nodes, .. }) =
+            free.bridge_chain_gap(&grid, r2k2(), routing())
+        else {
+            panic!("bridged");
+        };
+        let at = free.pos_of(nodes[0]);
+        let mut g = TopologicalGraph::new(5.0, 15.0, BAND);
+        g.track_pose(a, &grid, r2k2());
+        let e = g.add_replacement_node(at);
+        assert!(g.exempt_from_spacing(e, 3));
+        g.track_pose(n, &grid, r2k2());
+        assert!(g.chain_gap().is_some(), "the same gap");
+        let out = g.bridge_chain_gap(&grid, r2k2(), routing());
+        let placed: Vec<NodeId> = match &out {
+            Some(ChainBridge::Bridged { nodes, .. }) => nodes.clone(),
+            _ => Vec::new(),
+        };
+        for w in placed {
+            assert!(!g.in_exempt_keep_out(g.pos_of(w), 0.2), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn test_sever_bridge_one_search_per_flown_edge() {
+        use crate::voxel_grid::EVIDENCE_SOLID;
+        let pillar = |grid: &mut VoxelGrid, s: u8| {
+            boxed(grid, [29, 33], [31, 39], s);
+            for (x, y, z) in
+                (29..=33).flat_map(|x| (31..=39).flat_map(move |y| (0..20).map(move |z| (x, y, z))))
+            {
+                grid.set_evidence(x, y, z, EVIDENCE_SOLID);
+            }
+        };
+        let sever = |g: &mut TopologicalGraph, grid: &VoxelGrid| {
+            for k in 1..=EDGE_SEVER_GRIDS {
+                let changes = g.observe_edges(grid, routing(), None, true);
+                let want = (k == EDGE_SEVER_GRIDS).then_some(EdgeChange {
+                    a: 0,
+                    b: 1,
+                    severed: true,
+                    chain: true,
+                });
+                assert_eq!(changes, Vec::from_iter(want), "grid {k}");
+            }
+        };
+        let mut grid = world([70, 70, 20], FREE);
+        let (a, n) = (c(10, 35, 11), c(50, 35, 11));
+        let mut g = after_jump(&grid, a, n);
+        assert!(g.is_chain_edge(0, 1), "premise: the flown edge");
+        pillar(&mut grid, OCCUPIED);
+        sever(&mut g, &grid);
+        let Some(SeverBridge {
+            a: 0,
+            b: 1,
+            bridge: Some((nodes, _)),
+        }) = g.bridge_severed_edge(0, 1, &grid, r2k2(), routing())
+        else {
+            panic!("bridged round the pillar");
+        };
+        assert!(!nodes.is_empty());
+        for &w in &nodes {
+            assert!(g.is_chain_bridge(w) && !g.is_crumb(w));
+        }
+        assert!(!g.is_chain_edge(0, nodes[0]), "an S7-kind join");
+        assert_eq!(
+            g.bridge_severed_edge(0, nodes[0], &grid, r2k2(), routing()),
+            None,
+            "a join is never searched"
+        );
+        assert!(!g.edge_admissible(0, 1), "0-1 stays severed");
+        assert!(reach(&g, 1).contains(&0));
+        let len = g.len();
+
+        pillar(&mut grid, FREE);
+        assert_eq!(
+            g.observe_edges(&grid, routing(), None, true),
+            vec![EdgeChange {
+                a: 0,
+                b: 1,
+                severed: false,
+                chain: true
+            }]
+        );
+        pillar(&mut grid, OCCUPIED);
+        sever(&mut g, &grid);
+        assert_eq!(
+            g.bridge_severed_edge(0, 1, &grid, r2k2(), routing()),
+            None,
+            "one search per edge"
+        );
+        assert_eq!(g.len(), len);
+
+        let mut parent = after_jump(&world([70, 70, 20], FREE), a, n);
+        parent.set_chain_bridge_off(true);
+        sever(&mut parent, &grid);
+        assert_eq!(
+            parent.bridge_severed_edge(0, 1, &grid, r2k2(), routing()),
+            None
+        );
+        assert_eq!(reach(&parent, 1), HashSet::from([1]));
+    }
+
+    #[test]
+    fn test_sever_bridge_failed_search_runs_again_at_the_next_sever() {
+        use crate::voxel_grid::EVIDENCE_SOLID;
+        let block = |grid: &mut VoxelGrid, y: [usize; 2], s: u8| {
+            boxed(grid, [29, 33], y, s);
+            for (x, y, z) in (29..=33)
+                .flat_map(|x| (y[0]..=y[1]).flat_map(move |y| (0..20).map(move |z| (x, y, z))))
+            {
+                grid.set_evidence(x, y, z, EVIDENCE_SOLID);
+            }
+        };
+        let cycle = |g: &mut TopologicalGraph, grid: &VoxelGrid, severed: bool| {
+            let grids = if severed { EDGE_SEVER_GRIDS } else { 1 };
+            for _ in 0..grids {
+                g.observe_edges(grid, routing(), None, true);
+            }
+            assert_eq!(g.edge_admissible(0, 1), !severed, "severed {severed}");
+        };
+        let mut grid = world([70, 70, 20], FREE);
+        let mut g = after_jump(&grid, c(10, 35, 11), c(50, 35, 11));
+        assert!(g.is_chain_edge(0, 1), "premise: the flown edge");
+        let (wall, pillar) = ([0, 69], [31, 39]);
+
+        block(&mut grid, wall, OCCUPIED);
+        cycle(&mut g, &grid, true);
+        let s = g.bridge_severed_edge(0, 1, &grid, r2k2(), routing());
+        assert_eq!(
+            s.map(|s| s.bridge.is_none()),
+            Some(true),
+            "searched, failed"
+        );
+        assert_eq!(g.len(), 2, "a failed search mints nothing");
+
+        block(&mut grid, wall, FREE);
+        cycle(&mut g, &grid, false);
+        block(&mut grid, pillar, OCCUPIED);
+        cycle(&mut g, &grid, true);
+        let Some(SeverBridge {
+            bridge: Some((nodes, _)),
+            ..
+        }) = g.bridge_severed_edge(0, 1, &grid, r2k2(), routing())
+        else {
+            panic!("searched again, bridged round the pillar");
+        };
+        assert!(!nodes.is_empty() && reach(&g, 1).contains(&0));
+        let len = g.len();
+
+        block(&mut grid, pillar, FREE);
+        cycle(&mut g, &grid, false);
+        block(&mut grid, pillar, OCCUPIED);
+        cycle(&mut g, &grid, true);
+        assert_eq!(
+            g.bridge_severed_edge(0, 1, &grid, r2k2(), routing()),
+            None,
+            "bridged once: no further search"
+        );
+        assert_eq!(g.len(), len);
     }
 }

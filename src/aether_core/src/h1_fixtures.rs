@@ -65,6 +65,8 @@ pub(crate) const H2D_SKIN_FIXTURES: [&str; 2] = ["h2d_r1_skin", "h2d_r1_skin986"
 
 pub(crate) const H2C_SKIN_NEG_FIXTURES: [&str; 2] = ["h2c_r2_skin1044", "h2c_r2_skin1045"];
 
+pub(crate) const H2D_CHAIN_FIXTURES: [&str; 1] = ["h2d_r2_chain"];
+
 pub(crate) const H2B_SLICE_FIXTURES: [&str; 1] = ["h2b_r2_slice"];
 
 fn fixture_path(name: &str) -> String {
@@ -2808,6 +2810,108 @@ mod tests {
             fx.facts["stamps"][&key] = Value::from(0.0);
             assert_ne!(fx.content_checksum(), base, "{name}: sees a stamp");
         }
+    }
+
+    #[test]
+    fn test_chain_bridge_fixture_loads_and_round_trips_its_checksums() {
+        assert_eq!(H2D_CHAIN_FIXTURES, ["h2d_r2_chain"]);
+        let mut fx = load("h2d_r2_chain");
+        assert_eq!(fx.run, "h2_7be5ed2_2");
+        assert!((fx.t0 - 1_791_394_403.329_216).abs() < 1e-5, "t0");
+        assert_eq!(fx.world_offset, [-2.45, -0.27, -0.01], "offset");
+        assert!((fx.liftoff_rel - 38.735).abs() < 1e-3, "liftoff");
+        let f = &fx.facts;
+        let lines: Vec<u64> = f["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|v| v.as_u64().expect("line"))
+            .collect();
+        assert_eq!(lines.len(), 73);
+        assert_eq!((lines[0], lines[72]), (3780, 4047));
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(f["start_line"].as_u64(), Some(3777));
+        assert_eq!(fx.cycles.len(), lines.len(), "one cycle per line");
+        assert_eq!(fx.grids.len(), lines.len(), "one window per line");
+        let roi = (fx.grids[0].roi_lo, fx.grids[0].roi_hi);
+        for (g, l) in fx.grids.iter().zip(&lines) {
+            assert_eq!(g.label, format!("L{l}"));
+            assert_eq!((g.roi_lo, g.roi_hi), roi, "one ROI");
+            assert_eq!(
+                f["windows"][&g.label]
+                    .as_array()
+                    .expect("window")
+                    .iter()
+                    .map(|v| v.as_i64().expect("i64") as i32)
+                    .collect::<Vec<_>>(),
+                g.origin_voxel.to_vec()
+            );
+            assert!(
+                (0..g.states.len())
+                    .filter(|&i| g.states[i] != UNKNOWN)
+                    .all(|i| g.in_window(g.roi_voxel(i), fx.window_dims)),
+                "{}: a published window",
+                g.label
+            );
+        }
+        assert_eq!((roi.0[2], roi.1[2]), (0, 22), "z cells 0-22");
+        let gr = fx.graph.as_ref().expect("graph");
+        assert_eq!(
+            gr.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            (0..31).collect::<Vec<_>>(),
+            "nodes 0-30 before the cut"
+        );
+        assert!(gr.nodes.iter().all(|n| n.line < 3780));
+        assert!(gr.edges.contains(&(10, 18)) && gr.edges.contains(&(29, 30)));
+        assert_eq!(f["attach"]["node"].as_u64(), Some(18));
+        let after: Vec<(u64, u64)> = f["nodes_after"]
+            .as_array()
+            .expect("nodes after")
+            .iter()
+            .map(|n| {
+                (
+                    n["id"].as_u64().expect("id"),
+                    n["line"].as_u64().expect("line"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            after,
+            [
+                (31, 3785),
+                (32, 3823),
+                (33, 3833),
+                (34, 3922),
+                (35, 3969),
+                (36, 4047)
+            ]
+        );
+        let gl = f["graph_lines"].as_array().expect("graph lines");
+        assert_eq!(gl.len(), 11);
+        for g in gl {
+            let (line, plan) = (
+                g["line"].as_u64().unwrap(),
+                g["plan_line"].as_u64().unwrap(),
+            );
+            assert!(line < plan && lines.contains(&plan), "{g}");
+            assert!(g["text"].as_str().unwrap().starts_with("[AETHER] graph "));
+        }
+        assert!(gl.iter().any(|g| g["plan_line"].as_u64() == Some(3969)
+            && g["text"].as_str()
+                == Some("[AETHER] graph edge blocked: 34-35 (unflown edge: the corridor rule blocks it on this grid)")));
+        let g = &fx.grids[1];
+        let mut tampered = g.states.clone();
+        let i = tampered.iter().position(|&s| s == FREE).expect("FREE");
+        tampered[i] = OCCUPIED;
+        assert_ne!(
+            grid_checksum(g.origin_voxel, g.roi_lo, g.roi_hi, &tampered),
+            g.checksum,
+            "the grid checksum sees one flipped cell"
+        );
+        assert_eq!(fx.content_checksum(), fx.checksum, "stored");
+        let base = fx.content_checksum();
+        fx.facts["graph_lines"][9]["text"] = Value::from("[AETHER] graph edge blocked: 33-35");
+        assert_ne!(fx.content_checksum(), base, "sees a graph line");
     }
 
     #[test]

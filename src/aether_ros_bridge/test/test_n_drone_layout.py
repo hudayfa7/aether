@@ -36,11 +36,11 @@ def test_bridge_entries_clouds_are_one_indexed_no_drone_zero():
 
 
 def test_bridge_entries_embed_derived_world_name_never_default():
-    entries = build_bridge_entries(2, "warehouse")
+    entries = build_bridge_entries(2, "aether_gen_seed_42")
     clouds = [e for e in entries if e["ros_topic_name"] != "/clock"]
     assert clouds
     for cloud in clouds:
-        assert cloud["gz_topic_name"].startswith("/world/warehouse/model/x500_depth_")
+        assert cloud["gz_topic_name"].startswith("/world/aether_gen_seed_42/model/x500_depth_")
         assert "/world/default/" not in cloud["gz_topic_name"]
 
 

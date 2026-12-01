@@ -208,16 +208,16 @@ def test_G7_h1_run2_shape_partitions_the_p3b_letter_into_hits_watch_and_governed
 
 
 def test_G8_judge_version_is_p3c_and_p3b_scored_runs_never_count_toward_a_p3c_claim(tmp_path):
-    assert JUDGE_VERSION == "p3c-2026-09-30" and campaign.JUDGE_VERSION == JUDGE_VERSION
+    assert JUDGE_VERSION not in ("p3-2026-09-29", "p3b-2026-09-29") and campaign.JUDGE_VERSION == JUDGE_VERSION
     v = compute_verdict(_pass_shaped_run(tmp_path))
-    assert v["judge_version"] == "p3c-2026-09-30" and v["judge"]["version"] == "p3c-2026-09-30"
+    assert v["judge_version"] == JUDGE_VERSION and v["judge"]["version"] == JUDGE_VERSION
     assert _row(v, "D.watch")["status"] == "INFO"
     root = tmp_path / "runs"
     root.mkdir()
     for i, judge in enumerate(["p3b-2026-09-29", JUDGE_VERSION, JUDGE_VERSION, JUDGE_VERSION]):
         _write_run(root, f"r{i}", SHA_A, "PASS", f"2026-09-30T0{i}:00:00Z", judge=judge, ttd=100.0)
     c = campaign.evaluate_claim(campaign.collect_runs(str(root)), SHA_A, fingerprint=FP_CURRENT)
-    assert [e["run_id"] for e in c.excluded] == ["r0"] and "p3b-2026-09-29 != p3c-2026-09-30" in c.excluded[0]["why"]
+    assert [e["run_id"] for e in c.excluded] == ["r0"] and f"p3b-2026-09-29 != {JUDGE_VERSION}" in c.excluded[0]["why"]
     assert c.default_attempts == ["r1", "r2", "r3"] and c.default_streak == 3
 
 

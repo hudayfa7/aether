@@ -231,13 +231,14 @@ def flight_log(t0: float, plans: Sequence[Tuple[float, str, Tuple[float, float, 
     return lines
 
 
-def done_flight_lines(t0: float, t_done: float, hold_s: float = 65.0, pos=(0.0, 0.0, 2.0), retired: int = 0, wake_at: Optional[float] = None, mismatch_hover: bool = False) -> List[str]:
+def done_flight_lines(t0: float, t_done: float, hold_s: float = 65.0, pos=(0.0, 0.0, 2.0), retired: int = 0, wake_at: Optional[float] = None, mismatch_hover: bool = False,
+                      live: Optional[int] = None) -> List[str]:
     plans = []
     t = t0 + 10.0
     while t < t_done:
         plans.append((t, "Local", pos, (pos[0] + 3.0, pos[1] + 1.0, 2.0)))
         t += 0.4
-    extra = [(t_done, stamp_line(t_done)), (t_done + 0.001, done_entry_line(0 if retired == 0 else retired, retired))]
+    extra = [(t_done, stamp_line(t_done)), (t_done + 0.001, done_entry_line(retired if live is None else live, retired))]
     t = t_done + 0.4
     woke = False
     while t < t_done + hold_s:

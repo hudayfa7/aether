@@ -487,7 +487,8 @@ def _metrics_base(**over):
          "cycle_time_p95_ms": 12.0, "coverage_final_pct": 91.0, "done": {"entries": 1, "passed": True},
          "never_in_window": {"by_room": {"WEST": {"never_in_window": 0, "pct_of_room": 0.0}}}, "retired_at_flagged": [],
          "graph_watch": {"crumbs": 7, "first_crumb_s": 10.0, "wait_streaks": 1, "longest_wait_cycles": 17, "flown_severed": 0,
-                         "flown_severed_out_of_view": 0, "unflown_blocked": 74, "readmitted": 73, "retired_inadmissible_edge": []},
+                         "flown_severed_out_of_view": 0, "unflown_blocked": 74, "readmitted": 73, "retired_inadmissible_edge": [],
+                         "chain_bridged": [[35, 34, 1, "R+1"]], "chain_broken": []},
          "global_leg_watch": {"holds": 3, "released": 2, "released_into_margin_wait": 0, "longest_released_cycles": 13,
                               "ended_otherwise": 1, "no_flyable_start": 0},
          "margin_watch": {"f4_preference_commits": 2, "f4_gain_ratio_median": 0.8, "f4_plan_gain_is_r_best": 2,
@@ -624,7 +625,7 @@ _H2_FAILS = [
     ("C: 4/4 rooms", {"rooms_entered": ["WEST", "NORTH", "EAST"]}, {"rooms_entered": ["WEST", "NORTH", "EAST", "SOUTH"]}),
     ("B: coverage at t+600", {"coverage_at": {"t+300": {"pct": 55.0}, "t+600": {"pct": 69.9}}}, {"coverage_at": {"t+300": {"pct": 55.0}, "t+600": {"pct": 70.0}}}),
     ("B: final coverage", {"coverage_final_pct": 89.9}, {"coverage_final_pct": 90.0}),
-    ("A: DONE with retired == 0, held >= 60 s", {"done": {"entries": 1, "passed": False}}, {"done": {"entries": 1, "passed": True}}),
+    ("A: stops on its own (DONE held >= 60 s)", {"done": {"entries": 1, "passed": False}}, {"done": {"entries": 1, "passed": True}}),
     (PG.UNOBS_GATE_ROW, {"unobs": None, "unobs_labels": None, "_unobs": "outside"}, {"unobs": None, "unobs_labels": None, "_unobs": "inside"}),
 ]
 
@@ -691,6 +692,7 @@ def test_report_and_branch_rows_flag_without_failing():
 def test_graph_watch_reads_the_s31_tokens_after_liftoff():
     lines = [node(T0 + 1, "t"),
              aether("graph crumb minted: node 1 at (1.00, 2.00, 2.00) joined to node 0 (flown path at (1.50, 2.00, 2.00))"),
+             aether(CB_BRIDGED_1[len("[AETHER] "):]),
              node(T0 + 10, "t"),
              aether("graph attachment waiting: node 0 is not visible from the flown path at (0.07, 0.29, 1.03) and no crumb is mintable — retried every cycle"),
              node(T0 + 11, "t"),
@@ -704,6 +706,8 @@ def test_graph_watch_reads_the_s31_tokens_after_liftoff():
                     "blocked only through world memory beyond the window"),
              aether("graph attachment waiting: node 2 is not visible from the flown path at (0.07, 0.29, 1.03) and no crumb is mintable — retried every cycle"),
              aether("graph attachment resumed after 4 waiting cycles (attached to node 3)"),
+             aether(CB_BRIDGED_2[len("[AETHER] "):]),
+             aether(CB_BROKEN[len("[AETHER] "):]),
              aether("cluster retired: inadmissible-edge 10 consecutive ranks at (1.00, 2.00, 2.30) — cluster 9 leaves GLOBAL ranking"),
              aether("cluster retired: shell-blocked 10 consecutive ranks at (1.00, 2.00, 2.30) — cluster 8 leaves GLOBAL ranking")]
     v = view(lines)
@@ -711,11 +715,57 @@ def test_graph_watch_reads_the_s31_tokens_after_liftoff():
     assert [(r["cluster"], r["reason"]) for r in retired] == [(9, "inadmissible-edge"), (8, "shell-blocked")]
     gw = PG.graph_watch(v, T0 + 5, retired)
     assert gw == {"crumbs": 1, "first_crumb_s": 6.0, "wait_streaks": 2, "longest_wait_cycles": 17, "flown_severed": 2,
-                  "flown_severed_out_of_view": 1, "unflown_blocked": 2, "readmitted": 1, "retired_inadmissible_edge": [9]}
+                  "flown_severed_out_of_view": 1, "unflown_blocked": 2, "readmitted": 1, "retired_inadmissible_edge": [9],
+                  "chain_bridged": [[35, 34, 2, "R only"]], "chain_broken": [[35, 34]], "sever_bridged": [],
+                  "sever_unbridged": []}
     row = [r for r in PG.h1b_rows(_metrics(graph_watch=gw)) if r.gate.startswith("graph: crumbs")]
     assert len(row) == 1 and row[0].value["flown_severed_out_of_view"] == 1 and row[0].status == "INFO"
+    assert (row[0].value["chain_bridged"], row[0].value["chain_broken"]) == (1, 1)
     after = PG.tokens_after(v, T0 + 5)
     assert (after["graph_crumb_minted"], after["graph_edge_blocked"], after["graph_attachment_waiting"]) == (1, 2, 2)
+    assert (after["graph_chain_bridged"], after["graph_chain_broken"]) == (1, 1), "the pre-liftoff bridge not counted"
+
+
+CB_BRIDGED_1 = ("[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of sight of the flown path's "
+                "attachment node 34 at (3.54, -9.43, 1.67) — joined to it through 1 planner-placed node 36 at (4.10, -9.50, "
+                "1.70) (5.50 m, legs clear R+1)")
+CB_BRIDGED_2 = ("[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of sight of the flown path's "
+                "attachment node 34 at (3.54, -9.43, 1.67) — joined to it through 2 planner-placed nodes 36 at (4.10, -9.50, "
+                "1.70) → 37 at (4.90, -12.10, 1.70) (6.25 m, legs clear R only)")
+CB_BROKEN = ("[AETHER] graph chain broken: node 35 at (5.08, -14.34, 1.61) was minted out of sight of the flown path's "
+             "attachment node 34 at (3.54, -9.43, 1.67) — no bridge on this grid (observed FREE, corridor-clear, in band, "
+             "within 12 m, at most 3 legs, each clear both ways through observed FREE): the flown chain is split here")
+SB_BRIDGED = ("[AETHER] graph edge bridged: 13-14 (severed flown edge) — joined through 2 planner-placed nodes 19 at "
+              "(-9.90, 6.10, 2.30) → 20 at (-9.70, 8.50, 2.30) (5.12 m, legs clear R+1)")
+SB_UNBRIDGED = ("[AETHER] graph edge unbridged: 14-15 (severed flown edge) — no bridge on this grid (observed FREE, "
+                "corridor-clear, in band, within 12 m, at most 3 legs, each clear both ways through observed FREE): the "
+                "graph splits here unless another path joins its ends")
+
+
+def test_chain_bridge_lines_parse_and_the_h2_row_warns_on_a_broken_gap():
+    m = PG.CHAIN_BRIDGED_RE.search(CB_BRIDGED_1)
+    assert (m.group(1), m.group(5), m.group(9), m.group(10), m.group(11), m.group(12)) == \
+        ("35", "34", "1", "36 at (4.10, -9.50, 1.70)", "5.50", "R+1")
+    m = PG.CHAIN_BRIDGED_RE.search(CB_BRIDGED_2)
+    assert (m.group(9), m.group(10), m.group(12)) == ("2", "36 at (4.10, -9.50, 1.70) → 37 at (4.90, -12.10, 1.70)", "R only")
+    m = PG.CHAIN_BROKEN_RE.search(CB_BROKEN)
+    assert (m.group(1), m.group(5)) == ("35", "34")
+    assert PG.CHAIN_BROKEN_RE.search(CB_BRIDGED_1) is None and PG.CHAIN_BRIDGED_RE.search(CB_BROKEN) is None
+    gw = PG.graph_watch(view([node(T0 + 1, "t"), aether(CB_BRIDGED_1[len("[AETHER] "):]),
+                              aether(CB_BROKEN[len("[AETHER] "):])]), T0, [])
+    assert (gw["chain_bridged"], gw["chain_broken"]) == ([[35, 34, 1, "R+1"]], [[35, 34]])
+    rows = PG.h2_rows(_metrics(graph_watch=gw))
+    assert _status(rows, PG.CB_ROW) == "WARN"
+    assert next(r.value for r in rows if r.gate == PG.CB_ROW) == {"bridged": [[35, 34, 1, "R+1"]], "broken": [[35, 34]],
+                                                                 "sever_bridged": [], "sever_unbridged": []}
+    gw = PG.graph_watch(view([node(T0 + 1, "t"), aether(SB_BRIDGED[len("[AETHER] "):])]), T0, [])
+    assert (gw["sever_bridged"], gw["sever_unbridged"], gw["flown_severed"]) == ([[13, 14, 2, "R+1"]], [], 0)
+    assert _status(PG.h2_rows(_metrics(graph_watch=gw)), PG.CB_ROW) == "INFO"
+    gw = PG.graph_watch(view([node(T0 + 1, "t"), aether(SB_UNBRIDGED[len("[AETHER] "):])]), T0, [])
+    assert (gw["sever_bridged"], gw["sever_unbridged"]) == ([], [[14, 15]])
+    assert _status(PG.h2_rows(_metrics(graph_watch=gw)), PG.CB_ROW) == "WARN"
+    assert _status(PG.h2_rows(_metrics()), PG.CB_ROW) == "INFO"
+    assert _status(PG.h2_rows(_metrics(graph_watch=None)), PG.CB_ROW) == "NA"
 
 
 def test_global_leg_watch_reads_the_s32_tokens_after_liftoff():
@@ -2497,8 +2547,8 @@ def test_program_gates_live_outside_the_frozen_judge():
     here = os.path.dirname(PG.__file__)
     assert os.path.basename(here) == "aether_harness"
     assert not os.path.exists(os.path.join(here, "verdict", "program_gates.py"))
-    assert JUDGE_VERSION == "p3c-2026-09-30"
-    assert judge_fingerprint().startswith("882086301247")
+    assert JUDGE_VERSION == "p3d-2026-11-30"
+    assert judge_fingerprint().startswith("d2432731ab7b")
 
 
 RCAUSE_LINE = ("[AETHER] GLOBAL: route invalidated — re-routed to cluster 300 (2 hops, approach (6.10, 17.10, 2.30)); "

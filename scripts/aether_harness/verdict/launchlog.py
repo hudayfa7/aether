@@ -434,14 +434,8 @@ def criterion_a(
     hover_dev = None
     if done_plans:
         hover_dev = max(max(abs(p.target[k] - p.pos[k]) for k in range(3)) for p in done_plans)
-    if retired != 0:
-        reasons.append(f"last DONE entry has retired={retired} (must be 0)")
-    if live != 0:
-        reasons.append(f"last DONE entry has live={live} (retired==0 implies live==0)")
-    if last.data.get("note"):
-        reasons.append("NOTE 'retired clusters remain -- NOT completion evidence' present")
-    if relogs_bad:
-        reasons.append(f"{relogs_bad} DONE re-logs after entry with retired!=0")
+    if live != retired:
+        reasons.append(f"last DONE entry has live={live} retired={retired} (a live unretired cluster remains; DONE requires live == retired)")
     if wakes_after:
         reasons.append(f"{wakes_after} DONE -> LOCAL wake(s) after last entry")
     if final_mode != "Done":

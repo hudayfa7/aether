@@ -750,6 +750,7 @@ def _replay(module, fx):
                     h.tick()
                     got = h.invalidations_since(m)
                     res["inv"] = got[0] if got else None
+                    res["latched"] = printed_triple(T) in h.node.latched_tuples
                     h.advance(r["reaccept_dt"])
                     h.odom(tuple(rea["pose"]), vel_enu=tuple(rea["vel"]))
                     h.grid(rea["occ"])
@@ -792,14 +793,16 @@ def test_l8_h1_trigger2_replay_red_on_parent(pilot_node):
             geometry_seen.add((r["run"], T))
             if res["reaccepted"]:
                 reaccepts_after_geometry.append(key)
-        elif res["reaccepted"]:
-            braking_only_reaccepts.append(key)
+        else:
+            assert not res["latched"], (key, "U1: braking never latches")
+            if res["reaccepted"]:
+                braking_only_reaccepts.append(key)
     print(f"S3-4-L8: re-accepts after a geometry invalidation {len(reaccepts_after_geometry)}; braking-only re-accepts "
           f"{sorted(braking_only_reaccepts)}; latched offers {len(latched_offers)}")
     assert reaccepts_after_geometry == [], (
         f"{len(reaccepts_after_geometry)} re-accepts of a tuple after its geometry invalidation "
         f"(the parent: 6 judge hits + 13 governed offers): {reaccepts_after_geometry}")
-    assert sorted(braking_only_reaccepts) == [(1, 851), (1, 1249), (2, 955)], "U1: braking never latches"
+    assert braking_only_reaccepts == [], "the momentum shed defers at-speed re-accepts"
     assert len(latched_offers) == 16, (
         f"{len(latched_offers)} offers refused by the latch: the 13 K1 offers of (-5.75, -7.27, 2.05) after L1068 "
         "+ 3 offers of (-6.69, -12.23, 2.33) after L4019")

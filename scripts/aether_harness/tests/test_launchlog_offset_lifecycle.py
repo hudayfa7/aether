@@ -34,13 +34,30 @@ def test_A2_wake_after_done_is_not_held():
     assert any("wake" in r for r in ca.reasons)
 
 
-def test_A3_retired_nonzero_fails_even_if_held():
+def test_A3_give_ups_at_done_are_reported_not_failed():
     t0 = T0 + 1.0
     a = _analysis(done_flight_lines(t0, t_done=t0 + 100.0, hold_s=65.0, retired=3))
     ca = launchlog.criterion_a(a, AIR)
-    assert not ca.passed and ca.last_entry_retired == 3
-    assert any("retired=3" in r for r in ca.reasons)
-    assert any("NOT completion evidence" in r for r in ca.reasons)
+    assert a.done_entries[-1].data["note"]
+    assert ca.passed, ca.reasons
+    assert (ca.last_entry_live, ca.last_entry_retired) == (3, 3)
+
+
+def test_A3b_wake_after_done_with_give_ups_still_fails():
+    t0 = T0 + 1.0
+    a = _analysis(done_flight_lines(t0, t_done=t0 + 100.0, hold_s=65.0, retired=3, wake_at=t0 + 130.0))
+    ca = launchlog.criterion_a(a, AIR)
+    assert not ca.passed and ca.wakes_after_last_entry == 1
+    assert any("wake" in r for r in ca.reasons)
+
+
+def test_A3c_done_entry_with_live_unretired_clusters_fails():
+    t0 = T0 + 1.0
+    a = _analysis(done_flight_lines(t0, t_done=t0 + 100.0, hold_s=65.0, retired=2, live=3))
+    ca = launchlog.criterion_a(a, AIR)
+    assert not ca.passed
+    assert any("live=3 retired=2" in r for r in ca.reasons)
+    assert len(ca.reasons) == 1
 
 
 def test_A4_short_done_span_fails():

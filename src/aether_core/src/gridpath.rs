@@ -99,6 +99,7 @@ pub(crate) struct Cache {
     budget: Option<u64>,
     spent: u64,
     searches: u32,
+    first_done: bool,
 }
 
 impl Cache {
@@ -114,9 +115,13 @@ impl Cache {
         self.spent
     }
 
+    pub(crate) fn end_cluster(&mut self) {
+        self.first_done |= self.searches > 0;
+    }
+
     fn exhausted(&self) -> bool {
         self.budget
-            .is_some_and(|b| self.searches > 0 && self.spent >= b)
+            .is_some_and(|b| self.first_done && self.spent >= b)
     }
 }
 
@@ -139,12 +144,20 @@ struct Layer {
     head: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Legs {
+    FinalApproach,
+    CrumbJoin,
+}
+
 struct Ctx<'a, F: Fn([i32; 3]) -> u8> {
     q: &'a Query<'a>,
     read: F,
     r: i32,
     m: i32,
     work: std::cell::Cell<u64>,
+    legs: Legs,
+    targets: &'a [[f32; 3]],
 }
 
 impl<F: Fn([i32; 3]) -> u8> Ctx<'_, F> {
@@ -340,7 +353,14 @@ pub(crate) fn find_cached(
     waypoint_ok: impl Fn([f32; 3]) -> bool,
     cache: &mut Cache,
 ) -> Outcome {
-    find_impl(q, anchors, targets, waypoint_ok, Some(cache))
+    find_impl(
+        q,
+        anchors,
+        targets,
+        waypoint_ok,
+        Some(cache),
+        Legs::FinalApproach,
+    )
 }
 
 #[cfg(test)]
@@ -350,8 +370,20 @@ pub(crate) fn find(
     targets: &[[f32; 3]],
     waypoint_ok: impl Fn([f32; 3]) -> bool,
 ) -> Option<Pick> {
-    match find_impl(q, anchors, targets, waypoint_ok, None) {
+    match find_impl(q, anchors, targets, waypoint_ok, None, Legs::FinalApproach) {
         Outcome::Found(p) => Some(p),
+        _ => None,
+    }
+}
+
+pub(crate) fn find_chain_bridge(
+    q: &Query<'_>,
+    from: [f32; 3],
+    to: [f32; 3],
+    waypoint_ok: impl Fn([f32; 3]) -> bool,
+) -> Option<Via> {
+    match find_impl(q, &[from], &[to], waypoint_ok, None, Legs::CrumbJoin) {
+        Outcome::Found(p) => Some(p.via),
         _ => None,
     }
 }
@@ -362,8 +394,9 @@ fn find_impl(
     targets: &[[f32; 3]],
     waypoint_ok: impl Fn([f32; 3]) -> bool,
     mut cache: Option<&mut Cache>,
+    legs: Legs,
 ) -> Outcome {
-    match search_layer(q, anchors, targets, waypoint_ok, &mut cache) {
+    match search_layer(q, anchors, targets, waypoint_ok, &mut cache, legs) {
         Some(Some(p)) => Outcome::Found(p),
         Some(None) => Outcome::NoPath,
         None => Outcome::Deferred,
@@ -376,6 +409,7 @@ fn search_layer(
     targets: &[[f32; 3]],
     waypoint_ok: impl Fn([f32; 3]) -> bool,
     cache: &mut Option<&mut Cache>,
+    legs: Legs,
 ) -> Option<Option<Pick>> {
     let res = q.grid.resolution();
     let cell = |p: [f32; 3]| p.map(|v| (v / res).floor() as i32);
@@ -435,6 +469,8 @@ fn search_layer(
         r: q.rule.clearance_cells as i32,
         m: q.margin.clearance_cells.max(q.rule.clearance_cells) as i32,
         work: std::cell::Cell::new(0),
+        legs,
+        targets,
     };
     let pad = ctx.m + 1;
     let region = (x0 - pad, y0 - pad, bx.w + 2 * pad, bx.h + 2 * pad);
@@ -548,8 +584,19 @@ fn search<F: Fn([i32; 3]) -> u8>(
     let margin_on = ctx.m > ctx.r;
     let leg_at = |a: [f32; 3], b: [f32; 3], margin: bool| {
         let policy = if margin { q.margin } else { q.rule };
-        ctx.spend(LEG_WORK);
-        q.grid.corridor_clear_free_core(a, b, policy, q.blocks)
+        match ctx.legs {
+            Legs::FinalApproach => {
+                ctx.spend(LEG_WORK);
+                q.grid.corridor_clear_free_core(a, b, policy, q.blocks)
+            }
+            Legs::CrumbJoin => {
+                ctx.spend(2 * LEG_WORK);
+                q.grid
+                    .corridor_clear_observed_avoiding(a, b, policy, q.blocks)
+                    && q.grid
+                        .corridor_clear_observed_avoiding(b, a, policy, q.blocks)
+            }
+        }
     };
     while let Some(Reverse((d, i))) = heap.pop() {
         let i = i as usize;
@@ -584,7 +631,8 @@ fn search<F: Fn([i32; 3]) -> u8>(
             }
             let target = root[&k];
             let leg = |a: [f32; 3], b: [f32; 3]| leg_at(a, b, margin);
-            if let Some(via) = pull(res, z, anchors[a], &cells, &leg, waypoint_ok, margin) {
+            let end = (ctx.legs == Legs::CrumbJoin).then(|| ctx.targets[target]);
+            if let Some(via) = pull(res, z, (anchors[a], end), &cells, &leg, waypoint_ok, margin) {
                 return Some(Pick {
                     anchor: a,
                     target,
@@ -592,6 +640,9 @@ fn search<F: Fn([i32; 3]) -> u8>(
                 });
             }
             if tries >= GRIDPATH_ANCHOR_TRIES {
+                return None;
+            }
+            if ctx.legs == Legs::CrumbJoin && tried.iter().all(|&t| t) {
                 return None;
             }
         }
@@ -627,7 +678,7 @@ fn search<F: Fn([i32; 3]) -> u8>(
 fn pull(
     res: f32,
     z: i32,
-    anchor: [f32; 3],
+    (anchor, end): ([f32; 3], Option<[f32; 3]>),
     cells: &[(i32, i32)],
     leg: &impl Fn([f32; 3], [f32; 3]) -> bool,
     waypoint_ok: &impl Fn([f32; 3]) -> bool,
@@ -645,7 +696,10 @@ fn pull(
     if last > 0 {
         cand.push(last);
     }
-    let pt = |k: usize| centre(res, z, cells[k].0, cells[k].1);
+    let pt = |k: usize| match end {
+        Some(e) if k == last => e,
+        _ => centre(res, z, cells[k].0, cells[k].1),
+    };
     let mut cur = anchor;
     let mut at: Option<usize> = None;
     let mut out: Vec<[f32; 3]> = Vec::new();
@@ -1009,6 +1063,8 @@ mod tests {
                 r: 2,
                 m: 3,
                 work: std::cell::Cell::new(0),
+                legs: Legs::FinalApproach,
+                targets: &[],
             };
             let z = 11;
             let mut layer = Layer::new(z, 0, 0, 40, 40);
@@ -1044,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gridpath_a_budgeted_cache_defers_after_its_budget_never_its_first_search() {
+    fn test_gridpath_a_budgeted_cache_defers_after_its_budget_never_its_first_clusters_search() {
         let (g, anchor, goal) = l_world();
         let q = query(&g, &[]);
         let run = |cache: &mut Cache| find_cached(&q, &[anchor], &[goal], |_| true, cache);
@@ -1065,10 +1121,16 @@ mod tests {
         assert_eq!(unit, again, "deterministic work");
         assert!(unit > 100, "non-vacuous: {unit} units");
         let mut one = Cache::budgeted(1);
+        one.end_cluster();
         assert!(
             matches!(run(&mut one), Outcome::Found(_)),
             "the first always runs"
         );
+        assert!(
+            matches!(run(&mut one), Outcome::Found(_)),
+            "so does every search of the first searching cluster"
+        );
+        one.end_cluster();
         let spent = one.spent();
         assert_eq!(run(&mut one), Outcome::Deferred);
         assert_eq!(one.spent(), spent, "a deferral spends nothing");
@@ -1079,6 +1141,7 @@ mod tests {
         );
         let mut fits = Cache::budgeted(unit + 1);
         assert!(matches!(run(&mut fits), Outcome::Found(_)));
+        fits.end_cluster();
         assert!(
             matches!(run(&mut fits), Outcome::Found(_)),
             "the budget not yet spent"
@@ -1211,6 +1274,135 @@ mod tests {
         assert!(
             found >= 50 && missed >= 50 && grown >= 50 && reused >= 50,
             "non-vacuous: {found} found, {missed} missed, {grown} grown, {reused} reused"
+        );
+    }
+
+    fn crumb_join(g: &VoxelGrid, a: [f32; 3], b: [f32; 3], pol: CorridorPolicy) -> bool {
+        g.corridor_clear_observed(a, b, pol) && g.corridor_clear_observed(b, a, pol)
+    }
+
+    #[test]
+    fn test_chain_bridge_mode_joins_round_the_corner_to_the_node_itself() {
+        let (g, _, _) = l_world();
+        let (a, n) = ([1.07_f32, 1.52, 2.21], [10.43_f32, 10.37, 2.27]);
+        assert!(!crumb_join(&g, a, n, rule()), "premise: no straight leg");
+        let q = query(&g, &[]);
+        let via = find_chain_bridge(&q, a, n, |_| true).expect("a bridge");
+        assert!(
+            !via.is_empty() && via.points().len() <= GRIDPATH_VIA_MAX,
+            "{via:?}"
+        );
+        assert!(via.margin, "the margin tier: the L is wide");
+        let pol = CorridorPolicy::dilated(3, 2.0);
+        let mut pts = vec![a];
+        pts.extend_from_slice(via.points());
+        pts.push(n);
+        assert!(pts.len() - 1 <= GRIDPATH_MAX_WAYPOINTS);
+        let mut sum = 0.0;
+        for w in pts.windows(2) {
+            assert!(crumb_join(&g, w[0], w[1], pol), "{:?} → {:?}", w[0], w[1]);
+            assert!(crumb_join(&g, w[0], w[1], rule()), "R + 1 implies R");
+            sum += dist3(w[0], w[1]);
+        }
+        assert!(
+            (sum - via.metres).abs() < 1e-3,
+            "to N itself: {sum} vs {}",
+            via.metres
+        );
+        for &w in via.points() {
+            let cw = w.map(|v| (v / 0.2).floor() as i32);
+            assert_eq!(g.get_voxel_world(cw), Some(FREE));
+            assert!((1.0..=3.5).contains(&w[2]));
+            assert!(!g.occupied_within(cw, 2, CorridorReach::Window));
+        }
+        let fa = find(&q, &[a], &[n], |_| true).expect("the final approach");
+        let centre = n.map(|v| ((v / 0.2).floor() + 0.5) * 0.2);
+        let mut fpts = vec![a];
+        fpts.extend_from_slice(fa.via.points());
+        fpts.push(centre);
+        let fsum: f32 = fpts.windows(2).map(|w| dist3(w[0], w[1])).sum();
+        assert!(
+            (fsum - fa.via.metres).abs() < 1e-3 && (fsum - sum).abs() > 1e-3,
+            "the final approach ends at the cell's centre: {fsum} vs {sum}"
+        );
+        assert_eq!(
+            find_chain_bridge(&q, a, n, |_| true),
+            Some(via),
+            "deterministic"
+        );
+    }
+
+    #[test]
+    fn test_chain_bridge_mode_needs_every_cell_a_leg_reads_observed() {
+        for jambs in [UNKNOWN, FREE] {
+            let mut g = free_world([60, 60, 20]);
+            wall(&mut g, [0, 26], [30, 30], OCCUPIED);
+            wall(&mut g, [34, 59], [30, 30], OCCUPIED);
+            wall(&mut g, [27, 28], [30, 30], jambs);
+            wall(&mut g, [32, 33], [30, 30], jambs);
+            let (a, n) = (c(30, 10, 11), c(30, 50, 11));
+            let q = query(&g, &[]);
+            assert!(
+                find(&q, &[a], &[n], |_| true).is_some(),
+                "jambs {jambs}: the final approach"
+            );
+            assert!(jambs == FREE || !crumb_join(&g, a, n, rule()), "premise");
+            let b = find_chain_bridge(&q, a, n, |_| true);
+            assert_eq!(b.is_some(), jambs == FREE, "jambs {jambs}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn test_chain_bridge_mode_walks_every_leg_both_ways() {
+        let mut g = free_world([60, 60, 20]);
+        g.set_voxel(10, 8, 11, OCCUPIED);
+        let (a, n) = (c(10, 10, 11), c(10, 50, 11));
+        assert!(
+            g.corridor_clear_observed(a, n, rule()) && !g.corridor_clear_observed(n, a, rule()),
+            "premise: one way only"
+        );
+        let q = query(&g, &[]);
+        assert!(find(&q, &[a], &[n], |_| true).is_some(), "one way: found");
+        assert_eq!(
+            find_chain_bridge(&q, a, n, |_| true),
+            None,
+            "both ways: none"
+        );
+    }
+
+    #[test]
+    fn test_chain_bridge_mode_keeps_the_leg_budget_and_the_waypoint_rule() {
+        let mut g = free_world([80, 60, 20]);
+        wall(&mut g, [0, 79], [0, 59], OCCUPIED);
+        wall(&mut g, [5, 19], [5, 54], FREE);
+        wall(&mut g, [5, 39], [40, 54], FREE);
+        wall(&mut g, [25, 39], [5, 54], FREE);
+        wall(&mut g, [25, 74], [5, 19], FREE);
+        wall(&mut g, [60, 74], [5, 54], FREE);
+        let n = c(67, 12, 11);
+        let q = query(&g, &[]);
+        assert_eq!(
+            find_chain_bridge(&q, c(12, 8, 11), n, |_| true),
+            None,
+            "four legs"
+        );
+        let a = c(12, 47, 11);
+        let via = find_chain_bridge(&q, a, n, |_| true).expect("three legs");
+        assert_eq!(via.points().len(), GRIDPATH_VIA_MAX, "{via:?}");
+        let pol = if via.margin {
+            CorridorPolicy::dilated(3, 2.0)
+        } else {
+            rule()
+        };
+        let mut pts = vec![a];
+        pts.extend_from_slice(via.points());
+        pts.push(n);
+        assert!(pts.windows(2).all(|w| crumb_join(&g, w[0], w[1], pol)));
+        let first = via.points()[0];
+        assert_eq!(
+            find_chain_bridge(&q, a, n, |w| w != first),
+            None,
+            "its first waypoint refused"
         );
     }
 }

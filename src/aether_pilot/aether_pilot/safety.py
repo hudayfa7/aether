@@ -171,6 +171,7 @@ BRAKE_T_REACT_S = 0.3
 BRAKE_STANDOFF_M = 0.35
 BRAKE_PROBE_CAP_M = 2.5
 BRAKE_V_FLOOR_M_S = 0.15
+BRAKE_SHED_TIMEOUT_S = 2.0
 
 GOV_LOOKAHEAD_M = BRAKE_PROBE_CAP_M
 V_GOV_FLOOR_M_S = BRAKE_V_FLOOR_M_S
@@ -612,6 +613,50 @@ def governed_speed_limit(free_dist_m: float, a_max: float) -> float:
         )
     )
     return max(V_GOV_FLOOR_M_S, v_raw)
+
+
+PROX_SLOW_DIST_M = 0.5
+PROX_FREE_DIST_M = 1.0
+
+
+def proximity_speed_limit(
+    pos_enu: Vec3,
+    v_max: float,
+    resolution: float,
+    occupied_cells: Set[Cell],
+    have_grid: bool,
+    grid_age_sec: float,
+    stale_timeout_sec: float = STALE_GRID_TIMEOUT_SEC,
+) -> Optional[float]:
+    if not have_grid or grid_age_sec >= stale_timeout_sec:
+        return None
+    if not all(math.isfinite(c) for c in pos_enu):
+        return None
+    reach = int(math.ceil(PROX_FREE_DIST_M / resolution))
+    home = world_to_voxel_cell(pos_enu, resolution)
+    best_sq = None
+    for dx in range(-reach, reach + 1):
+        for dy in range(-reach, reach + 1):
+            for dz in range(-reach, reach + 1):
+                cell = (home[0] + dx, home[1] + dy, home[2] + dz)
+                if cell not in occupied_cells:
+                    continue
+                d_sq = 0.0
+                for i in range(3):
+                    lo = cell[i] * resolution
+                    q = min(max(pos_enu[i], lo), lo + resolution)
+                    d_sq += (pos_enu[i] - q) ** 2
+                if best_sq is None or d_sq < best_sq:
+                    best_sq = d_sq
+    if best_sq is None:
+        return None
+    d = math.sqrt(best_sq)
+    if d >= PROX_FREE_DIST_M:
+        return None
+    if d <= PROX_SLOW_DIST_M:
+        return V_GOV_FLOOR_M_S
+    frac = (d - PROX_SLOW_DIST_M) / (PROX_FREE_DIST_M - PROX_SLOW_DIST_M)
+    return V_GOV_FLOOR_M_S + (v_max - V_GOV_FLOOR_M_S) * frac
 
 
 HEADING_GATE_FULL_DEG = 20.0

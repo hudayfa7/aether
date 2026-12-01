@@ -241,7 +241,7 @@ def compute_verdict(inp: VerdictInputs) -> Dict:
         out["world"] = {"path": inp.world, "error": str(exc), "layout": layout, "layout_source": "caller" if inp.layout is not None else "world solids"}
         out.update({"t0": None, "lifecycle": {}, "offset": {}, "contacts": {"episodes": [], "standoff_m": None, "proximity_samples": 0, "proximity_samples_at_0p35": 0, "tilt_excursions": []},
                     "quadrants": {"entered_count": 0, "entered": [], "entered_strict": [], "dwell_s": {}, "census_pct": {}}, "inventory": {}, "m2": {}, "gain_stats": {}, "coverage": None})
-        for cid, name in (("A", "DONE with retired==0"), ("B", "Flight-band coverage"), ("C", "Quadrant rooms entered"), ("D", "Wall contacts")):
+        for cid, name in (("A", "Stops on its own"), ("B", "Flight-band coverage"), ("C", "Quadrant rooms entered"), ("D", "Wall contacts")):
             rows.append(Row(cid, name, None, "", "VOID", "world unusable"))
         return _finish(out, rows, void, fail, warn)
     seed = inp.seed if inp.seed is not None else world_mod.seed_from_world_name(world_name)
@@ -380,11 +380,13 @@ def compute_verdict(inp: VerdictInputs) -> Dict:
 
     ca = ll.criterion_a(la, lambda t: lc_mod.truth_state_at(track, t))
     out["criterion_a"] = ca.as_dict()
-    rows.append(Row("A", "DONE with retired==0, held >= 60 s airborne",
+    rows.append(Row("A", "Stops on its own: DONE held >= 60 s airborne",
                     f"entries={ca.entries} last(live={ca.last_entry_live},retired={ca.last_entry_retired}) final={ca.final_mode} span={ca.done_span_s:.0f}s",
-                    "entries>=1, retired==0, no wake after, final Done, span>=60 s, airborne", "PASS" if ca.passed else "FAIL", "; ".join(ca.reasons)))
+                    "entries>=1, live==retired, no wake after, final Done, span>=60 s, airborne", "PASS" if ca.passed else "FAIL", "; ".join(ca.reasons)))
     if not ca.passed:
         fail.append("A: " + "; ".join(ca.reasons))
+    rows.append(Row("A.give_ups", "Give-ups at DONE (clusters retired at the last DONE entry)", ca.last_entry_retired,
+                    "reported, never FAIL (owner decision 2026-11-30)", "INFO"))
 
     cov: Optional[coverage_mod.CoverageRead] = None
     cov_seed = seed if seed is not None else -1
@@ -578,8 +580,8 @@ def compute_verdict(inp: VerdictInputs) -> Dict:
             warn.append(f"bag vehicle_status does not span the flight ({bag_span_detail}): it is not the failsafe authority")
         if bag.frontier_counts:
             m3["frontier_last_count"] = bag.frontier_counts[-1][1]
-            if ca.passed and bag.frontier_counts[-1][1] != 0:
-                warn.append(f"DONE claimed but last frontier MarkerArray still has {bag.frontier_counts[-1][1]} markers")
+            if ca.passed and bag.frontier_counts[-1][1] != ca.last_entry_live:
+                warn.append(f"DONE claimed with live={ca.last_entry_live} but last frontier MarkerArray has {bag.frontier_counts[-1][1]} markers")
     elif inp.coverage_json and os.path.exists(inp.coverage_json):
         rows.append(Row("M3.bag", "Bag content", "no bag (coverage from precomputed JSON)", "bag with voxel_grid + odom", "WARN"))
         warn.append("no bag: bag checks skipped (coverage read from a precomputed JSON)")

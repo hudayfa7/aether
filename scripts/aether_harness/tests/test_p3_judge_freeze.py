@@ -24,8 +24,8 @@ WORLD_SDF_43 = os.path.join(WS, "worlds", "demo", "seed_43_rooms.sdf")
 LAUNCH_DIR = os.path.join(WS, "src", "aether_ros_bridge", "launch")
 SCEN_GEN = os.path.join(WS, "src", "aether_scenario_gen")
 
-PINNED_JUDGE_VERSION = "p3c-2026-09-30"
-PINNED_JUDGE_FINGERPRINT = "08e5406620b5613972d9a9bc5fb1b8209c07f9102bcf5ffe79433fc06f94e346"
+PINNED_JUDGE_VERSION = "p3d-2026-11-30"
+PINNED_JUDGE_FINGERPRINT = "4c0b21888831f3aa3912e06b57bfd91f082f79902febaed9523f83a385c56e0d"
 
 
 def _flight():

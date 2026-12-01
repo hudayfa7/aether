@@ -56,6 +56,10 @@ PROGRAM_TOKENS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("graph_edge_blocked", re.compile(r"\[AETHER\] graph edge blocked: ")),
     ("graph_edge_readmitted", re.compile(r"\[AETHER\] graph edge re-admitted: ")),
     ("graph_attachment_waiting", re.compile(r"\[AETHER\] graph attachment waiting: ")),
+    ("graph_chain_bridged", re.compile(r"\[AETHER\] graph chain bridged: ")),
+    ("graph_chain_broken", re.compile(r"\[AETHER\] graph chain broken: ")),
+    ("graph_sever_bridged", re.compile(r"\[AETHER\] graph edge bridged: ")),
+    ("graph_sever_unbridged", re.compile(r"\[AETHER\] graph edge unbridged: ")),
     ("global_node_held", re.compile(r"\[AETHER\] GLOBAL: holding node \d+ ")),
     ("global_hold_released", re.compile(r"\[AETHER\] GLOBAL: hold on node \d+ released after \d+ cycles \S+ popped over ")),
     ("route_start_unflyable", re.compile(r"\[AETHER\] route start: none flyable")),
@@ -144,6 +148,14 @@ LEDGER_STALL_RE = re.compile(r"\[AETHER\] LEDGER: region at \(" + _NUM + ", " + 
 LEDGER_BACKSTOP_RE = re.compile(r"\[AETHER\] WARN: region stall backstop \S+ region at \(" + _NUM + ", " + _NUM + ", " + _NUM + r"\) stalled (\d+)x "
                                 r"without an arrival \(across re-mints\); skipping its clusters? (\d+(?:, \d+)*) for their lifetime")
 GRAPH_RESUMED_RE = re.compile(r"\[AETHER\] graph attachment resumed after (\d+) waiting cycles")
+_CHAIN_HEAD = (r"node (\d+) at \(" + _NUM + ", " + _NUM + ", " + _NUM + r"\) was minted out of sight of the flown path's "
+               r"attachment node (\d+) at \(" + _NUM + ", " + _NUM + ", " + _NUM + r"\)")
+CHAIN_BRIDGED_RE = re.compile(r"\[AETHER\] graph chain bridged: " + _CHAIN_HEAD + r" \S+ joined to it through (\d+) "
+                              r"planner-placed nodes? (.*) \(([\d.]+) m, legs clear (R\+1|R only)\)$")
+CHAIN_BROKEN_RE = re.compile(r"\[AETHER\] graph chain broken: " + _CHAIN_HEAD + r" \S+ no bridge on this grid")
+SEVER_BRIDGED_RE = re.compile(r"\[AETHER\] graph edge bridged: (\d+)-(\d+) \(severed flown edge\) \S+ joined through (\d+) "
+                              r"planner-placed nodes? .* \([\d.]+ m, legs clear (R\+1|R only)\)$")
+SEVER_UNBRIDGED_RE = re.compile(r"\[AETHER\] graph edge unbridged: (\d+)-(\d+) \(severed flown edge\) \S+ no bridge on this grid")
 GRAPH_SEVER_OUT_OF_VIEW_RE = re.compile(r"\[AETHER\] graph edge severed: .* out of view: blocked only through world memory")
 HOLD_RELEASED_RE = re.compile(r"\[AETHER\] GLOBAL: hold on node (\d+) released after (\d+) cycles \S+ popped over")
 HOLD_INTO_WAIT_RE = re.compile(r"\[AETHER\] GLOBAL: hold on node (\d+) released after (\d+) cycles \S+ the leg to the next waypoint "
@@ -1077,7 +1089,8 @@ def retirements(view: LogView, t_from: Optional[float]) -> List[Dict]:
 def graph_watch(view: LogView, t_from: Optional[float], retired: Sequence[Dict]) -> Dict:
     rx = _PROGRAM_TOKEN_RE
     out: Dict = {"crumbs": 0, "first_crumb_s": None, "wait_streaks": 0, "longest_wait_cycles": None,
-                 "flown_severed": 0, "flown_severed_out_of_view": 0, "unflown_blocked": 0, "readmitted": 0}
+                 "flown_severed": 0, "flown_severed_out_of_view": 0, "unflown_blocked": 0, "readmitted": 0,
+                 "chain_bridged": [], "chain_broken": [], "sever_bridged": [], "sever_unbridged": []}
     for _, t, ln in view.iter():
         if t_from is not None and t < t_from:
             continue
@@ -1095,6 +1108,18 @@ def graph_watch(view: LogView, t_from: Optional[float], retired: Sequence[Dict])
             out["unflown_blocked"] += 1
         elif rx["graph_edge_readmitted"].search(ln):
             out["readmitted"] += 1
+        elif rx["graph_chain_bridged"].search(ln):
+            m = CHAIN_BRIDGED_RE.search(ln)
+            out["chain_bridged"].append(None if m is None else [int(m.group(1)), int(m.group(5)), int(m.group(9)), m.group(12)])
+        elif rx["graph_chain_broken"].search(ln):
+            m = CHAIN_BROKEN_RE.search(ln)
+            out["chain_broken"].append(None if m is None else [int(m.group(1)), int(m.group(5))])
+        elif rx["graph_sever_bridged"].search(ln):
+            m = SEVER_BRIDGED_RE.search(ln)
+            out["sever_bridged"].append(None if m is None else [int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)])
+        elif rx["graph_sever_unbridged"].search(ln):
+            m = SEVER_UNBRIDGED_RE.search(ln)
+            out["sever_unbridged"].append(None if m is None else [int(m.group(1)), int(m.group(2))])
         else:
             m = GRAPH_RESUMED_RE.search(ln)
             if m:
@@ -1146,6 +1171,9 @@ LG_ROW = ("S3-9: arrivals per region (most on one region, regions >= 2) / region
 GP_ROW = ("C-OPT-C GRIDPATH: grid-path selections (by goal / from the route's end / by waypoints) / waypoint holds (leg, "
           "speed) and releases / waypoint brakes / waypoint bans / budget deferrals")
 RL_ROW = "RESELECT: backstops by leave cause / refunds per lineage"
+CB_ROW = ("CHAIN-BRIDGE: 5 m mints out of the flown path's attachment's sight -- bridged ([node, attachment, bridge nodes, "
+          "tier]) / broken ([node, attachment]: the split stays); severed flown edges -- bridged ([a, b, bridge nodes, "
+          "tier]) / unbridged ([a, b]: the edge stays severed)")
 W1_ROW = "mode flips per minute without TRIVIAL-ARRIVAL episodes (W1)"
 W1_LETTER_ROW = "mode flips per minute -- the pre-W1 letter"
 W2_ROW = "pilot refusals after liftoff, un-throttled channel, PLAIN (W2)"
@@ -3295,12 +3323,14 @@ def h1b_rows(m: Dict) -> List[Row]:
         Row("rooms entered", "report", m.get("rooms_entered"), "INFO"),
         Row("coverage at t+300 / t+600", "report", [_cov(m, "t+300"), _cov(m, "t+600")], "INFO"),
         Row("retirements with reasons", "report", [(r["cluster"], r["reason"]) for r in m["retirements"]], "INFO"),
-        Row("graph: crumbs / waits / flown severs (out of view) / unflown blocks / re-admits (S3-1, S3-5)",
+        Row("graph: crumbs / waits / flown severs (out of view) / unflown blocks / re-admits / chain gaps bridged, broken "
+            "(S3-1, S3-5, CHAIN-BRIDGE)",
             "report (watch; flown_severed_out_of_view > 0 = S3-5's departure residual fired: a flown edge "
-            "severed while out of view)",
-            None if gw is None else {k: gw[k] for k in ("crumbs", "first_crumb_s", "wait_streaks", "longest_wait_cycles",
-                                                        "flown_severed", "flown_severed_out_of_view",
-                                                        "unflown_blocked", "readmitted")},
+            "severed while out of view; chain gaps = 5 m mints out of the attachment's sight)",
+            None if gw is None else dict({k: gw[k] for k in ("crumbs", "first_crumb_s", "wait_streaks", "longest_wait_cycles",
+                                                             "flown_severed", "flown_severed_out_of_view",
+                                                             "unflown_blocked", "readmitted")},
+                                         chain_bridged=len(gw.get("chain_bridged", [])), chain_broken=len(gw.get("chain_broken", []))),
             "NA" if gw is None else "INFO"),
         Row("retirements diagnosed 'inadmissible-edge'", "watch (S3-3 refuter correction (b) owns the count)",
             None if gw is None else gw["retired_inadmissible_edge"],
@@ -4111,13 +4141,14 @@ def h2_rows(m: Dict) -> List[Row]:
     lg = m.get("ledger_watch")
     gp = m.get("gridpath_watch")
     rs = m.get("reselect_watch")
+    gw = m.get("graph_watch")
     return [
         Row("D: 0 contacts and 0 trigger-2 hits", "== 0 / == 0", [m.get("contacts"), m["trigger2"]["hits"]],
             _ok(None if m.get("contacts") is None else (m["contacts"] == 0 and m["trigger2"]["hits"] == 0))),
         Row("C: 4/4 rooms", "4", None if rooms is None else len(rooms), _ok(None if rooms is None else len(rooms) >= 4)),
         Row("B: coverage at t+600", ">= 70 %", c600, _ok(None if c600 is None else c600 >= 70.0)),
         Row("B: final coverage", ">= 90 %", fin, _ok(None if fin is None else fin >= 90.0)),
-        Row("A: DONE with retired == 0, held >= 60 s", "criterion A", done, _ok(done.get("passed"))),
+        Row("A: stops on its own (DONE held >= 60 s)", "criterion A", done, _ok(done.get("passed"))),
         Row("never-in-any-window denominator per room",
             "branch: a DONE entry with a room never windowed -> window-horizon gap (S3-5's horizon "
             "frontier is in force: read the room's horizon clusters -- never minted, or retired)", gap_rooms, horizon_status),
@@ -4164,6 +4195,17 @@ def h2_rows(m: Dict) -> List[Row]:
             "backstop with the counted attempts it ended, by how each attempt's route ended (the leave cause), the refunds "
             "by cause and per lineage, the reader's count cross-check; WARN: a backstop, a count mismatch)",
             rs, "NA" if rs is None else ("WARN" if rs.get("warn") else "INFO")),
+        Row(CB_ROW,
+            "watch (CHAIN-BRIDGE, ruling G2: a 5 m node minted where the flown path's attachment is not visible is "
+            "joined to it by a bounded grid path -- observed FREE, corridor-clear, in band, within 12 m, at most 3 legs, "
+            "each clear both ways through observed FREE -- through planner-placed nodes; with none on that grid it is "
+            "'broken' and the graph splits there (COMPONENT-NEUTRAL bounds the retirement cost); a severed flown "
+            "edge's ends get the same search once; read: every gap and every sever's search, bridged or not; WARN: "
+            "a broken gap, an unbridged sever)",
+            None if gw is None else {"bridged": gw.get("chain_bridged", []), "broken": gw.get("chain_broken", []),
+                                     "sever_bridged": gw.get("sever_bridged", []),
+                                     "sever_unbridged": gw.get("sever_unbridged", [])},
+            "NA" if gw is None else ("WARN" if gw.get("chain_broken") or gw.get("sever_unbridged") else "INFO")),
     ]
 
 

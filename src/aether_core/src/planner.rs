@@ -34,6 +34,7 @@ const RECENTER_MARGIN_Z: f32 = 0.2;
 const RESELECT_CAP: u32 = 3;
 const RESELECT_EXIT_CAP: u32 = 2;
 const SKIP_RETIRE_RANKS: u32 = 10;
+const REVIVE_CAP: u8 = 3;
 const ANCHOR_NODE_CAP: usize = 8;
 const FALLBACK_WALKS_PER_NODE: usize = 4;
 const FALLBACK_WALK_BUDGET: usize = ANCHOR_NODE_CAP * FALLBACK_WALKS_PER_NODE;
@@ -2317,6 +2318,7 @@ struct PlannerState {
     route_skip: HashMap<u64, Option<Timestamp>>,
     rank_skips: HashMap<u64, u32>,
     skip_retired: HashSet<u64>,
+    routing_retired: HashMap<u64, (Option<&'static str>, u8)>,
     anchor_cache: HashMap<u64, NodeId>,
     done_logged_counts: Option<(usize, usize)>,
     drone_id: DroneId,
@@ -2364,6 +2366,8 @@ struct PlannerState {
     #[cfg(test)]
     replacement_lines: Vec<String>,
     #[cfg(test)]
+    graph_lines: Vec<String>,
+    #[cfg(test)]
     bridge_searches: u32,
     #[cfg(test)]
     adoption_lines: Vec<String>,
@@ -2379,6 +2383,8 @@ struct PlannerState {
     dwell_lines: Vec<String>,
     #[cfg(test)]
     retirement_lines: Vec<String>,
+    #[cfg(test)]
+    revive_lines: Vec<String>,
     #[cfg(test)]
     ledger_lines: Vec<String>,
     #[cfg(test)]
@@ -2688,6 +2694,7 @@ pub fn init_with_band(
         route_skip: HashMap::new(),
         rank_skips: HashMap::new(),
         skip_retired: HashSet::new(),
+        routing_retired: HashMap::new(),
         anchor_cache: HashMap::new(),
         done_logged_counts: None,
         drone_id,
@@ -2735,6 +2742,8 @@ pub fn init_with_band(
         #[cfg(test)]
         replacement_lines: Vec::new(),
         #[cfg(test)]
+        graph_lines: Vec::new(),
+        #[cfg(test)]
         bridge_searches: 0,
         #[cfg(test)]
         adoption_lines: Vec::new(),
@@ -2750,6 +2759,8 @@ pub fn init_with_band(
         dwell_lines: Vec::new(),
         #[cfg(test)]
         retirement_lines: Vec::new(),
+        #[cfg(test)]
+        revive_lines: Vec::new(),
         #[cfg(test)]
         ledger_lines: Vec::new(),
         #[cfg(test)]
@@ -3626,6 +3637,130 @@ fn format_flown_sever_line(a: NodeId, b: NodeId, out_of_view: bool) -> String {
     )
 }
 
+fn format_chain_line(chain: &crate::graph::ChainBridge, graph: &TopologicalGraph) -> String {
+    let at = |id: NodeId| {
+        graph.position(id).map_or_else(
+            || "(?)".to_string(),
+            |p| format!("({:.2}, {:.2}, {:.2})", p.x, p.y, p.z),
+        )
+    };
+    let head = |gap: &crate::graph::ChainGap, kind: &str| {
+        format!(
+            "[AETHER] graph chain {kind}: node {} at {} was minted out of sight of the flown \
+             path's attachment node {} at {}",
+            gap.node,
+            at(gap.node),
+            gap.attached,
+            at(gap.attached)
+        )
+    };
+    match chain {
+        crate::graph::ChainBridge::Bridged {
+            gap,
+            nodes,
+            margin,
+            metres,
+        } => format!(
+            "{} — joined to it through {} planner-placed node{} {} ({metres:.2} m, {})",
+            head(gap, "bridged"),
+            nodes.len(),
+            if nodes.len() == 1 { "" } else { "s" },
+            nodes
+                .iter()
+                .map(|&w| format!("{w} at {}", at(w)))
+                .collect::<Vec<_>>()
+                .join(" → "),
+            if *margin {
+                "legs clear R+1"
+            } else {
+                "legs clear R only"
+            }
+        ),
+        crate::graph::ChainBridge::Broken { gap } => format!(
+            "{} — no bridge on this grid (observed FREE, corridor-clear, in band, within {:.0} m, \
+             at most {} legs, each clear both ways through observed FREE): the flown chain is \
+             split here",
+            head(gap, "broken"),
+            crate::gridpath::GRIDPATH_REACH_M,
+            crate::gridpath::GRIDPATH_MAX_WAYPOINTS
+        ),
+    }
+}
+
+fn format_sever_bridge_line(s: &crate::graph::SeverBridge, graph: &TopologicalGraph) -> String {
+    let Some((nodes, via)) = &s.bridge else {
+        return format!(
+            "[AETHER] graph edge unbridged: {}-{} (severed flown edge) — no bridge on this grid \
+             (observed FREE, corridor-clear, in band, within {:.0} m, at most {} legs, each clear \
+             both ways through observed FREE): the graph splits here unless another path joins \
+             its ends",
+            s.a,
+            s.b,
+            crate::gridpath::GRIDPATH_REACH_M,
+            crate::gridpath::GRIDPATH_MAX_WAYPOINTS
+        );
+    };
+    let at = |id: NodeId| {
+        graph.position(id).map_or_else(
+            || "(?)".to_string(),
+            |p| format!("({:.2}, {:.2}, {:.2})", p.x, p.y, p.z),
+        )
+    };
+    format!(
+        "[AETHER] graph edge bridged: {}-{} (severed flown edge) — joined through {} \
+         planner-placed node{} {} ({:.2} m, {})",
+        s.a,
+        s.b,
+        nodes.len(),
+        if nodes.len() == 1 { "" } else { "s" },
+        nodes
+            .iter()
+            .map(|&w| format!("{w} at {}", at(w)))
+            .collect::<Vec<_>>()
+            .join(" → "),
+        via.metres,
+        if via.margin {
+            "legs clear R+1"
+        } else {
+            "legs clear R only"
+        }
+    )
+}
+
+fn format_split_join_line(
+    j: &crate::graph::SplitJoin,
+    graph: &TopologicalGraph,
+    at: &str,
+) -> String {
+    let pos = |id: NodeId| {
+        graph.position(id).map_or_else(
+            || "(?)".to_string(),
+            |p| format!("({:.2}, {:.2}, {:.2})", p.x, p.y, p.z),
+        )
+    };
+    format!(
+        "[AETHER] graph split joined: node {} at {} to node {} at {} through {} planner-placed \
+         node{}{} ({:.2} m, {}) — at {at}",
+        j.a,
+        pos(j.a),
+        j.m,
+        pos(j.m),
+        j.nodes.len(),
+        if j.nodes.len() == 1 { "" } else { "s" },
+        j.nodes
+            .iter()
+            .map(|&w| format!(" {w} at {}", pos(w)))
+            .collect::<Vec<_>>()
+            .join(" →"),
+        j.via.metres,
+        if j.via.margin {
+            "legs clear R+1"
+        } else {
+            "legs clear R only"
+        }
+    )
+}
+
 fn publish_own_intent(
     swarm: Option<&SwarmState>,
     drone_id: DroneId,
@@ -4228,16 +4363,7 @@ impl AnchorChoice {
 }
 
 fn reachable_from(graph: &TopologicalGraph, from: NodeId) -> HashSet<NodeId> {
-    let mut seen: HashSet<NodeId> = HashSet::from([from]);
-    let mut queue: VecDeque<NodeId> = VecDeque::from([from]);
-    while let Some(id) = queue.pop_front() {
-        for edge in graph.admissible_edges(id) {
-            if seen.insert(edge.to) {
-                queue.push_back(edge.to);
-            }
-        }
-    }
-    seen
+    graph.reachable_from(from)
 }
 
 fn anchorable_only_beyond_inadmissible(
@@ -4407,6 +4533,7 @@ fn choose_goal_cached(
         goal_rule(target, &nodes, graph, grid, rank, bans, true, cache, |_| {
             true
         });
+    cache.end_cluster();
     let choice = match pick {
         Some((anchor, goal, kind)) => AnchorChoice {
             anchor,
@@ -5626,18 +5753,18 @@ impl PlannerState {
         let waited_before = self.graph.wait_cycles();
         let minted = self.graph.track_pose(pos, &self.grid, policy);
         match (waited_before, self.graph.wait_cycles()) {
-            (0, 1) => eprintln!(
+            (0, 1) => self.graph_line(format!(
                 "[AETHER] graph attachment waiting: node {} is not visible from the flown path \
                  at ({:.2}, {:.2}, {:.2}) and no crumb is mintable — retried every cycle",
                 self.graph.attached_node().map_or(-1, i64::from),
                 pos[0],
                 pos[1],
                 pos[2]
-            ),
-            (n, 0) if n > 0 => eprintln!(
+            )),
+            (n, 0) if n > 0 => self.graph_line(format!(
                 "[AETHER] graph attachment resumed after {n} waiting cycles (attached to node {})",
                 self.graph.attached_node().map_or(-1, i64::from)
-            ),
+            )),
             _ => {}
         }
         for m in &minted {
@@ -5645,11 +5772,11 @@ impl PlannerState {
                 continue;
             };
             if let (true, Some(to)) = (m.crumb, m.joined_to) {
-                eprintln!(
+                self.graph_line(format!(
                     "[AETHER] graph crumb minted: node {} at ({:.2}, {:.2}, {:.2}) joined to \
                      node {} (flown path at ({:.2}, {:.2}, {:.2}))",
                     m.id, p.x, p.y, p.z, to, pos[0], pos[1], pos[2]
-                );
+                ));
             }
             maybe_publish_new_graph_node(
                 self.swarm.as_ref(),
@@ -5659,20 +5786,36 @@ impl PlannerState {
                 timestamp_nanos,
             );
         }
+        if let Some(chain) =
+            self.graph
+                .bridge_chain_gap(&self.grid, policy, self.config.routing_policy())
+        {
+            let line = format_chain_line(&chain, &self.graph);
+            self.graph_line(line);
+        }
+        if let (false, Some(seed)) = (minted.is_empty(), self.graph.attached_node()) {
+            if let Some(j) =
+                self.graph
+                    .join_across_split(seed, &self.grid, policy, self.config.routing_policy())
+            {
+                let line = format_split_join_line(&j, &self.graph, "a mint");
+                self.graph_line(line);
+            }
+        }
         let demoted_before = self.graph.demoted_segments();
         let changes =
             self.graph
                 .observe_edges(&self.grid, self.config.routing_policy(), dirty, recentered);
         for (from, to) in demoted_before {
             if !self.graph.is_demoted(from, to) {
-                eprintln!(
+                self.graph_line(format!(
                     "[AETHER] graph segment re-preferred: {from}→{to} (the corridor rule clears it \
                      from node {from} again)"
-                );
+                ));
             }
         }
         for change in changes {
-            match (change.severed, change.chain) {
+            let line = match (change.severed, change.chain) {
                 (true, true) => {
                     let out_of_view =
                         match (self.graph.position(change.a), self.graph.position(change.b)) {
@@ -5684,27 +5827,99 @@ impl PlannerState {
                             ),
                             _ => false,
                         };
-                    eprintln!(
-                        "{}",
-                        format_flown_sever_line(change.a, change.b, out_of_view)
-                    );
+                    format_flown_sever_line(change.a, change.b, out_of_view)
                 }
-                (true, false) => eprintln!(
+                (true, false) => format!(
                     "[AETHER] graph edge blocked: {}-{} (unflown edge: the corridor rule \
                      blocks it on this grid)",
                     change.a, change.b
                 ),
-                (false, true) => eprintln!(
+                (false, true) => format!(
                     "[AETHER] graph edge re-admitted: {}-{} (flown edge: evidenced-clear)",
                     change.a, change.b
                 ),
-                (false, false) => eprintln!(
+                (false, false) => format!(
                     "[AETHER] graph edge re-admitted: {}-{} (unflown edge: the corridor rule \
                      clears it)",
                     change.a, change.b
                 ),
+            };
+            self.graph_line(line);
+            if change.severed && change.chain {
+                if let Some(s) = self.graph.bridge_severed_edge(
+                    change.a,
+                    change.b,
+                    &self.grid,
+                    policy,
+                    self.config.routing_policy(),
+                ) {
+                    let line = format_sever_bridge_line(&s, &self.graph);
+                    self.graph_line(line);
+                }
             }
         }
+    }
+
+    fn graph_line(&mut self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.graph_lines.push(line);
+    }
+
+    fn revive_routing_retired(
+        &mut self,
+        from: Option<NodeId>,
+        rank: RankPolicy,
+        bans: &BanView,
+    ) -> Option<Vec<u64>> {
+        let start = from.map(|f| (f, reachable_from(&self.graph, f)));
+        let mut revived = false;
+        let mut cut = Vec::new();
+        for c in self.frontiers.clusters() {
+            let Some(&(Some(reason), n)) = self.routing_retired.get(&c.id) else {
+                continue;
+            };
+            if c.visits >= self.config.max_cluster_visits || !self.skip_retired.contains(&c.id) {
+                continue;
+            }
+            let routable = !self.route_skip.contains_key(&c.id)
+                && !self.residue.is_unjudged(c.id)
+                && scorable_under(
+                    GoalTarget::of(c),
+                    &self.graph,
+                    &self.grid,
+                    rank,
+                    bans,
+                    start.as_ref(),
+                );
+            if !routable {
+                cut.push(c.id);
+                continue;
+            }
+            if n >= REVIVE_CAP {
+                continue;
+            }
+            self.skip_retired.remove(&c.id);
+            self.rank_skips.remove(&c.id);
+            self.ban_blocked.remove(&c.id);
+            self.ring_blocked.remove(&c.id);
+            self.routing_retired.insert(c.id, (None, n + 1));
+            revived = true;
+            let line = format!(
+                "[AETHER] cluster revived: {} at ({:.2}, {:.2}, {:.2}) — retired {reason}, \
+                 routable again from node {} before DONE (revival {} of {REVIVE_CAP})",
+                c.id,
+                c.approach[0],
+                c.approach[1],
+                c.approach[2],
+                from.map_or(-1, i64::from),
+                n + 1
+            );
+            eprintln!("{line}");
+            #[cfg(test)]
+            self.revive_lines.push(line);
+        }
+        (!revived).then_some(cut)
     }
 
     fn route_skipped_ids(&self) -> HashSet<u64> {
@@ -6132,6 +6347,7 @@ impl PlannerState {
         self.reselect.retain_alive(kept);
         self.rank_skips.retain(|id, _| kept(*id));
         self.skip_retired.retain(|id| kept(*id));
+        self.routing_retired.retain(|id, _| kept(*id));
         self.anchor_cache.retain(|id, _| kept(*id));
         self.ban_blocked.retain(|id, _| kept(*id));
         self.ring_blocked.retain(|id| kept(*id));
@@ -6331,6 +6547,7 @@ impl PlannerState {
                     continue;
                 }
                 if !retired_now.is_empty() {
+                    let split = table.from.is_some_and(|f| self.graph.split_from(f));
                     for (id, approach, n, reason) in retired_now {
                         let target = self
                             .frontiers
@@ -6376,6 +6593,12 @@ impl PlannerState {
                         self.rank_skips.remove(&id);
                         self.ban_blocked.remove(&id);
                         self.ring_blocked.remove(&id);
+                        let routing = matches!(reason, "inadmissible-edge" | "unroutable")
+                            || (split && matches!(reason, "shell-blocked" | "out-of-view"));
+                        if routing || self.routing_retired.contains_key(&id) {
+                            self.routing_retired.entry(id).or_default().0 =
+                                routing.then_some(reason);
+                        }
                     }
                     continue;
                 }
@@ -6387,10 +6610,42 @@ impl PlannerState {
                 ..
             } = &outcome
             else {
-                if matches!(outcome, RouteOutcome::NoClusters)
-                    && self.reprove_pending_now(drone_pos)
-                {
-                    return RouteOutcome::Unroutable;
+                if matches!(outcome, RouteOutcome::NoClusters) {
+                    if let Some(from) = table.from {
+                        while let Some(j) = self.graph.join_across_split(
+                            from,
+                            &self.grid,
+                            self.config.corridor_policy(),
+                            self.config.routing_policy(),
+                        ) {
+                            let line = format_split_join_line(&j, &self.graph, "the DONE gate");
+                            self.graph_line(line);
+                        }
+                    }
+                    let Some(cut) = self.revive_routing_retired(table.from, rank, &bans) else {
+                        return RouteOutcome::Unroutable;
+                    };
+                    if self.reprove_pending_now(drone_pos) {
+                        return RouteOutcome::Unroutable;
+                    }
+                    if !cut.is_empty() {
+                        let ids: Vec<String> = cut.iter().map(u64::to_string).collect();
+                        let split = table.from.is_some_and(|f| self.graph.split_from(f));
+                        let line = format!(
+                            "[AETHER] DONE with {} cluster(s) retired for routing and still \
+                             unroutable{}: {}",
+                            cut.len(),
+                            if split {
+                                " — the graph split was not repaired"
+                            } else {
+                                ""
+                            },
+                            ids.join(", ")
+                        );
+                        eprintln!("{line}");
+                        #[cfg(test)]
+                        self.revive_lines.push(line);
+                    }
                 }
                 if !matches!(outcome, RouteOutcome::NoClusters) {
                     self.end_done_entry(false);
@@ -10934,6 +11189,7 @@ mod tests {
             route_skip: HashMap::new(),
             rank_skips: HashMap::new(),
             skip_retired: HashSet::new(),
+            routing_retired: HashMap::new(),
             anchor_cache: HashMap::new(),
             done_logged_counts: None,
             drone_id: 0,
@@ -10975,6 +11231,7 @@ mod tests {
             replacements: HashMap::new(),
             bridge_memo: BridgeMemo::default(),
             replacement_lines: Vec::new(),
+            graph_lines: Vec::new(),
             bridge_searches: 0,
             adoption_lines: Vec::new(),
             route_selections: 0,
@@ -10983,6 +11240,7 @@ mod tests {
             selection_lines: Vec::new(),
             dwell_lines: Vec::new(),
             retirement_lines: Vec::new(),
+            revive_lines: Vec::new(),
             ledger_lines: Vec::new(),
             view_off: false,
             turnstop_off: false,
@@ -16689,6 +16947,15 @@ mod tests {
                 && graph_cycle.contains("observe_edges(&self.grid, self.config.routing_policy(),"),
             "edge creation reads the window, edge admissibility the routing policy"
         );
+        let (t, b, o) = (
+            graph_cycle.find("track_pose(pos, &self.grid, policy)"),
+            graph_cycle.find(".bridge_chain_gap(&self.grid, policy, self.config.routing_policy())"),
+            graph_cycle.find("observe_edges(&self.grid, self.config.routing_policy(),"),
+        );
+        assert!(
+            matches!((t, b, o), (Some(t), Some(b), Some(o)) if t < b && b < o),
+            "the chain bridge: after track_pose, before observe_edges, window legs, routing joins"
+        );
         let stall = body("fn stall_global_route(", "\n    }\n");
         assert!(
             stall.contains("let policy = self.config.routing_policy();")
@@ -18809,6 +19076,7 @@ mod tests {
                 assert!(dist3(g, approach) >= state.config.arrival_radius);
             }
             state.view_off = true;
+            state.graph.set_chain_bridge_off(true);
             let mut routed = 0;
             for _ in 0..SKIP_RETIRE_RANKS {
                 if let RouteOutcome::Route { cluster, path, .. } = state.select_route(pa) {
@@ -18832,6 +19100,543 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn revive_fixture() -> (PlannerState, u64, NodeId, NodeId) {
+        let mut state = make_state(PlannerConfig {
+            gain_threshold: 50,
+            hysteresis_k: 3,
+            cluster_min: 5,
+            ..PlannerConfig::default()
+        });
+        let x = carve_column_cluster(&mut state, 5.4, 2.0, 1.5);
+        for (gx, gy, gz) in
+            (-5..=32).flat_map(|x| (-5..=5).flat_map(move |y| (-5..=5).map(move |z| (x, y, z))))
+        {
+            let w = [gx, gy, gz].map(|g: i32| g as f32 * 0.2 + 0.1);
+            let (ix, iy, iz) = state.grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+            state.grid.set_voxel(ix, iy, iz, FREE);
+        }
+        let policy = state.config.corridor_policy();
+        let a = state.graph.track_pose([0.0, 0.0, 0.0], &state.grid, policy)[0].id;
+        let b = state.graph.track_pose([5.4, 0.0, 0.0], &state.grid, policy)[0].id;
+        assert!(state.graph.is_chain_edge(a, b), "premise: the flown edge");
+        state.view_off = true;
+        state.graph.set_chain_bridge_off(true);
+        (state, x, a, b)
+    }
+
+    fn revive_stub(state: &mut PlannerState, a: NodeId, b: NodeId, s: u8) {
+        use crate::voxel_grid::EVIDENCE_SOLID;
+        let (_, _, dz) = state.grid.dims();
+        for gy in 2..15 {
+            let (ix, iy, _) = state
+                .grid
+                .world_to_grid(2.5, gy as f32 * 0.2 + 0.1, 0.0)
+                .unwrap();
+            for iz in 0..dz {
+                state.grid.set_voxel(ix, iy, iz, s);
+                state.grid.set_evidence(ix, iy, iz, EVIDENCE_SOLID);
+            }
+        }
+        let grids = if s == OCCUPIED {
+            crate::graph::EDGE_SEVER_GRIDS
+        } else {
+            1
+        };
+        for _ in 0..grids {
+            let routing = state.config.routing_policy();
+            state.graph.observe_edges(&state.grid, routing, None, true);
+        }
+        assert_eq!(state.graph.edge_admissible(a, b), s != OCCUPIED);
+    }
+
+    #[test]
+    fn test_revive_a_cluster_retired_behind_a_severed_edge_once_it_routes_again() {
+        let (mut state, x, a, b) = revive_fixture();
+        let pa = [0.0_f32, 0.0, 0.0];
+        revive_stub(&mut state, a, b, OCCUPIED);
+        for k in 1..=SKIP_RETIRE_RANKS {
+            let out = state.select_route(pa);
+            let want = if k == SKIP_RETIRE_RANKS {
+                RouteOutcome::NoClusters
+            } else {
+                RouteOutcome::Unroutable
+            };
+            assert_eq!(out, want, "rank {k}");
+        }
+        let approach = approach_of(&state, x);
+        assert_eq!(
+            state.retirement_lines,
+            [format!(
+                "[AETHER] cluster retired: inadmissible-edge 10 consecutive ranks at ({:.2}, \
+                 {:.2}, {:.2}) — cluster {x} leaves GLOBAL ranking (bounded fate; a DONE with \
+                 retired > 0 is NOT completion evidence)",
+                approach[0], approach[1], approach[2]
+            )]
+        );
+        assert_eq!(
+            state.revive_lines,
+            [format!(
+                "[AETHER] DONE with 1 cluster(s) retired for routing and still unroutable — the \
+                 graph split was not repaired: {x}"
+            )],
+            "still cut off: not revived, the DONE note"
+        );
+        revive_stub(&mut state, a, b, FREE);
+        assert_eq!(
+            state.select_route(pa),
+            RouteOutcome::Unroutable,
+            "DONE deferred"
+        );
+        assert!(!state.skip_retired.contains(&x));
+        assert_eq!(
+            state.revive_lines.last().map(String::as_str),
+            Some(
+                format!(
+                    "[AETHER] cluster revived: {x} at ({:.2}, {:.2}, {:.2}) — retired \
+                     inadmissible-edge, routable again from node {a} before DONE (revival 1 of 3)",
+                    approach[0], approach[1], approach[2]
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            matches!(state.select_route(pa), RouteOutcome::Route { cluster, .. } if cluster == x),
+            "the next ranking serves it"
+        );
+    }
+
+    #[test]
+    fn test_revive_spends_at_most_revive_cap_revivals_then_enters_done() {
+        let (mut state, x, a, b) = revive_fixture();
+        let pa = [0.0_f32, 0.0, 0.0];
+        let note = format!(
+            "[AETHER] DONE with 1 cluster(s) retired for routing and still unroutable — the graph \
+             split was not repaired: {x}"
+        );
+        for round in 1..=REVIVE_CAP + 1 {
+            revive_stub(&mut state, a, b, OCCUPIED);
+            let mut last = RouteOutcome::Unroutable;
+            for _ in 0..SKIP_RETIRE_RANKS {
+                last = state.select_route(pa);
+            }
+            assert_eq!(last, RouteOutcome::NoClusters, "round {round}: retired");
+            assert!(
+                state.skip_retired.contains(&x),
+                "round {round}: not revived"
+            );
+            assert!(state.retirement_lines.last().is_some_and(|l| l
+                .starts_with("[AETHER] cluster retired: inadmissible-edge 10 consecutive ranks")));
+            assert_eq!(state.revive_lines.last(), Some(&note), "round {round}");
+            revive_stub(&mut state, a, b, FREE);
+            state.revive_lines.clear();
+            let out = state.select_route(pa);
+            if round <= REVIVE_CAP {
+                assert_eq!(out, RouteOutcome::Unroutable, "round {round}: revived");
+                assert_eq!(state.revive_lines.len(), 1);
+                assert!(
+                    state.revive_lines[0].ends_with(&format!("(revival {round} of {REVIVE_CAP})"))
+                );
+                assert!(matches!(
+                    state.select_route(pa),
+                    RouteOutcome::Route { cluster, .. } if cluster == x
+                ));
+                state.reselect = Reselect::default();
+            } else {
+                assert_eq!(out, RouteOutcome::NoClusters, "the cap spent: DONE");
+                assert!(state.skip_retired.contains(&x));
+                assert!(state.revive_lines.is_empty(), "{:?}", state.revive_lines);
+            }
+        }
+    }
+
+    fn join_wall_state(connected: bool) -> PlannerState {
+        let mut grid = VoxelGrid::new(70, 70, 20, 0.2);
+        grid.set_origin(0.0, 0.0, 0.0);
+        for x in 0..70 {
+            for y in 0..70 {
+                for z in 0..20 {
+                    let wall = (33..36).contains(&x) && y < 40;
+                    grid.set_voxel(x, y, z, if wall { OCCUPIED } else { FREE });
+                }
+            }
+        }
+        let band = Some((1.0, 3.5));
+        let mut state = make_state_on(
+            PlannerConfig {
+                flight_band: band,
+                gain_band: band,
+                ..PlannerConfig::default()
+            },
+            grid,
+        );
+        let edges: &[(NodeId, NodeId)] = if connected {
+            &[(1, 2), (0, 1)]
+        } else {
+            &[(1, 2)]
+        };
+        state.graph = TopologicalGraph::from_parts(
+            5.0,
+            15.0,
+            band,
+            &[
+                (0, [3.1, 3.1, 2.3]),
+                (1, [10.1, 4.1, 2.3]),
+                (2, [12.1, 8.1, 2.3]),
+            ],
+            edges,
+        );
+        let seen = [6.1, 10.1, 2.3];
+        state.graph.set_attachment_for_test(0, seen, seen);
+        state
+    }
+
+    #[test]
+    fn test_join_split_a_crumb_minted_within_reach_of_the_other_half_joins_it() {
+        let p = [9.1_f32, 10.1, 2.3];
+        for off in [false, true] {
+            let mut state = join_wall_state(false);
+            state.graph.set_chain_bridge_off(off);
+            let pol = state.config.corridor_policy();
+            let (c3, n2) = ([6.1_f32, 10.1, 2.3], [12.1_f32, 8.1, 2.3]);
+            assert!(
+                state.grid.corridor_clear_observed(c3, n2, pol)
+                    && state.grid.corridor_clear_observed(n2, c3, pol),
+                "premise: the leg verified both ways"
+            );
+            state.graph_cycle(p, None, true, 1);
+            let lines = &state.graph_lines;
+            assert_eq!(
+                lines[0],
+                "[AETHER] graph crumb minted: node 3 at (6.10, 10.10, 2.30) joined to node 0 \
+                 (flown path at (9.10, 10.10, 2.30))"
+            );
+            let reach = reachable_from(&state.graph, 3);
+            if off {
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert_eq!(reach, HashSet::from([0, 3]), "parent: the split stays");
+                continue;
+            }
+            assert_eq!(
+                lines[1..],
+                [
+                    "[AETHER] graph split joined: node 3 at (6.10, 10.10, 2.30) to node 2 at \
+                  (12.10, 8.10, 2.30) through 0 planner-placed nodes (6.32 m, legs clear R+1) — \
+                  at a mint"
+                ]
+            );
+            assert!(state.graph.edges(3).iter().any(|e| e.to == 2));
+            assert!(!state.graph.is_chain_edge(3, 2) && state.graph.edge_admissible(3, 2));
+            assert_eq!(reach, HashSet::from([0, 1, 2, 3]));
+        }
+    }
+
+    fn join_split_fixture(
+        y0: i32,
+        nodes: &[(NodeId, [f32; 3])],
+        edges: &[(NodeId, NodeId)],
+    ) -> (PlannerState, u64) {
+        let mut state = make_state(PlannerConfig {
+            gain_threshold: 50,
+            hysteresis_k: 3,
+            cluster_min: 5,
+            ..PlannerConfig::default()
+        });
+        let x = carve_column_cluster(&mut state, 5.4, 2.0, 1.5);
+        for (gx, gy, gz) in
+            (-5..=32).flat_map(|x| (-5..=5).flat_map(move |y| (-5..=5).map(move |z| (x, y, z))))
+        {
+            let w = [gx, gy, gz].map(|g: i32| g as f32 * 0.2 + 0.1);
+            let (ix, iy, iz) = state.grid.world_to_grid(w[0], w[1], w[2]).unwrap();
+            state.grid.set_voxel(ix, iy, iz, FREE);
+        }
+        let (_, _, dz) = state.grid.dims();
+        for gy in y0..15 {
+            let (ix, iy, _) = state
+                .grid
+                .world_to_grid(2.5, gy as f32 * 0.2 + 0.1, 0.0)
+                .unwrap();
+            for iz in 0..dz {
+                state.grid.set_voxel(ix, iy, iz, OCCUPIED);
+            }
+        }
+        state.graph = TopologicalGraph::from_parts(5.0, 15.0, None, nodes, edges);
+        state.view_off = true;
+        (state, x)
+    }
+
+    #[test]
+    fn test_join_split_a_connected_graph_is_left_alone() {
+        let mut state = join_wall_state(true);
+        state.graph_cycle([9.1, 10.1, 2.3], None, true, 1);
+        assert_eq!(state.graph_lines.len(), 1, "{:?}", state.graph_lines);
+        assert!(state.graph_lines[0].starts_with("[AETHER] graph crumb minted: node 3 "));
+        assert_eq!(state.graph.len(), 4);
+        let to: Vec<NodeId> = state.graph.edges(3).iter().map(|e| e.to).collect();
+        assert_eq!(to, [0]);
+
+        let nodes = [(0, [0.0, 0.0, 0.0]), (1, [-0.6, 0.0, 0.0])];
+        let (mut state, x) = join_split_fixture(-5, &nodes, &[(0, 1)]);
+        let pa = [0.0_f32, 0.0, 0.0];
+        let mut last = RouteOutcome::Unroutable;
+        for _ in 0..SKIP_RETIRE_RANKS {
+            last = state.select_route(pa);
+        }
+        assert_eq!(last, RouteOutcome::NoClusters);
+        assert!(state.retirement_lines.last().is_some_and(
+            |l| l.starts_with("[AETHER] cluster retired: shell-blocked 10 consecutive ranks")
+        ));
+        assert!(state.revive_lines.is_empty(), "{:?}", state.revive_lines);
+        assert!(state.graph_lines.is_empty(), "{:?}", state.graph_lines);
+        assert_eq!(state.graph.len(), 2);
+        state.routing_retired.insert(x, (Some("unroutable"), 0));
+        assert_eq!(state.select_route(pa), RouteOutcome::NoClusters);
+        assert_eq!(
+            state.revive_lines,
+            [format!(
+                "[AETHER] DONE with 1 cluster(s) retired for routing and still unroutable: {x}"
+            )]
+        );
+        assert!(state.graph_lines.is_empty(), "{:?}", state.graph_lines);
+        assert_eq!(state.graph.len(), 2);
+    }
+
+    #[test]
+    fn test_join_split_an_existing_edge_is_never_a_join() {
+        let mut state = join_wall_state(true);
+        let routing = state.config.routing_policy();
+        let (p0, p3, pk) = (
+            [3.1_f32, 3.1, 2.3],
+            [1.1_f32, 5.1, 2.3],
+            [4.6_f32, 7.6, 2.3],
+        );
+        state.graph = TopologicalGraph::from_parts(
+            5.0,
+            15.0,
+            Some((1.0, 3.5)),
+            &[
+                (0, p0),
+                (1, [10.1, 4.1, 2.3]),
+                (2, [12.1, 8.1, 2.3]),
+                (3, p3),
+            ],
+            &[(1, 2), (0, 1)],
+        );
+        assert!(state.graph.join_walked(0, 3, &state.grid, routing));
+        state.graph.set_attachment_for_test(0, pk, pk);
+        let (ix, iy, iz) = state.grid.world_to_grid(2.1, 4.1, 2.3).unwrap();
+        state.grid.set_voxel(ix, iy, iz, OCCUPIED);
+        assert!(!state.grid.corridor_clear(p0, p3, routing), "premise");
+        state.graph_cycle(pk, None, true, 1);
+        assert_eq!(
+            state.graph_lines,
+            [
+                "[AETHER] graph edge blocked: 0-3 (unflown edge: the corridor rule blocks it on \
+                 this grid)"
+            ]
+        );
+        assert_eq!(reachable_from(&state.graph, 0), HashSet::from([0, 1, 2]));
+        state.graph_lines.clear();
+        state.grid.set_voxel(ix, iy, iz, FREE);
+        state.graph_cycle([9.1, 10.1, 2.3], None, true, 2);
+        assert_eq!(
+            state.graph_lines,
+            [
+                "[AETHER] graph crumb minted: node 4 at (4.60, 7.60, 2.30) joined to node 0 \
+                 (flown path at (9.10, 10.10, 2.30))",
+                "[AETHER] graph edge re-admitted: 0-3 (unflown edge: the corridor rule clears it)"
+            ]
+        );
+        assert_eq!(state.graph.len(), 5, "only the crumb minted");
+        let to: Vec<NodeId> = state.graph.edges(3).iter().map(|e| e.to).collect();
+        assert_eq!(to, [0], "3's one edge");
+        assert!(state.graph.edge_admissible(0, 3));
+    }
+
+    #[test]
+    fn test_join_split_the_done_gate_joins_before_it_gives_up() {
+        let nodes = [(0, [0.0, 0.0, 0.0]), (1, [5.4, 0.0, 0.0])];
+        let (mut state, x) = join_split_fixture(2, &nodes, &[]);
+        let pa = [0.0_f32, 0.0, 0.0];
+        for k in 1..SKIP_RETIRE_RANKS {
+            assert_eq!(state.select_route(pa), RouteOutcome::Unroutable, "rank {k}");
+        }
+        assert!(state.graph_lines.is_empty());
+        assert_eq!(
+            state.select_route(pa),
+            RouteOutcome::Unroutable,
+            "DONE deferred"
+        );
+        let approach = approach_of(&state, x);
+        assert_eq!(
+            state.retirement_lines,
+            [format!(
+                "[AETHER] cluster retired: shell-blocked 10 consecutive ranks at ({:.2}, {:.2}, \
+                 {:.2}) — cluster {x} leaves GLOBAL ranking (bounded fate; a DONE with retired > 0 \
+                 is NOT completion evidence)",
+                approach[0], approach[1], approach[2]
+            )]
+        );
+        assert_eq!(state.graph_lines.len(), 1, "{:?}", state.graph_lines);
+        let join = &state.graph_lines[0];
+        assert!(
+            join.starts_with(
+                "[AETHER] graph split joined: node 0 at (0.00, 0.00, 0.00) to node 1 at (5.40, \
+                 0.00, 0.00) through "
+            ) && join.ends_with(" — at the DONE gate"),
+            "{join}"
+        );
+        assert!(state.graph.len() > 2, "round the stub");
+        assert!(reachable_from(&state.graph, 0).contains(&1));
+        assert!(!state.skip_retired.contains(&x) && !state.rank_skips.contains_key(&x));
+        assert_eq!(
+            state.revive_lines,
+            [format!(
+                "[AETHER] cluster revived: {x} at ({:.2}, {:.2}, {:.2}) — retired shell-blocked, \
+                 routable again from node 0 before DONE (revival 1 of 3)",
+                approach[0], approach[1], approach[2]
+            )]
+        );
+        assert!(
+            matches!(state.select_route(pa), RouteOutcome::Route { cluster, .. } if cluster == x),
+            "the next ranking serves it"
+        );
+    }
+
+    #[test]
+    fn test_join_split_no_join_possible_enters_done_and_names_the_split() {
+        let nodes = [(0, [0.0, 0.0, 0.0]), (1, [5.4, 0.0, 0.0])];
+        let (mut state, x) = join_split_fixture(-5, &nodes, &[]);
+        let pa = [0.0_f32, 0.0, 0.0];
+        let mut last = RouteOutcome::Unroutable;
+        for _ in 0..SKIP_RETIRE_RANKS {
+            last = state.select_route(pa);
+        }
+        assert_eq!(last, RouteOutcome::NoClusters, "DONE as before");
+        assert!(state.skip_retired.contains(&x));
+        assert!(state.graph_lines.is_empty(), "{:?}", state.graph_lines);
+        assert_eq!(state.graph.len(), 2, "nothing minted");
+        assert_eq!(
+            state.revive_lines,
+            [format!(
+                "[AETHER] DONE with 1 cluster(s) retired for routing and still unroutable — the \
+                 graph split was not repaired: {x}"
+            )]
+        );
+    }
+
+    fn with_creation_edges(
+        gr: &crate::h1_fixtures::FixtureGraph,
+        grid: &VoxelGrid,
+    ) -> Vec<(NodeId, NodeId)> {
+        let mut edges = gr.edges.clone();
+        for (i, a) in gr.nodes.iter().enumerate() {
+            for b in gr.nodes[i + 1..].iter().filter(|b| b.grid == "log:5m") {
+                if dist3(a.pos, b.pos) <= gr.edge_max_length
+                    && grid.line_of_sight(a.pos, b.pos)
+                    && grid.line_of_sight_observed(a.pos, b.pos)
+                    && !edges.contains(&(a.id, b.id))
+                {
+                    edges.push((a.id, b.id));
+                }
+            }
+        }
+        edges
+    }
+
+    #[test]
+    fn test_join_split_p1e_s43b_done_gate_joins_the_south_chain_to_the_hub() {
+        let fx = crate::h1_fixtures::load("p1e_s43b_done_gate");
+        let cut = s38_cut(&fx, "done");
+        let drone = gm_v3(&fx.facts["cuts"]["done"]["drone"]);
+        let gr = fx.graph.as_ref().expect("graph");
+        let nodes: Vec<(NodeId, [f32; 3])> = gr.nodes.iter().map(|n| (n.id, n.pos)).collect();
+        let edges = with_creation_edges(gr, &cut.grid);
+        assert_eq!(edges.len(), gr.edges.len() + 1, "one creation-rule edge");
+        assert!(edges.contains(&(6, 7)));
+        let mut st = make_state_on(s33_h1_config(), cut.grid);
+        st.graph = TopologicalGraph::from_parts(
+            gr.node_spacing,
+            gr.edge_max_length,
+            Some(gr.flight_band),
+            &nodes,
+            &edges,
+        );
+        st.frontiers = cut.store;
+        st.unobs_off = true;
+        let named: Vec<(u64, u64)> = cut
+            .named
+            .iter()
+            .filter_map(|&(id, ap, mk)| s38_match(&st.frontiers, ap, mk).map(|c| (id, c.id)))
+            .collect();
+        assert_eq!(named.len(), 7, "every flight cluster matched: {named:?}");
+        let ids: Vec<u64> = st.frontiers.clusters().iter().map(|c| c.id).collect();
+        st.skip_retired.extend(ids);
+        st.routing_retired = named
+            .iter()
+            .map(|&(_, c)| (c, (Some("shell-blocked"), 0)))
+            .collect();
+        let rank = st.config.rank_policy();
+        assert_eq!(
+            route_start(drone, &st.graph, &st.grid, rank.corridor),
+            Some(15),
+            "the route start: crumb 15"
+        );
+        let mut half: Vec<NodeId> = reachable_from(&st.graph, 15).into_iter().collect();
+        half.sort_unstable();
+        assert_eq!(half, [11, 12, 13, 14, 15], "the SOUTH chain");
+        let p6 = st.graph.position(6).expect("node 6");
+        st.global_bans.push(GlobalBan {
+            tuple: [p6.x, p6.y, p6.z],
+            until: None,
+            block: None,
+        });
+        let keep_out = st.config.corridor_clearance_cells + 1;
+        assert_eq!(keep_out, 3, "the log's '>= 3 cells away'");
+        assert!(st.graph.exempt_from_spacing(6, keep_out));
+        st.replacements.insert(6, vec![9]);
+        assert_eq!(
+            st.select_route(drone),
+            RouteOutcome::Unroutable,
+            "DONE deferred"
+        );
+        assert_eq!(
+            st.graph_lines,
+            [
+                "[AETHER] graph split joined: node 14 at (10.49, -8.15, 2.37) to node 9 at (8.50, \
+              -7.30, 1.90) through 0 planner-placed nodes (2.21 m, legs clear R+1) — at the DONE \
+              gate"
+            ],
+            "crumb 14 joined to node 9 directly, once — never to banned node 6"
+        );
+        assert_eq!(st.graph.len(), 16, "nothing minted");
+        assert_eq!(reachable_from(&st.graph, 15).len(), 16, "one component");
+        let of = |flight: u64| named.iter().find(|n| n.0 == flight).expect("named").1;
+        let mut revived: Vec<u64> = named
+            .iter()
+            .filter(|&&(_, c)| !st.skip_retired.contains(&c))
+            .map(|&(flight, _)| flight)
+            .collect();
+        revived.sort_unstable();
+        assert_eq!(
+            revived,
+            [81, 91, 106, 108, 116],
+            "EAST (81 and 108: one regenerated cluster), WEST, NORTH, the HUB"
+        );
+        assert_eq!(st.revive_lines.len(), 4, "{:?}", st.revive_lines);
+        assert!(
+            st.skip_retired.contains(&of(378)) && st.skip_retired.contains(&of(392)),
+            "SOUTH's two stay retired"
+        );
+        assert!(
+            matches!(
+                st.select_route(drone),
+                RouteOutcome::Route { cluster, ref path, .. }
+                    if cluster == of(81) && path.iter().eq(&[15, 14, 9, 5, 4, 3, 2, 1, 0])
+            ),
+            "the next ranking routes EAST through the join"
+        );
     }
 
     fn s31_two_room_grid() -> VoxelGrid {
@@ -38696,6 +39501,7 @@ mod tests {
         for view in [true, false] {
             let (mut st, x, [a, b, c]) = s38_vp_world(true);
             st.view_off = !view;
+            st.graph.set_chain_bridge_off(true);
             for z in 0..20 {
                 st.grid.set_voxel(22, 55, z, OCCUPIED);
             }
@@ -46373,6 +47179,176 @@ mod tests {
         );
     }
 
+    fn gp_starve_world() -> (PlannerState, u64, u64, [f32; 3]) {
+        let (mut occ, mut unknown, centres) = s38_box_world(&[(10, 10)], 101, false);
+        occ.extend([[200, 0, 0, 200, 54, 19], [200, 65, 0, 200, 129, 19]]);
+        unknown.push([201, 66, 6, 204, 72, 14]);
+        let config = PlannerConfig {
+            flight_band: Some((1.0, 3.5)),
+            gain_band: Some((1.0, 3.5)),
+            node_spacing: 2.0,
+            ..PlannerConfig::default()
+        };
+        let mut st = s32_state(config, s32_world([275, 130, 20], &occ, &unknown));
+        for p in [
+            [37.0_f32, 12.0, 2.1],
+            [34.0, 12.0, 2.1],
+            [31.0, 10.0, 2.1],
+            [23.9, 12.1, 2.1],
+        ] {
+            st.graph
+                .insert_node_if_needed(p, &st.grid)
+                .expect("hub node");
+        }
+        st.liftoff = Liftoff::Lifted;
+        let ids: Vec<(u64, [f32; 3])> = st
+            .frontiers
+            .clusters()
+            .iter()
+            .map(|c| (c.id, c.centroid))
+            .collect();
+        assert_eq!(ids.len(), 2, "fixture: F and P: {ids:?}");
+        let f = ids
+            .iter()
+            .find(|c| dist3(c.1, centres[0]) < 0.5)
+            .expect("fixture: F")
+            .0;
+        let p = ids.iter().find(|c| c.0 != f).expect("fixture: P").0;
+        (st, f, p, [37.0, 12.0, 2.1])
+    }
+
+    #[test]
+    fn test_gridpath_the_first_searching_cluster_is_answered_in_full() {
+        let (st, f, p, drone) = gp_starve_world();
+        let rank = st.config.rank_policy();
+        let reach: HashSet<NodeId> = st.graph.node_ids().collect();
+        let bans = BanView::default();
+        let (fc, pc) = (s38_cluster(&st, f), s38_cluster(&st, p));
+        let rule = |t: GoalTarget<'_>, cache: &mut crate::gridpath::Cache| {
+            choose_goal_cached(t, &st.graph, &st.grid, rank, &reach, &bans, cache)
+                .expect("nodes")
+                .0
+        };
+        let mut d = crate::gridpath::Cache::budgeted(u64::MAX);
+        assert_eq!(
+            rule(GoalTarget::of(&fc).without_viewpoints(), &mut d).goal,
+            None
+        );
+        let budget = crate::gridpath::GRIDPATH_RANK_BUDGET;
+        assert!(d.spent() >= budget, "F's pass D: {} units", d.spent());
+        let mut de = crate::gridpath::Cache::budgeted(u64::MAX);
+        assert_eq!(rule(GoalTarget::of(&fc), &mut de).goal, None);
+        assert!(de.spent() > d.spent(), "F's pass E searched");
+        eprintln!(
+            "GP-B3: F's pass D {} units, with pass E {} (budget {budget})",
+            d.spent(),
+            de.spent()
+        );
+        let pc_choice = rule(GoalTarget::of(&pc), &mut crate::gridpath::Cache::default());
+        assert!(
+            pc_choice.goal.is_some() && pc_choice.via.is_some(),
+            "P: {pc_choice:?}"
+        );
+        let none: HashSet<u64> = HashSet::new();
+        let table = build_anchor_table(
+            drone,
+            &st.frontiers,
+            &st.graph,
+            &st.grid,
+            st.config.max_cluster_visits,
+            &none,
+            &none,
+            rank,
+            &bans,
+            &[f, p],
+            &HashSet::new(),
+        );
+        let (mut shell, mut scored, mut unrouted) = (Vec::new(), Vec::new(), Vec::new());
+        let _ = rank_clusters(
+            &table,
+            &st.frontiers,
+            &st.graph,
+            &st.grid,
+            rank.corridor,
+            &bans,
+            st.config.max_cluster_visits,
+            &none,
+            &none,
+            &mut shell,
+            &mut scored,
+            &mut unrouted,
+        );
+        assert!(
+            !table.deferred.contains(&f) && shell.contains(&f),
+            "F answered in full (shell-blocked), never deferred: deferred {:?}, shell-blocked {shell:?}",
+            table.deferred
+        );
+        assert_eq!(table.deferred, vec![p], "the budget applies after F");
+    }
+
+    #[test]
+    fn test_gridpath_a_deferred_list_is_worked_through_in_turn() {
+        let (mut st, f, p, drone) = gp_starve_world();
+        st.grid_deferred = vec![f, p];
+        let mut answered = 0;
+        let rank = |st: &mut PlannerState, k: usize, answered: &mut u32| {
+            st.last_now = r5c6_ns(1.0 + k as f64);
+            let before = st.rank_skips.get(&f).copied().unwrap_or(0);
+            let out = st.select_route(drone);
+            let deferred = st.grid_deferred.contains(&f);
+            let retired = st.skip_retired.contains(&f);
+            let after = st.rank_skips.get(&f).copied().unwrap_or(0);
+            if !deferred && !retired {
+                assert_eq!(after, before + 1, "rank {k}: F answered — one counted skip");
+            } else if deferred {
+                assert_eq!(after, before, "rank {k}: F deferred — neutral");
+            }
+            *answered += u32::from(!deferred);
+            out
+        };
+        let n = 2;
+        let mut chosen = None;
+        for k in 0..n {
+            if let RouteOutcome::Route { cluster, .. } = rank(&mut st, k, &mut answered) {
+                assert_eq!(cluster, p, "only P routes");
+                chosen = Some(k);
+                break;
+            }
+        }
+        assert!(
+            chosen.is_some(),
+            "P chosen within {n} rankings — deferred {:?}, F's skips {:?}",
+            st.grid_deferred,
+            st.rank_skips.get(&f)
+        );
+        for _ in 0..st.config.max_cluster_visits {
+            assert!(st.frontiers.record_arrival(p));
+        }
+        let mut last = RouteOutcome::Unroutable;
+        for k in n..n + 2 * SKIP_RETIRE_RANKS as usize {
+            last = rank(&mut st, k, &mut answered);
+            if st.skip_retired.contains(&f) {
+                break;
+            }
+        }
+        assert!(
+            st.skip_retired.contains(&f),
+            "F retired: {:?}",
+            st.rank_skips
+        );
+        assert_eq!(
+            answered, SKIP_RETIRE_RANKS,
+            "after SKIP_RETIRE_RANKS answered rankings"
+        );
+        let line = st.retirement_lines.last().expect("the retirement line");
+        assert!(
+            line.contains(&format!("{SKIP_RETIRE_RANKS} consecutive ranks"))
+                && line.contains(&format!("cluster {f} leaves")),
+            "{line}"
+        );
+        assert_eq!(last, RouteOutcome::NoClusters, "nothing live is left");
+    }
+
     fn gp_cylinder(cx: f64, cy: f64) -> (f64, f64, f64) {
         let c = unobs_solids()
             .cylinders
@@ -52134,5 +53110,421 @@ mod tests {
             "DONE leaves 2 retired cluster(s), ids {}, {} — the last verdict of each: {} observable (",
             ids[0], ids[1], ids[0]
         )));
+    }
+
+    fn cb_replay(
+        bridge: bool,
+        mut at: impl FnMut(u32, &PlannerState),
+    ) -> (Vec<(u32, Vec<String>)>, Vec<crate::swarm::GraphNodeMessage>) {
+        let mut ms = None;
+        cb_replay_with(bridge, &mut at, &mut ms)
+    }
+
+    fn cb_replay_timed(ms: &mut Option<f64>) {
+        cb_replay_with(true, &mut |_, _| {}, ms);
+    }
+
+    fn cb_replay_with(
+        bridge: bool,
+        at: &mut dyn FnMut(u32, &PlannerState),
+        ms: &mut Option<f64>,
+    ) -> (Vec<(u32, Vec<String>)>, Vec<crate::swarm::GraphNodeMessage>) {
+        use crate::h1_fixtures::{load, EvidencePolicy, H1_BAND};
+        let fx = load("h2d_r2_chain");
+        let gr = fx.graph.as_ref().expect("graph");
+        let nodes: Vec<(NodeId, [f32; 3])> = gr.nodes.iter().map(|n| (n.id, n.pos)).collect();
+        let first = fx
+            .grid(&format!("L{}", fx.cycles[0].line))
+            .to_voxel_grid_with(
+                fx.window_dims,
+                fx.resolution,
+                EvidencePolicy::AllSolid,
+                None,
+            );
+        let edges = with_creation_edges(gr, &first);
+        let mut graph = TopologicalGraph::from_parts(
+            gr.node_spacing,
+            gr.edge_max_length,
+            Some(H1_BAND),
+            &nodes,
+            &edges,
+        );
+        let f3 = |v: &serde_json::Value| -> [f32; 3] {
+            let a = v.as_array().expect("xyz");
+            [0, 1, 2].map(|k| a[k].as_f64().expect("f64") as f32)
+        };
+        let att = &fx.facts["attach"];
+        graph.set_attachment_for_test(
+            att["node"].as_u64().expect("node") as NodeId,
+            f3(&att["last_visible"]),
+            f3(&att["last_clear"]),
+        );
+        graph.set_chain_bridge_off(!bridge);
+        let mut state = make_state(PlannerConfig {
+            flight_band: Some(H1_BAND),
+            gain_band: Some(H1_BAND),
+            ..PlannerConfig::default()
+        });
+        state.graph = graph;
+        state.swarm = Some(SwarmState::new_for_test(1));
+        let mut out = Vec::new();
+        for (k, c) in fx.cycles.iter().enumerate() {
+            let g = fx.grid(&format!("L{}", c.line));
+            state.grid = g.to_voxel_grid_with(
+                fx.window_dims,
+                fx.resolution,
+                EvidencePolicy::AllSolid,
+                None,
+            );
+            state.graph_lines.clear();
+            let t0 = std::time::Instant::now();
+            state.graph_cycle(c.pos, None, true, 1_000_000_000 * (k as u64 + 1));
+            if c.line == 3969 {
+                *ms = Some(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            out.push((c.line, std::mem::take(&mut state.graph_lines)));
+            at(c.line, &state);
+        }
+        let published = state
+            .swarm
+            .as_ref()
+            .expect("swarm")
+            .published_graph_nodes_for_test();
+        (out, published)
+    }
+
+    #[test]
+    fn test_chain_bridge_h2d_r2_chain_red_on_parent() {
+        use crate::h1_fixtures::{load, EvidencePolicy};
+        let fx = load("h2d_r2_chain");
+        let mut logged: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+        for g in fx.facts["graph_lines"].as_array().expect("graph lines") {
+            logged
+                .entry(g["plan_line"].as_u64().expect("plan line") as u32)
+                .or_default()
+                .push(g["text"].as_str().expect("text").to_string());
+        }
+        let l3969 = fx.grid("L3969").to_voxel_grid_with(
+            fx.window_dims,
+            fx.resolution,
+            EvidencePolicy::AllSolid,
+            None,
+        );
+        let mut at3969 = None;
+        let mut at4047 = None;
+        let (parent, _) = cb_replay(false, |line, st| {
+            if line == 3969 {
+                at3969 = Some(reachable_from(&st.graph, 35));
+            }
+            if line == 4047 {
+                assert_eq!(st.graph.attached_node(), Some(36));
+                at4047 = Some(reachable_from(&st.graph, 36));
+            }
+        });
+        for (line, printed) in &parent {
+            assert_eq!(
+                printed,
+                logged.get(line).unwrap_or(&Vec::new()),
+                "parent L{line}: the flight's graph lines"
+            );
+        }
+        assert_eq!(logged.values().map(Vec::len).sum::<usize>(), 11);
+        assert_eq!(at3969, Some(HashSet::from([35])), "parent: 35 alone");
+        assert_eq!(at4047, Some(HashSet::from([35, 36])), "parent: the split");
+        let mut at3969 = None;
+        let mut at4047 = None;
+        let (child, published) = cb_replay(true, |line, st| {
+            if line == 3969 {
+                let g = &st.graph;
+                assert!(g.is_chain_bridge(36) && g.len() == 37);
+                for (a, b) in [(34, 36), (36, 35)] {
+                    let (p, q) = (s32_pos(st, a), s32_pos(st, b));
+                    let pol = st.config.corridor_policy();
+                    assert!(
+                        l3969.corridor_clear_observed(p, q, pol)
+                            && l3969.corridor_clear_observed(q, p, pol),
+                        "{a}-{b}: the crumb-join predicate on the L3969 grid"
+                    );
+                    assert!(!g.is_chain_edge(a, b) && g.edge_admissible(a, b));
+                }
+                let w = s32_pos(st, 36);
+                let cw = crate::h1_fixtures::cell_of(w, 0.2);
+                assert_eq!(l3969.get_voxel_world(cw), Some(FREE));
+                assert!((1.0..=3.5).contains(&w[2]));
+                assert!(!l3969.occupied_within(cw, 2, CorridorReach::Window));
+                at3969 = Some(reachable_from(g, 35));
+            }
+            if line == 4047 {
+                assert_eq!(st.graph.attached_node(), Some(37));
+                let p = s32_pos(st, 37);
+                assert!((p[0] - 10.13).abs() < 1e-3 && (p[1] + 13.45).abs() < 1e-3);
+                at4047 = Some(reachable_from(&st.graph, 37));
+            }
+        });
+        let bridged =
+            "[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of \
+             sight of the flown path's attachment node 34 at (3.54, -9.43, 1.67) — joined to it \
+             through 1 planner-placed node 36 at (4.10, -9.50, 1.70) (5.50 m, legs clear R+1)";
+        for ((line, printed), (pline, pprinted)) in child.iter().zip(&parent) {
+            assert_eq!(line, pline);
+            let mut want = pprinted.clone();
+            if *line == 3969 {
+                want.insert(1, bridged.to_string());
+            }
+            for w in &mut want {
+                *w = w.replace("blocked: 31-36 ", "blocked: 31-37 ");
+            }
+            assert_eq!(printed, &want, "child L{line}");
+        }
+        let at3969 = at3969.expect("L3969");
+        assert!(at3969.contains(&34) && at3969.contains(&18), "{at3969:?}");
+        assert!(
+            at4047.expect("L4047").contains(&18),
+            "the flight's node 36 reaches the HUB"
+        );
+        let mut ids: Vec<u32> = published.iter().map(|m| m.peer_node_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [31, 32, 33, 34, 35, 37], "never the bridge node");
+    }
+
+    #[test]
+    fn test_chain_bridge_tokens_are_the_texts_program_gates_reads() {
+        use crate::graph::{ChainBridge, ChainGap};
+        let g = TopologicalGraph::from_parts(
+            5.0,
+            15.0,
+            None,
+            &[
+                (34, [3.54, -9.43, 1.67]),
+                (35, [5.08, -14.34, 1.61]),
+                (36, [4.10, -9.50, 1.70]),
+                (37, [4.90, -12.10, 1.70]),
+            ],
+            &[],
+        );
+        let gap = ChainGap {
+            node: 35,
+            attached: 34,
+        };
+        assert_eq!(
+            format_chain_line(
+                &ChainBridge::Bridged {
+                    gap,
+                    nodes: vec![36],
+                    margin: true,
+                    metres: 5.504,
+                },
+                &g
+            ),
+            "[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of sight \
+             of the flown path's attachment node 34 at (3.54, -9.43, 1.67) — joined to it through 1 \
+             planner-placed node 36 at (4.10, -9.50, 1.70) (5.50 m, legs clear R+1)"
+        );
+        assert_eq!(
+            format_chain_line(
+                &ChainBridge::Bridged {
+                    gap,
+                    nodes: vec![36, 37],
+                    margin: false,
+                    metres: 6.25,
+                },
+                &g
+            ),
+            "[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of sight \
+             of the flown path's attachment node 34 at (3.54, -9.43, 1.67) — joined to it through 2 \
+             planner-placed nodes 36 at (4.10, -9.50, 1.70) → 37 at (4.90, -12.10, 1.70) (6.25 m, \
+             legs clear R only)"
+        );
+        assert_eq!(
+            format_chain_line(&ChainBridge::Broken { gap }, &g),
+            "[AETHER] graph chain broken: node 35 at (5.08, -14.34, 1.61) was minted out of sight \
+             of the flown path's attachment node 34 at (3.54, -9.43, 1.67) — no bridge on this grid \
+             (observed FREE, corridor-clear, in band, within 12 m, at most 3 legs, each clear both \
+             ways through observed FREE): the flown chain is split here"
+        );
+    }
+
+    #[test]
+    fn test_chain_bridge_graph_cycle_prints_one_line_per_gap_and_publishes_no_bridge_node() {
+        for sealed in [false, true] {
+            let mut grid = VoxelGrid::new(70, 70, 20, 0.2);
+            grid.set_origin(0.0, 0.0, 0.0);
+            for x in 0..70 {
+                for y in 0..70 {
+                    for z in 0..20 {
+                        let wall = (34..=36).contains(&y) && (sealed || !(3..=18).contains(&x));
+                        grid.set_voxel(x, y, z, if wall { OCCUPIED } else { FREE });
+                    }
+                }
+            }
+            let mut state = make_state_on(
+                PlannerConfig {
+                    flight_band: Some((1.0, 3.5)),
+                    gain_band: Some((1.0, 3.5)),
+                    ..PlannerConfig::default()
+                },
+                grid,
+            );
+            state.swarm = Some(SwarmState::new_for_test(7));
+            let (a, n) = ([2.1_f32, 3.1, 2.3], [12.1_f32, 11.1, 2.3]);
+            state.graph_cycle(a, None, true, 1);
+            assert!(state.graph_lines.is_empty());
+            state.graph_cycle(n, None, true, 2);
+            let chain: Vec<&String> = state
+                .graph_lines
+                .iter()
+                .filter(|l| l.starts_with("[AETHER] graph chain "))
+                .collect();
+            assert_eq!(chain.len(), 1, "sealed {sealed}: {:?}", state.graph_lines);
+            let kind = if sealed { "broken" } else { "bridged" };
+            assert!(
+                chain[0].starts_with(&format!(
+                    "[AETHER] graph chain {kind}: node 1 at (12.10, 11.10, 2.30) was minted out of \
+                     sight of the flown path's attachment node 0 at (2.10, 3.10, 2.30) — "
+                )),
+                "{}",
+                chain[0]
+            );
+            assert_eq!(state.graph.len() > 2, !sealed);
+            let ids: Vec<u32> = state
+                .swarm
+                .as_ref()
+                .expect("swarm")
+                .published_graph_nodes_for_test()
+                .iter()
+                .map(|m| m.peer_node_id)
+                .collect();
+            assert_eq!(ids, [0, 1], "sealed {sealed}: the flown nodes only");
+            state.graph_lines.clear();
+            state.graph_cycle([n[0], n[1] + 0.2, n[2]], None, true, 3);
+            assert!(
+                state.graph_lines.iter().all(|l| !l.contains("graph chain")),
+                "{:?}",
+                state.graph_lines
+            );
+        }
+    }
+
+    #[test]
+    fn test_sever_bridge_graph_cycle_bridges_round_a_pillar_or_reports_the_split() {
+        use crate::voxel_grid::EVIDENCE_SOLID;
+        for wall in [false, true] {
+            let mut grid = VoxelGrid::new(70, 70, 20, 0.2);
+            grid.set_origin(0.0, 0.0, 0.0);
+            for x in 0..70 {
+                for y in 0..70 {
+                    for z in 0..20 {
+                        grid.set_voxel(x, y, z, FREE);
+                    }
+                }
+            }
+            let mut state = make_state_on(
+                PlannerConfig {
+                    flight_band: Some((1.0, 3.5)),
+                    gain_band: Some((1.0, 3.5)),
+                    ..PlannerConfig::default()
+                },
+                grid,
+            );
+            state.swarm = Some(SwarmState::new_for_test(7));
+            let (a, n) = ([2.1_f32, 7.1, 2.3], [10.1_f32, 7.1, 2.3]);
+            state.graph_cycle(a, None, true, 1);
+            state.graph_cycle(n, None, true, 2);
+            assert!(state.graph.is_chain_edge(0, 1), "premise: the flown edge");
+            for x in 29..=33 {
+                for y in (0..70).filter(|y| wall || (31..=39).contains(y)) {
+                    for z in 0..20 {
+                        state.grid.set_voxel(x, y, z, OCCUPIED);
+                        state.grid.set_evidence(x, y, z, EVIDENCE_SOLID);
+                    }
+                }
+            }
+            state.graph_lines.clear();
+            for k in 0..crate::graph::EDGE_SEVER_GRIDS {
+                state.graph_cycle(n, None, true, 3 + u64::from(k));
+            }
+            let lines = &state.graph_lines;
+            assert_eq!(lines.len(), 2, "wall {wall}: {lines:?}");
+            assert_eq!(
+                lines[0],
+                "[AETHER] graph edge severed: 0-1 (flown edge: evidenced OCCUPIED on 10 consecutive \
+                 grids)"
+            );
+            assert!(!state.graph.edge_admissible(0, 1));
+            let reach = reachable_from(&state.graph, 1);
+            if wall {
+                assert_eq!(
+                    lines[1],
+                    "[AETHER] graph edge unbridged: 0-1 (severed flown edge) — no bridge on this \
+                     grid (observed FREE, corridor-clear, in band, within 12 m, at most 3 legs, each \
+                     clear both ways through observed FREE): the graph splits here unless another \
+                     path joins its ends"
+                );
+                assert_eq!(state.graph.len(), 2);
+                assert_eq!(reach, HashSet::from([1]));
+            } else {
+                assert!(
+                    lines[1].starts_with(
+                        "[AETHER] graph edge bridged: 0-1 (severed flown edge) — joined through "
+                    ) && lines[1].contains(" planner-placed node")
+                        && (lines[1].ends_with(" m, legs clear R+1)")
+                            || lines[1].ends_with(" m, legs clear R only)")),
+                    "{}",
+                    lines[1]
+                );
+                assert!(state.graph.len() > 2);
+                assert!(reach.contains(&0), "{reach:?}");
+            }
+            let ids: Vec<u32> = state
+                .swarm
+                .as_ref()
+                .expect("swarm")
+                .published_graph_nodes_for_test()
+                .iter()
+                .map(|m| m.peer_node_id)
+                .collect();
+            assert_eq!(ids, [0, 1], "wall {wall}: the flown nodes only");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_chain_bridge_release_cost_of_the_gap_cycle() {
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let mut ms = None;
+            cb_replay_timed(&mut ms);
+            best = best.min(ms.expect("timed"));
+        }
+        eprintln!("CB-4: the L3969 graph_cycle (bridge included) best of 5: {best:.3} ms");
+        assert!(best < 5.0, "{best:.3} ms");
+        let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
+        grid.set_origin(-10.0, -10.0, -2.0);
+        for x in 0..100 {
+            for y in 0..100 {
+                for z in 0..50 {
+                    let shell = (12..15).contains(&x.max(y));
+                    grid.set_voxel(x, y, z, if shell { OCCUPIED } else { FREE });
+                }
+            }
+        }
+        let policy = CorridorPolicy::dilated(2, 2.0);
+        let (a, n) = ([-9.1_f32, -9.1, 2.3], [1.1_f32, 1.1, 2.3]);
+        let mut worst = f64::INFINITY;
+        for _ in 0..5 {
+            let mut g = TopologicalGraph::new(5.0, 15.0, Some((1.0, 3.5)));
+            g.track_pose(a, &grid, policy);
+            g.track_pose(n, &grid, policy);
+            assert!(g.chain_gap().is_some(), "premise: the gap");
+            let t0 = std::time::Instant::now();
+            let out = g.bridge_chain_gap(&grid, policy, policy.remembered());
+            worst = worst.min(t0.elapsed().as_secs_f64() * 1e3);
+            assert!(
+                matches!(out, Some(crate::graph::ChainBridge::Broken { .. })),
+                "{out:?}"
+            );
+        }
+        eprintln!("CB-4: a broken gap on a full open window, best of 5: {worst:.3} ms");
+        assert!(worst < 5.0, "{worst:.3} ms");
     }
 }

@@ -10,7 +10,7 @@ from aether_harness.verdict import world
 from synth import PXH_CLEAN, T0, WORLD_SDF, TrackBuilder, coverage_json, done_flight_lines, flight_log, solids, tour, write_truth_log
 
 
-def _pass_shaped_run(tmp_path, pct=95.0, rooms=("WEST", "NORTH", "EAST", "SOUTH"), pxh=PXH_CLEAN, alt_band_lines=True, done=True, truth=None):
+def _pass_shaped_run(tmp_path, pct=95.0, rooms=("WEST", "NORTH", "EAST", "SOUTH"), pxh=PXH_CLEAN, alt_band_lines=True, done=True, truth=None, give_ups=0):
     tk = truth or tour(rooms).build()
     if truth is None:
         b = tour(rooms)
@@ -20,7 +20,7 @@ def _pass_shaped_run(tmp_path, pct=95.0, rooms=("WEST", "NORTH", "EAST", "SOUTH"
     write_truth_log(str(truth_path), tk)
     t0 = T0 + 1.0
     t_done = float(tk.t[-1]) - 68.0
-    lines = done_flight_lines(t0, t_done=t_done, hold_s=65.0, pos=(2.5, 0.0, 2.0)) if done else flight_log(
+    lines = done_flight_lines(t0, t_done=t_done, hold_s=65.0, pos=(2.5, 0.0, 2.0), retired=give_ups) if done else flight_log(
         t0, [(t0 + 10 + 0.4 * i, "Local", (2.5, 0.0, 2.0), (4.0, 1.0, 2.0)) for i in range(int((tk.t[-1] - t0 - 10) / 0.4))])
     if not alt_band_lines:
         lines = [ln for ln in lines if "ALT BAND ENU" not in ln]
@@ -42,6 +42,18 @@ def test_V1_all_criteria_pass(tmp_path):
     assert v["criteria_summary"] == {"A": "PASS", "B": "PASS", "C": "PASS", "D": "PASS", "passed_count": 4}
     jp, mp = write_verdict(v, str(tmp_path))
     assert os.path.exists(jp) and "Verdict: PASS" in open(mp).read()
+
+
+def test_V1b_done_with_give_ups_passes_and_reports_the_count(tmp_path):
+    v = compute_verdict(_pass_shaped_run(tmp_path, give_ups=3))
+    assert v["void_reasons"] == [] and v["fail_reasons"] == [], (v["void_reasons"], v["fail_reasons"])
+    assert v["verdict"] == "PASS" and v["exit_code"] == 0
+    assert v["criteria_summary"] == {"A": "PASS", "B": "PASS", "C": "PASS", "D": "PASS", "passed_count": 4}
+    gu = next(r for r in v["rows"] if r["id"] == "A.give_ups")
+    assert gu["value"] == 3 and gu["status"] == "INFO"
+    _, mp = write_verdict(v, str(tmp_path))
+    md = open(mp).read()
+    assert "Verdict: PASS" in md and "| A.give_ups | Give-ups at DONE (clusters retired at the last DONE entry) | 3 |" in md
 
 
 def test_V2_single_criterion_fail_is_fail_with_full_table(tmp_path):

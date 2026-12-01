@@ -2136,6 +2136,80 @@ def build_h2c_r2_skin1045(run):
              1045, 6330, 6390, verdict_required=False)
 
 
+CB_GRAPH_LINE_RE = re.compile(r"\[AETHER\] graph ")
+
+
+def build_h2d_r2_chain(run):
+    lo_line, hi_line = 3780, 4047
+    lines = sorted(p.line for p in run.a.plans if lo_line <= p.line <= hi_line and p.line in run.plan_target)
+    assert all(run.cycle_grid_after(ln)[1] for ln in lines), "each grid is its cycle's post-insert state"
+    prev_line = max(p.line for p in run.a.plans if p.line < lines[0] and p.line in run.plan_target)
+    ks = [run.cycle_grid_after(ln)[0] for ln in lines]
+    ovs = [run.grid(k)[1] for k in ks]
+    lo = [min(o[0] for o in ovs), min(o[1] for o in ovs), VW_ROI_Z[0]]
+    hi = [max(o[0] for o in ovs) + DIMS[0] - 1, max(o[1] for o in ovs) + DIMS[1] - 1, VW_ROI_Z[1]]
+    fx = base_fixture(run, "h2d_r2_chain",
+                      f"CHAIN-BRIDGE, H2 #4 run 2 ({run.rid}): the S3-1 flown chain's break inside SOUTH -- node 31 minted at L3785 with "
+                      "its attachment 18 (HUB) visible (the flown edge 18-31), crumbs 32 (L3823) / 33 (L3833) / 34 (L3922), the waits on "
+                      "33 (L3839, 9 cycles) and on 34 (L3927, 10 cycles; crumb 34 minted already out of the drone's sight round "
+                      "obstacle_18's north-east corner), node 35 minted DURING that wait out of 34's sight (L3969: '34-35 blocked' at "
+                      "once, the silent chain break) and node 36 (L4047: '31-36 blocked') -- every Plan cycle L3780-L4047 as its "
+                      "published window (one ROI: the cut's windows' union, z 0-4.6 m; delta-encoded) with the graph nodes 0-30 "
+                      "replayed from the log, their crumb joins, the attachment at the cut's start and every planner 'graph' line "
+                      "the cut's cycles printed.")
+    prev = None
+    windows = {}
+    for ln, k in zip(lines, ks):
+        e, states = grid_entry(run, f"L{ln}", k, roi=(lo, hi), base=prev)
+        fx["grids"].append(e)
+        prev = states
+        windows[f"L{ln}"] = e["origin_voxel"]
+    nodes = vw_graph_nodes(run, lo_line)
+    assert [n["id"] for n in nodes] == list(range(len(nodes))), "ids 0..n-1"
+    fx["graph"] = {"node_spacing": NODE_SPACING, "edge_max_length": EDGE_MAX, "flight_band": list(BAND),
+                   "nodes": [{k: n[k] for k in ("id", "pos", "line", "t_rel", "grid")} for n in nodes],
+                   "edges": [[n["joined"], n["id"]] for n in nodes if n["joined"] is not None]}
+    later = [n for n in vw_graph_nodes(run, hi_line + 1) if n["id"] >= len(nodes)]
+    plan_set = set(lines)
+    glines = []
+    for i in range(prev_line, hi_line):
+        ln = run.lines[i]
+        if CB_GRAPH_LINE_RE.search(ln):
+            plan = next(p for p in lines if p > i + 1)
+            assert plan in plan_set
+            glines.append({"line": i + 1, "plan_line": plan, "text": "[AETHER] " + ln.split("[AETHER] ", 1)[1]})
+    start = plan_at(run, prev_line)
+    lift = lambda ln: round(run.stamps[ln - 1] - run.lift, 2)  # noqa: E731
+    fx["cycles"] = run.cycles(lo_line, hi_line, with_odom=False)
+    fx["facts"] = {
+        "lines": lines, "start_line": prev_line,
+        "attach": {"node": 18, "last_visible": list(start.pos), "last_clear": list(start.pos), "line": prev_line,
+                   "basis": "the H2 #4 read's track_pose replay (stage3f/h2_read/graph_replay_r2.out, from crumb 30 at "
+                            "L3454): re-attached to node 18 at L3698, then 18 visible and clear from every Plan pose "
+                            "L3703-L3780"},
+        "nodes_after": [{k: n[k] for k in ("id", "pos", "line", "grid")} for n in later],
+        "graph_lines": glines,
+        "gap": {"node": 35, "attached": 34, "plan_line": 3969, "lift_rel": lift(3969)},
+        "bridge_probe": {"grid_line": 3969, "one_waypoint_bridges": 224, "example": [4.2, -10.3, 1.6],
+                         "basis": "the H2 #4 read's bridge_probe.py (stage3f/h2_read): cell-centre waypoints FREE, in "
+                                  "band, no non-FREE within Chebyshev 2, >= 1 m from both nodes, each leg the crumb-join "
+                                  "predicate both ways (the pilot's rule, every cell it reads observed FREE)"},
+        "windows": windows, "roi_cells": {"lo": lo, "hi": hi}}
+    print(f"  h2d_r2_chain: {len(lines)} cycles L{lines[0]}-L{lines[-1]}; nodes 0-{len(nodes) - 1} + later "
+          f"{[(n['id'], n['line']) for n in later]}; {len(glines)} graph lines; ROI {lo}..{hi}")
+    finish(fx, os.path.join(HERE, "h2d_r2_chain.json"))
+
+
+def build_p1e_s43b_done_gate(run):
+    vw_build(run, "p1e_s43b_done_gate",
+             f"JOIN-SPLIT, {run.rid}: the composite last-known map (window + world memory) at the DONE entry "
+             "(L4586, 310 s after liftoff, 35 %: live = retired = 7, every one retired shell-blocked from crumb 15 "
+             "of the SOUTH chain 11-15, split from the hub's component at node 11 (L3807) -- 378, 392 in SOUTH, "
+             "81 and 108 in EAST, 91 in WEST, 106 in NORTH, 116 in the HUB); the graph replayed from the log.",
+             VW_WORLD_M,
+             [("done", vw_plan_after(run, 4586), [378, 392, 81, 91, 106, 108, 116])])
+
+
 H1_BUILDERS = {"r1_graph": ("h1_df922c9_1", build_r1_graph), "r1_r003": ("h1_df922c9_1", build_r1_r003),
                "r1_hub_east_seq": ("h1_df922c9_1", build_r1_hub_east_seq), "r2_n0_track": ("h1_df922c9_2", build_r2_n0_track),
                "r2_flips": ("h1_df922c9_2", build_r2_flips), "r2_retired": ("h1_df922c9_2", build_r2_retired),
@@ -2176,7 +2250,9 @@ H1_BUILDERS = {"r1_graph": ("h1_df922c9_1", build_r1_graph), "r1_r003": ("h1_df9
                "h2d_r1_skin": ("h2_7be5ed2_1", build_h2d_r1_skin),
                "h2d_r1_skin986": ("h2_7be5ed2_1", build_h2d_r1_skin986),
                "h2c_r2_skin1044": ("h2_e248c18_2", build_h2c_r2_skin1044),
-               "h2c_r2_skin1045": ("h2_e248c18_2", build_h2c_r2_skin1045)}
+               "h2c_r2_skin1045": ("h2_e248c18_2", build_h2c_r2_skin1045),
+               "h2d_r2_chain": ("h2_7be5ed2_2", build_h2d_r2_chain),
+               "p1e_s43b_done_gate": ("p1e_e493001_s43b", build_p1e_s43b_done_gate)}
 
 
 def main(names=None):

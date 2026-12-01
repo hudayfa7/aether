@@ -1940,7 +1940,7 @@ def test_heading_node_wiring_source_pins():
     assert isinstance(caps_iter, ast.Tuple)
     assert [
         e.id if isinstance(e, ast.Name) else None for e in caps_iter.elts
-    ] == ["v_allow", "v_heading"]
+    ] == ["v_allow", "v_heading", "v_prox"]
     heading_writes = [
         n for n in ast.walk(tick)
         if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr))
@@ -2139,9 +2139,11 @@ def test_heading_node_tick_in_the_loop_is_the_fold():
             pilot_node, start, target, wall, 240, yaw0=0.0, appear_tick=60
         )
         fold = _heading_fold(start, target, wall, 240, yaw0=0.0, appear_tick=60)
-        assert _max_divergence(node, fold["ticks"]) <= 1e-5
+        first_hold = fold["invals"][0]["tick"]
+        assert first_hold == 60
+        assert _max_divergence(node[:first_hold], fold["ticks"][:first_hold]) <= 1e-5
         node_clear = min(_clearance(r["pos"], wall) for r in node[60:])
-        assert abs(node_clear - fold["min_clear"]) <= 1e-5
+        assert node_clear > fold["min_clear"] + 0.1
         assert node_clear > BRAKE_STANDOFF_M
 
         start, target = (0.1, 0.1, 2.05), (-3.9, 0.1, 2.05)

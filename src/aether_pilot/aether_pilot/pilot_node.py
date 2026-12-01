@@ -69,6 +69,8 @@ from aether_pilot.latch import (
 from aether_pilot.qos import px4_qos
 from aether_pilot.safety import (
     BRAKE_PROBE_CAP_M,
+    BRAKE_SHED_TIMEOUT_S,
+    BRAKE_V_FLOOR_M_S,
     GOV_LOOKAHEAD_M,
     HEADING_GATE_FLOOR_DEG,
     HEADING_GATE_FULL_DEG,
@@ -87,6 +89,7 @@ from aether_pilot.safety import (
     is_held_target_valid,
     is_path_safe,
     is_target_safe,
+    proximity_speed_limit,
     should_log_accept,
     travel_heading_error,
     validate_corridor_params,
@@ -113,6 +116,7 @@ from aether_pilot.state import (
 
 STREAM_HZ = 20.0
 OFFBOARD_ARM_DELAY_S = 2.0
+LEAD_TIME_S = 1.05
 
 
 class AetherPilot(Node):
@@ -236,6 +240,7 @@ class AetherPilot(Node):
         self.last_voxel_grid_time = 0.0
         self.last_safe_target_pos = (0.0, 0.0, 0.0)
         self.last_safe_target_yaw = 0.0
+        self.shed_until_sec = None
         self.last_warn_time = 0.0
         self.last_grid_reject_warn_time = 0.0
 
@@ -515,6 +520,14 @@ class AetherPilot(Node):
         actual_ok = True
         probe_end_enu = None
         probe_end_actual_enu = None
+        if self.shed_until_sec is not None:
+            speed = self._measured_speed()
+            if (
+                speed is None
+                or speed <= BRAKE_V_FLOOR_M_S
+                or now_sec >= self.shed_until_sec
+            ):
+                self.shed_until_sec = None
         revet_cells = self.occupied_cells
         if not self.ascent_released and self.takeoff_cell is not None:
             revet_cells = without_ascent_floor_slab(
@@ -649,9 +662,7 @@ class AetherPilot(Node):
                         else "held-target-invalidated-braking",
                         final=geometry,
                     )
-                self.held_planner_target = None
-                self.last_safe_target_pos = self.current_ned
-                self.last_safe_target_yaw = self.smoothed_yaw
+                self._hover_hold(now_sec)
 
         if not is_target_safe(
             raw_pos_enu,
@@ -676,6 +687,7 @@ class AetherPilot(Node):
                     "target-cell-rejected",
                     final=printed_triple(raw_pos_enu) in self.latched_tuples,
                 )
+                self._release_replaced_target(now_sec)
             raw_pos = self.last_safe_target_pos
             raw_yaw = self.last_safe_target_yaw
         else:
@@ -723,6 +735,7 @@ class AetherPilot(Node):
                         "path-blocked",
                         final=printed_triple(raw_pos_enu) in self.latched_tuples,
                     )
+                    self._release_replaced_target(now_sec)
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             elif not brake_ok:
@@ -743,6 +756,10 @@ class AetherPilot(Node):
                 self._publish_refusal(
                     planner_enu, "previously-invalidated", final=True
                 )
+                self._release_replaced_target(now_sec)
+                raw_pos = self.last_safe_target_pos
+                raw_yaw = self.last_safe_target_yaw
+            elif self.shed_until_sec is not None:
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             else:
@@ -830,7 +847,20 @@ class AetherPilot(Node):
         v_allow = None
         if gov_free_dist is not None:
             v_allow = governed_speed_limit(gov_free_dist, self.max_accel)
-        speed_caps = [cap for cap in (v_allow, v_heading) if cap is not None]
+        v_prox = None
+        if self.current_ned is not None:
+            v_prox = proximity_speed_limit(
+                enu_to_ned_position(*self.current_ned),
+                self.max_velocity,
+                VOXEL_RESOLUTION,
+                revet_cells,
+                self.have_voxel_grid,
+                grid_age,
+                STALE_GRID_TIMEOUT_SEC,
+            )
+        speed_caps = [
+            cap for cap in (v_allow, v_heading, v_prox) if cap is not None
+        ]
         if speed_caps:
             requested_speed = math.sqrt(
                 requested_velocity[0] * requested_velocity[0]
@@ -875,6 +905,15 @@ class AetherPilot(Node):
             self.last_published_pos[1] + final_velocity[1] * dt,
             self.last_published_pos[2] + final_velocity[2] * dt,
         )
+        if v_prox is not None and self.odom_velocity_ned is not None:
+            ahead = sum(
+                (final_pos[i] - self.current_ned[i]) * self.odom_velocity_ned[i]
+                for i in range(3)
+            )
+            if ahead >= 0.0:
+                final_pos = clamp_velocity(
+                    self.current_ned, final_pos, v_prox, LEAD_TIME_S
+                )
         self.smoothed_yaw = clamp_yaw_rate(
             self.smoothed_yaw, raw_yaw, self.max_yaw_rate, dt
         )
@@ -949,6 +988,37 @@ class AetherPilot(Node):
             f"{key[2]:.2f}) cause={cause} "
             f"class={'final' if final else 'transient'}"
         )
+
+    def _hover_hold(self, now_sec: float):
+        self.held_planner_target = None
+        self.last_safe_target_pos = self.current_ned
+        self.last_safe_target_yaw = self.smoothed_yaw
+        self.smoothed_pos = self.current_ned
+        self.last_published_pos = self.current_ned
+        self.last_velocity = (0.0, 0.0, 0.0)
+        speed = self._measured_speed()
+        if (
+            self.shed_until_sec is None
+            and speed is not None
+            and speed > BRAKE_V_FLOOR_M_S
+        ):
+            self.shed_until_sec = now_sec + BRAKE_SHED_TIMEOUT_S
+
+    def _release_replaced_target(self, now_sec: float):
+        held = self.held_planner_target
+        if (
+            held is not None
+            and held[1] == self.last_safe_target_pos
+            and self.current_ned is not None
+            and all(math.isfinite(c) for c in self.current_ned)
+        ):
+            self._hover_hold(now_sec)
+
+    def _measured_speed(self):
+        v = self.odom_velocity_ned
+        if v is None or not all(math.isfinite(c) for c in v):
+            return None
+        return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
 
     def _ascent_target_ned(self):
         if self.gate_start_xy is None:

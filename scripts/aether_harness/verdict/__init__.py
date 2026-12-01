@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 
-JUDGE_VERSION = "p3c-2026-09-30"
+JUDGE_VERSION = "p3d-2026-11-30"
 
 
 def judge_fingerprint() -> str:
