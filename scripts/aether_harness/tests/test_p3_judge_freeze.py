@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hermetic tests of the verdict judge's timing rows, world binding and version pin."""
 import hashlib
 import json
 import os
@@ -24,8 +25,8 @@ WORLD_SDF_43 = os.path.join(WS, "worlds", "demo", "seed_43_rooms.sdf")
 LAUNCH_DIR = os.path.join(WS, "src", "aether_ros_bridge", "launch")
 SCEN_GEN = os.path.join(WS, "src", "aether_scenario_gen")
 
-PINNED_JUDGE_VERSION = "p3d-2026-11-30"
-PINNED_JUDGE_FINGERPRINT = "4c0b21888831f3aa3912e06b57bfd91f082f79902febaed9523f83a385c56e0d"
+PINNED_JUDGE_VERSION = "p3e-2026-12-02"
+PINNED_JUDGE_FINGERPRINT = "ff2c3597fc5ec46a17656f4a487a264948cab4108f780eb40278edf2d43279cc"
 
 
 def _flight():
@@ -74,9 +75,10 @@ def test_J1_stamp_bias_pure_read_drift_voids_and_jitter_passes():
     assert status == "VOID" and reasons and timing.STAMP_BIAS_VOID_TEXT in reasons[0] and "|p50|" in reasons[0]
     assert timing.STAMP_BIAS_P50_MAX_S == 0.05 and timing.STAMP_BIAS_TAIL_MAX_S == 0.10
     edge = timing.Percentiles(10, -0.101, 0.0, 0.01, 0.01)
-    assert timing.stamp_bias_read(edge)[0] == "VOID"
+    assert timing.stamp_bias_read(edge)[0] == "VOID"  # a negative tail counts too
     assert timing.stamp_bias_read(timing.Percentiles(10, -0.09, 0.049, 0.099, 0.099))[0] == "PASS"
     assert timing.stamp_bias_read(None)[0] == "VOID"
+    # Only odom inside the target span is used (no clamped extrapolation).
     inside = timing.stamp_bias(np.array([t0 - 50.0, t0 + 250.0]), np.array([0.0, 0.0]), tgt.t, tgt.stamp)
     assert inside.n == 1
 
@@ -102,7 +104,7 @@ def test_J2_stamp_bias_row_voids_a_drifted_bag_and_passes_a_corrected_one(tmp_pa
 
 @pytest.mark.parametrize("p95,status,verdict", [(4.0, "PASS", "PASS"), (12.0, "PASS", "PASS"), (12.001, "WARN", "PASS"), (50.0, "WARN", "PASS"), (50.001, "VOID", "VOID"), (80.0, "VOID", "VOID")])
 def test_J3_pairing_row_thresholds(tmp_path, monkeypatch, p95, status, verdict):
-    tk = _flight()
+    tk = _flight()  # deterministic: the same track _bag_run builds
     inp, _ = _bag_run(tmp_path, monkeypatch, diag=diag_track(float(tk.t[0]), float(tk.t[-1]), pair_ms=p95))
     v = compute_verdict(inp)
     row = _row(v, "M3.pairing")
@@ -136,7 +138,7 @@ def test_J4_cloud_age_and_cycle_time_rows_warn_never_change_the_verdict(tmp_path
 def test_J5_cloud_drops_and_ring_feed_rows(tmp_path, monkeypatch):
     tk = _flight()
     t0, t1 = float(tk.t[0]), float(tk.t[-1])
-    arm_t = t0 + 4.0
+    arm_t = t0 + 4.0  # _bag_run's arm time
     inp, _ = _bag_run(tmp_path, monkeypatch, diag=diag_track(t0, t1))
     v = compute_verdict(inp)
     assert _row(v, "M3.cloud_drops")["status"] == "PASS" and _row(v, "M3.ring_feed")["status"] == "PASS"
@@ -189,7 +191,7 @@ def test_J9_token_inventory_counts_the_p1_p2_tokens_once_each():
         "[python3-3] [INFO] [1790671482.5] [px4_odom_shim_drone_1]: stamp skew: latency p50=41.3ms p95=60.0ms fallback=0/3720",
         "[exploration_node-5] [WARN] [1790671483.5] [drone_1.aether_exploration]: cloud stale dropped: age=1207 ms behind the newest odom stamp (> 1000 ms) — not planned on (dropped=1)",
         "[exploration_node-5] [WARN] [1790671484.5] [drone_1.aether_exploration]: TF transform 'x500_depth_1/OakD-Lite/base_link/StereoOV7251' -> 'map' failed: Lookup would require extrapolation — dropping cloud (tf_drops=2)",
-        "[python3-9] [INFO] [1790671485.5] [px4_odom_shim_drone_2]: stamp skew: latency p50=41.3ms p95=60.0ms fallback=0/3720",
+        "[python3-9] [INFO] [1790671485.5] [px4_odom_shim_drone_2]: stamp skew: latency p50=41.3ms p95=60.0ms fallback=0/3720",  # another drone: not mine
         "[pilot_node-4] [INFO] [1790671486.5] [aether_pilot_drone_1]: nothing here",
     ]
     a = launchlog.analyze_launch_lines(lines, drone_ns="drone_1")
@@ -243,7 +245,7 @@ def test_J13_seed_and_layout_are_derived_from_the_flown_sdf_never_a_stale_defaul
     v = compute_verdict(inp)
     assert v["world"]["seed"] == 43 and v["world"]["layout"] == "rooms" and v["world"]["seed_source"] == "world name" and v["world"]["layout_source"] == "world solids"
     assert not any("denominator" in r for r in v["void_reasons"]), v["void_reasons"]
-    sdir = tmp_path / "single_run"
+    sdir = tmp_path / "single_run"  # its own artifact set (never the seed-43 coverage.json above)
     sdir.mkdir()
     single = sdir / "single.sdf"
     single.write_text(re.sub(r"<model name='part_[a-z_]+'>.*?</model>\s*", "", open(WORLD_SDF).read(), flags=re.S))
@@ -313,7 +315,7 @@ def test_J16_spawn_angle_flows_from_the_cli_to_poses_launch_args_and_the_verdict
     poses = ring_poses(cfg, n_drone_layout)
     assert poses == n_drone_layout.compute_ring_poses(1, 2.5, 0.1, 90.0)
     assert abs(poses[0][0]) < 1e-9 and poses[0][1] == pytest.approx(-2.5) and poses[0][2] == 0.1
-    assert n_drone_layout.format_spawn_pose(poses[0]).endswith(",-2.500000,0.100000")
+    assert n_drone_layout.format_spawn_pose(poses[0]).endswith(",-2.500000,0.100000")  # x renders 0.000000 / -0.000000 (fp noise)
     args = launch_args(cfg, "/w.sdf")
     assert "spawn_angle:=90.0" in args and "radius:=2.5" in args and "px4_owned:=false" in args
     default = config_from_argv([], "/ws")

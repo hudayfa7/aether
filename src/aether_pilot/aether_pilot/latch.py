@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Target latch and takeoff floor-slab exemption for the pilot; pure, no ROS."""
 import math
 from typing import FrozenSet, Iterable, Optional, Set, Tuple
 
@@ -9,6 +10,7 @@ Cell = Tuple[int, int, int]
 
 
 def printed_triple(enu: Vec3) -> Tuple[float, float, float]:
+    """Latch key: the ENU position as the logs print it ('%.2f'), parsed back to floats."""
     return (
         float(f"{enu[0]:.2f}"),
         float(f"{enu[1]:.2f}"),
@@ -16,6 +18,7 @@ def printed_triple(enu: Vec3) -> Tuple[float, float, float]:
     )
 
 
+# One cell of slack: the EKF height at rest wanders across a cell boundary.
 ASCENT_FLOOR_Z_MARGIN_CELLS = 1
 
 ASCENT_FLOOR_CAPTURE_MAX_CELL_Z = 0

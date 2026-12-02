@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Invariants of the multi-room ("rooms") world layout."""
 import math
 import os
 import sys
@@ -18,6 +19,7 @@ from aether_scenario_gen.world_model import (
     build_world_model,
 )
 
+# Import the bridge's pure launch helper without colcon or ROS.
 _BRIDGE_LAUNCH_DIR = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),
@@ -34,6 +36,7 @@ from n_drone_layout import compute_ring_poses  # noqa: E402
 
 _EPS = 1e-9
 
+# Tunable regression ceiling on the disk fraction hidden behind partitions.
 OCCLUSION_MAX_FRACTION = 0.40
 
 
@@ -48,6 +51,7 @@ def _point_in_partition(x: float, y: float, parts) -> bool:
 
 
 def _segment_crosses_partition(ox, oy, px, py, parts) -> bool:
+    """Liang-Barsky clip of the segment against each axis-aligned box."""
     dx, dy = px - ox, py - oy
     for p in parts:
         x0, x1 = p.cx - p.size_x / 2.0, p.cx + p.size_x / 2.0
@@ -84,6 +88,7 @@ def _segment_crosses_partition(ox, oy, px, py, parts) -> bool:
 
 
 def _flood_reaches_quadrants(model, res=0.2):
+    """Return (all four quadrants reached from the origin, number of free components)."""
     parts = model.partitions
     half = model.room_side / 2.0
     n = int(2 * half / res) + 1
@@ -146,6 +151,7 @@ def _interval_overlap(lo, hi, a, b):
 
 
 def _doorway_widths(model, hub_half):
+    """Uncovered length of each hub edge, keyed N/E/S/W."""
     parts = model.partitions
     h = hub_half
     widths = {}
@@ -228,6 +234,7 @@ def test_each_quadrant_has_one_doorway_at_least_doorway_width(room_side):
 @pytest.mark.parametrize("room_side", [ROOM_MIN_SIDE, 36.0])
 @pytest.mark.parametrize("density", [0.0, 1.0])
 def test_interior_free_space_is_single_connected_component(room_side, density):
+    """Obstacles are left out: only partitions can seal off a quadrant."""
     model = build_world_model(
         seed=2,
         layout="rooms",
@@ -298,6 +305,7 @@ def test_validate_rejects_center_clear_not_inside_hub():
 
 
 def _max_occluded_area_fraction(model, radius=8.0, band=2.0):
+    """Worst fraction of the radius disk hidden behind partitions over mid-quadrant observers."""
     parts = model.partitions
     half = model.room_side / 2.0
     o = DEFAULT_HUB_HALF + band
@@ -345,6 +353,7 @@ def test_partition_occlusion_is_bounded(room_side):
         f"max occlusion fraction {frac:.3f} exceeds OCCLUSION_MAX_FRACTION "
         f"{OCCLUSION_MAX_FRACTION} at room_side={room_side}"
     )
+    # Guards against a metric that is always zero.
     assert frac > 0.0
 
 
@@ -368,6 +377,7 @@ def test_validate_rejects_doorway_below_minimum():
 
 
 def test_validate_rejects_geometry_that_cannot_fit_at_room_lo():
+    """Validation runs before room_side is drawn, so it must hold at the range's low end."""
     lo = ROOM_MIN_SIDE
     too_big_hub = lo / 2.0 - WALL_THICKNESS / 2.0
     with pytest.raises(ValueError):

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Flight lifecycle from gz truth: liftoff, mission loss, tilt crash, capture integrity, z stats."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -9,6 +10,7 @@ import numpy as np
 from .truth import Track
 
 AIRBORNE_Z = 0.3
+# The pilot never lands, so grounded longer than this after liftoff is a mission loss.
 GROUNDED_LOSS_S = 2.0
 TILT_CRASH_DEG = 90.0
 TILT_SUSTAIN_S = 1.0
@@ -29,7 +31,7 @@ class Lifecycle:
     grounded_stretches: List[Tuple[float, float]]
     grounded_max_s: float
     mission_loss_t: Optional[float]
-    tilt_crash: Optional[Tuple[float, float]]
+    tilt_crash: Optional[Tuple[float, float]]  # (t_start, duration)
     max_tilt_deg: float
     net_displacement_60s_m: Optional[float]
     truth_rate_hz: float
@@ -127,6 +129,7 @@ def truth_integrity(track: Track, arm_t: Optional[float], end_t: Optional[float]
 
 
 def airborne_z_stats(track: Track, life: Lifecycle, band: Tuple[float, float], tol_m: float = 0.2, level_tilt_deg: float = 25.0) -> Dict:
+    """Level cruise z percentiles; crashes are cut so they read as FAIL, not out-of-band VOID."""
     out: Dict = {"window": None, "n": 0, "p5": None, "p50": None, "p95": None, "in_band_fraction": None, "band_tol": [band[0] - tol_m, band[1] + tol_m]}
     if life.liftoff_t is None or life.last_airborne_t is None:
         return out

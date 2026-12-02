@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests grid_parse against a scalar reference built from the safety primitives."""
 import math
 import struct
 
@@ -14,10 +15,11 @@ from aether_pilot.safety import (
 _RGB_OCCUPIED = 0x00FF0000
 _RGB_FREE = 0x0000C800
 
-RES = 0.2
+RES = 0.2  # metres per voxel, same as safety.VOXEL_RESOLUTION
 
 
 def _pack_points(points, point_step=20, x_off=0, y_off=4, z_off=8, rgb_off=16):
+    """Default stride 20 pads 4 bytes at offset 12, so a dense-layout parser fails."""
     data = bytearray(len(points) * point_step)
     for n, (x, y, z, rgb) in enumerate(points):
         base = n * point_step
@@ -47,6 +49,7 @@ def _reference_occupied_cells(
 
 
 def test_parse_matches_scalar_safety_reference():
+    """Cells must be built-in ints: numpy scalars break the safety occupied_cells lookups."""
     points = [
         (1.5, -2.25, 0.125, _RGB_OCCUPIED),
         (-3.75, 0.5, 2.0, _RGB_FREE),
@@ -69,6 +72,7 @@ def test_parse_matches_scalar_safety_reference():
 
     assert got == expected
     assert expected
+    # Points 0 and 8 are the same cell -> 9 OCCUPIED rows, 8 cells.
     assert len(got) == 8
     for cell in got:
         assert len(cell) == 3
@@ -156,6 +160,7 @@ def test_negative_coordinate_floor_not_truncation():
         (-10, 0, 20),
     }
 
+    # float32 -0.2 floors to cell -2, so the sweep checks parity, not decimal values.
     sweep = [-2.0, -1.0, -0.6, -0.4, -0.2, -0.0, 0.0, 0.2, 0.4, 0.6, 1.0, 2.0]
     sweep_payload = _pack_points([(v, v, v, _RGB_OCCUPIED) for v in sweep])
     args = (sweep_payload, 20, 0, 4, 8, 16, len(sweep), RES)

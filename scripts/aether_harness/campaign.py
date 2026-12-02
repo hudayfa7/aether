@@ -1,57 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Campaign aggregator (PATH_TO_BAR P3, orchestrator ruling 4): the claim is
-a CAMPAIGN, machine-aggregated, never a single PASS.
+"""Lists every recorded flight as one row and, with --claim, checks the campaign rule at one commit.
 
     python3 -m aether_harness.campaign [--runs-dir logs_local/runs] [--head | --sha SHA]
         [--judge-version V] [--world seed_42_rooms.sdf] [--spawn-angle DEG]
         [--claim] [--json OUT.json] [--markdown OUT.md]
 
-Lists EVERY run under logs_local/runs (manifest.json [+ verdict.json]) as
-one row -- PASS / FAIL / VOID / INCOMPLETE with its reason, the world, the
-spawn (pose + angle), the tree sha (+dirty), the judge version, coverage,
-contacts, dz and time-to-DONE -- optionally filtered, and with --claim
-evaluates ruling 4 at one HEAD:
-
-  * >= CLAIM_MIN_CONSECUTIVE (3) CONSECUTIVE PASS attempts on the default
-    variant (seed_42_rooms.sdf, spawn angle 0) -- consecutive in start-time
-    order over EVERY attempt at that HEAD on that variant;
-  * >= 1 PASS on the alternate-spawn variant (default world, angle != 0);
-  * >= 1 PASS on the alternate world (seed_43_rooms.sdf);
-
-ATTEMPT SEMANTICS (explicit; judge p3b):
-  * PASS / FAIL / VOID are minted from a VERDICT (a flown flight the judge
-    scored). A verdict FAIL and a verdict VOID (band alignment, stamp
-    domain, truth capture, ...) are both ATTEMPTS: each BREAKS the
-    consecutive-PASS streak and is listed with its reason -- a VOID never
-    drops out of the tally (the survivorship objection).
-  * INCOMPLETE (manifest never finalized: abandoned / still running, or an
-    exit 0 without any verdict record) is an attempt too and breaks the
-    streak: an abandoned flight could be hiding a bad one.
-  * INFRA = the harness raised an infra error BEFORE the vehicle was armed
-    (preflight, gz/agent/PX4 boot, launch, the pre-arm EKF gate) and no
-    verdict exists: NO flight was flown, so the planner was never
-    exercised. It is LISTED with its reason (nothing disappears from the
-    table) but it is NOT an attempt: it neither adds to nor breaks the
-    streak, and it is counted separately. An infra error AFTER arming
-    (truth capture died in flight, launch died, the judge itself raised)
-    is a flown flight the harness could not score cleanly = a VOID
-    attempt (breaks the streak).
-  * every counted attempt was flown at that sha with a CLEAN tree and
-    scored by ONE judge version (the current one unless --judge-version);
-    a claim under the current version also requires the run's recorded
-    judge FINGERPRINT (the sha256 of verdict/ at scoring time) to equal
-    the current one, so a run scored from a dirty verdict/ tree at the
-    same version can never count; dirty-tree / other-judge /
-    other-fingerprint runs at the sha are listed and named as excluded,
-    never silently counted or dropped.
-
-A run whose manifest says exit 0 but carries no verdict record anywhere is
-INCOMPLETE, never PASS: a PASS is only ever minted from a verdict.
-
-Exit code with --claim: 0 = claim satisfied, 1 = not. Without --claim: 0.
-Pure functions (load_run / collect_runs / filter_runs / evaluate_claim /
-render_markdown / status_of / longest_pass_streak) are hermetically tested
-on synthetic run directories.
+Rule: at least 3 consecutive PASS on the default map and spawn, 1 PASS at a rotated spawn and
+1 PASS on the alternate map, all at one commit with a clean tree under one judge version.
+A FAIL, a VOID and an unfinished run are attempts and break the streak. A run that failed
+before arming is listed but is not an attempt. Exit code with --claim: 0 = satisfied, 1 = not.
 """
 from __future__ import annotations
 
@@ -69,6 +26,8 @@ DEFAULT_WORLD = "seed_42_rooms.sdf"
 ALT_WORLD = "seed_43_rooms.sdf"
 DEFAULT_SPAWN_ANGLE_DEG = 0.0
 CLAIM_MIN_CONSECUTIVE = 3
+CLAIM_RULE = (f">= {CLAIM_MIN_CONSECUTIVE} consecutive PASS on the default map ({DEFAULT_WORLD}) at the default spawn, "
+              f">= 1 PASS at a rotated spawn, >= 1 PASS on the alternate map ({ALT_WORLD}), all at one commit under one judge")
 STATUS_ORDER = ("PASS", "FAIL", "VOID", "INCOMPLETE", "INFRA")
 ATTEMPT_STATUSES = ("PASS", "FAIL", "VOID", "INCOMPLETE")
 
@@ -122,6 +81,7 @@ def was_armed(manifest: Dict) -> bool:
 
 
 def status_of(manifest: Dict, verdict: Optional[Dict]) -> tuple:
+    """Return (status, reason); run exit codes: 0 PASS, 1 FAIL, 2 VOID or infra."""
     if manifest.get("status") == "running" or manifest.get("exit_code") is None and not manifest.get("infra_error") and verdict is None:
         return "INCOMPLETE", "manifest never finalized (run abandoned or still running)"
     infra = manifest.get("infra_error")
@@ -245,7 +205,7 @@ def longest_pass_streak(statuses: Sequence[str]) -> int:
 class ClaimResult:
     sha: str
     judge_version: str
-    judge_fingerprint: Optional[str]
+    judge_fingerprint: Optional[str]  # None = fingerprint not enforced
     satisfied: bool
     reasons: List[str]
     default_streak: int
@@ -318,19 +278,20 @@ def render_markdown(records: Sequence[RunRecord], claim: Optional[ClaimResult] =
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in records:
         sha = (r.short or "-") + ("*" if r.dirty else "")
-        judge = r.judge_version or "pre-P3"
+        judge = r.judge_version or "unversioned"
         if current_fingerprint and r.judge_version and r.judge_fingerprint != current_fingerprint:
             judge += "!"
         spawn = f"{r.spawn or '-'} ({_fmt(r.spawn_angle_deg, 1) if r.spawn_angle_deg is not None else '0.0'})"
         reason = (r.reason or "").replace("|", "\\|")
         lines.append(f"| {r.run_id} | {r.utc_start or '-'} | {sha} | {judge} | {r.world or '-'} | {spawn} | **{r.status}** | {reason} | {r.end_reason or '-'} | {_fmt(r.flight_s, 0)} | {_fmt(r.time_to_done_s, 1)} | {_fmt(r.coverage_pct, 2)} | {_fmt(r.contacts)} | {_fmt(r.dz, 2)} |")
     lines.append("")
-    lines.append("_sha `*` = dirty tree; judge `!` = verdict/ sources differ from the current judge fingerprint (or none recorded) -- excluded from a claim under the current version; `pre-P3` = no judge_version recorded. "
+    lines.append("_sha `*` = dirty tree; judge `!` = verdict/ sources differ from the current judge fingerprint (or none recorded) -- excluded from a claim under the current version; `unversioned` = no judge_version recorded. "
                  "Status: PASS/FAIL/VOID = a scored flight (FAIL and VOID are attempts that break a PASS streak); INCOMPLETE = abandoned (an attempt); INFRA = harness error before arming, no flight flown (listed, not an attempt)._")
     if claim is not None:
         lines.append("")
         fp_txt = f" (fingerprint {claim.judge_fingerprint[:12]})" if claim.judge_fingerprint else " (fingerprint not enforced)"
-        lines.append(f"## Claim (ruling 4) at {claim.sha[:7]} under judge {claim.judge_version}{fp_txt}: {'SATISFIED' if claim.satisfied else 'NOT satisfied'}")
+        lines.append(f"## Claim at {claim.sha[:7]} under judge {claim.judge_version}{fp_txt}: {'SATISFIED' if claim.satisfied else 'NOT satisfied'}")
+        lines.append(f"- rule: {CLAIM_RULE}")
         lines.append(f"- default variant attempts in order: {list(zip(claim.default_attempts, claim.default_statuses))}; longest consecutive PASS = {claim.default_streak} (need >= {CLAIM_MIN_CONSECUTIVE})")
         lines.append(f"- alternate spawn: {claim.alt_spawn_pass} PASS / {claim.alt_spawn_attempts} attempts; alternate world: {claim.alt_world_pass} PASS / {claim.alt_world_attempts} attempts")
         lines.append(f"- attempts at this sha counted: {claim.counts}; excluded: {claim.excluded or 'none'}")
@@ -352,7 +313,7 @@ def main(argv=None) -> int:
     ap.add_argument("--judge-version", default=None, help=f"only runs scored by this judge (claim default: the current {JUDGE_VERSION})")
     ap.add_argument("--world", default=None, help="only runs on this world (basename)")
     ap.add_argument("--spawn-angle", dest="spawn_angle_deg", type=float, default=None, help="only runs at this spawn angle")
-    ap.add_argument("--claim", action="store_true", help="evaluate ruling 4 at --sha/--head (exit 0 satisfied / 1 not)")
+    ap.add_argument("--claim", action="store_true", help=f"check the claim at --sha/--head: {CLAIM_RULE}, the current one unless --judge-version (exit 0 satisfied / 1 not)")
     ap.add_argument("--json", default=None, help="write the table (+ claim) as JSON")
     ap.add_argument("--markdown", default=None, help="write the markdown table (+ claim)")
     args = ap.parse_args(argv)
@@ -366,6 +327,7 @@ def main(argv=None) -> int:
     if args.claim:
         full = next((r.sha for r in records if r.sha and r.sha.startswith(sha)), sha)
         jv = args.judge_version or JUDGE_VERSION
+        # An older judge's fingerprint is unknown, so only its version can be checked.
         claim = evaluate_claim(records, full, judge_version=jv, fingerprint=fp if jv == JUDGE_VERSION else None)
     md = render_markdown(shown, claim, current_fingerprint=fp)
     print(md)

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests that the snapshot union and evaluator key cells on the integer lattice bin."""
 import math
 import struct
 import sys
@@ -38,11 +39,12 @@ def _f32_ulp_up(v: float) -> float:
 
 
 def _viz_center(origin: float, idx: int) -> float:
+    """The C++ publisher's float32 arithmetic: origin + (idx + 0.5) * res."""
     return float(np.float32(origin) + (np.float32(idx) + np.float32(0.5)) * np.float32(RES))
 
 
 def test_L1_union_collapses_ulp_twins_onto_the_last_in_time_state():
-    c = _f32(3.3)
+    c = _f32(3.3)  # centre of bin 16 at 0.2 m
     twin = _f32_ulp_up(c)
     assert twin != c and abs(twin - c) < 1e-6
     assert lattice_index(c, c, c, RES) == lattice_index(twin, twin, twin, RES) == (16, 16, 16)
@@ -110,7 +112,7 @@ def test_L3_evaluate_refuses_ulp_twin_rows_and_scores_a_lattice_keyed_union():
     keyed = u.to_snapshot()
     assert len(keyed.cells) == len(cells) and set(keyed.cells.values()) == {STATE_OCCUPIED}
     rep = evaluate_coverage(model, truth, band, 0.6, [keyed], ["a"])
-    assert rep["aggregate"] == ref["aggregate"]
+    assert rep["aggregate"] == ref["aggregate"]  # covered = observed in EITHER state
     assert rep["diagnostics"]["covered_but_observed_occupied"] == ref["aggregate"]["covered"]
     back = parse_snapshot(serialize_snapshot(keyed))
     assert evaluate_coverage(model, truth, band, 0.6, [back], ["a"])["aggregate"] == rep["aggregate"]
@@ -204,6 +206,7 @@ def test_L6_half_cell_frame_offset_keeps_every_observed_cell(offset):
     assert count_lattice_twins(snap) == 0 and len(rows) == 3 * 484
     rep = evaluate_coverage(model, truth, band, 0.6, [snap], ["a"], frame_offset=offset)
     assert rep["diagnostics"]["observed_cell_count"] == len(rows)
+    # A point on a cell boundary goes to the upper cell (half-open bins).
     if offset == (0.0, 0.0, 0.1):
         covered_k = {row["k"]: row["covered"] for row in rep["slices"]}
         assert covered_k[4] == 0 and covered_k[5] == 484 and covered_k[6] == 484 and covered_k[7] == 484

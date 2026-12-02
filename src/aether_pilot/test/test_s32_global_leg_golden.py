@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Checks the planner's recorded GLOBAL legs against the pilot's own corridor rule."""
 import json
 import os
 import struct

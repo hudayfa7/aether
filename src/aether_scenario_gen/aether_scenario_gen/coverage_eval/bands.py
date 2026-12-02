@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Flight and gain bands for coverage evaluation."""
 import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+# Metres; must match the launch default of gain_band_margin_z.
 DEFAULT_GAIN_MARGIN = 0.0
 
 FALLBACK_FLIGHT_MIN_M = 1.0
@@ -16,6 +18,8 @@ BAND_SOURCE_OVERRIDE = "override"
 
 @dataclass(frozen=True)
 class BandSource:
+    """Flight band and takeoff altitude (metres, ENU z up) and where they came from."""
+
     flight_min: float
     flight_max: float
     takeoff_alt: float

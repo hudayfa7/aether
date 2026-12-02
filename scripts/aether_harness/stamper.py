@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Copy stdin to stdout, prefixing each line with `<epoch seconds>|` (microsecond precision)."""
 import sys
 import time
 

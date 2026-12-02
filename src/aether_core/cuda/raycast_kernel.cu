@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// GPU raycaster for next-best-view scoring: one block per candidate, one thread per ray.
+// Each ray walks the voxel grid by 3D Bresenham, counting UNKNOWN voxels in the z band,
+// until it hits OCCUPIED, leaves the grid (outside counts zero) or reaches max length.
 
 #include "cuda_wrapper.h"
 
@@ -7,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+// Must match the voxel state values on the Rust side.
 #define VOXEL_UNKNOWN  0
 #define VOXEL_FREE     1
 #define VOXEL_OCCUPIED 2
@@ -15,6 +19,7 @@
 
 __constant__ float3 RAY_DIRS[AETHER_NUM_RAYS];
 
+// Not thread-safe; the planner calls this from one thread behind a mutex.
 static bool g_ray_dirs_initialized = false;
 
 static cudaError_t upload_ray_dirs() {
@@ -82,6 +87,8 @@ __global__ void raycast_kernel(
     int x = x0, y = y0, z = z0;
     uint32_t unknown_count = 0;
 
+    // UNKNOWN counts only when z is in [band_lo_iz, band_hi_iz]; other cells are walked through.
+    // INT_MIN/INT_MAX disables the band; a ray stops once its z has passed the band for good.
     if (dx >= dy && dx >= dz) {
         int ey = 2 * dy - dx;
         int ez = 2 * dz - dx;
@@ -166,6 +173,7 @@ extern "C" int aether_launch_raycast(
         return -1;
     }
 
+    // Unified-memory buffers must be prefetched; the kernel is far slower without it.
     size_t grid_bytes = (size_t)dim_x * dim_y * dim_z * sizeof(uint8_t);
     size_t cand_bytes = (size_t)num_candidates * 3 * sizeof(float);
     size_t gain_bytes = (size_t)num_candidates * sizeof(uint32_t);

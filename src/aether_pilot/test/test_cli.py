@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Unit tests for the aether_pilot.cli argument parser; they need no ROS."""
 import pytest
 
 from aether_pilot.altitude import (
@@ -15,6 +16,7 @@ from aether_pilot.cli import (
 
 
 def test_target_sys_id_default_is_one():
+    """PX4 SITL started without -i N has MAV_SYS_ID 1."""
     parser = build_arg_parser()
     args = parser.parse_args([])
     assert args.target_sys_id == 1
@@ -106,6 +108,7 @@ def test_parse_spawn_pose_malformed_fail_loud():
 
 
 def test_cli_expected_spawn_default_none_and_typed():
+    """Default is None, not zeros: a zeros default would print as a real pose."""
     parser = build_arg_parser()
     assert parser.parse_args([]).expected_spawn_gz is None
     args = parser.parse_args(["--expected-spawn-gz", "-2.5,0,0.1"])
@@ -114,6 +117,7 @@ def test_cli_expected_spawn_default_none_and_typed():
 
 
 def test_map_frame_line_declares_never_measures():
+    """The pose is operator-supplied, so the line may only declare it, never claim it measured."""
     line = format_map_frame_line((-2.5, 0.0, 0.1))
     assert "MAP FRAME" in line
     assert "expected spawn gz=(" in line
@@ -183,6 +187,7 @@ def test_heading_gate_args_parse_typed_off_and_independently():
     validate_heading_gate_params(off.heading_gate_full_deg, off.heading_gate_floor_deg)
     with pytest.raises(SystemExit):
         build_arg_parser().parse_args(["--heading-gate-full-deg", "twenty"])
+    # A lone full 0 with the floor at 60 is a stricter ramp from 0 deg, not off, so it is refused.
     lone = build_arg_parser().parse_args(["--heading-gate-full-deg", "0"])
     assert (lone.heading_gate_full_deg, lone.heading_gate_floor_deg) == (0.0, 60.0)
     with pytest.raises(ValueError, match="NOT off"):

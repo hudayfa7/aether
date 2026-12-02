@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hermetic tests for the vendored gz models in models/ and the gz resource path."""
 import importlib.util
 import os
 import tempfile
@@ -30,6 +31,7 @@ def _oakd_link():
 
 
 def test_vendored_oakd_sensors_have_no_flat_topic():
+    """A flat <topic> would make every drone publish on the same gz topic."""
     link = _oakd_link()
     sensors = {s.get("name"): s for s in link.findall("sensor")}
     assert set(sensors) == {"IMX214", _EXPECTED_DEPTH_SENSOR}
@@ -142,6 +144,7 @@ def test_owned_mode_px4_processes_carry_models_dir_first(tmp_path, monkeypatch):
         "world": str(world), "px4_owned": "true", "rviz": "false", "num_drones": "2",
         "models_dir": "rel_models",
     })
+    # launch_ros Node subclasses ExecuteProcess, so Nodes are excluded explicitly.
     from launch.utilities import perform_substitutions
 
     raw = [a for a in actions if isinstance(a, ExecuteProcess) and not isinstance(a, Node)]

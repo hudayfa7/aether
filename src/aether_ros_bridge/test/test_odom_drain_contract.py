@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Source checks that odom is spun on its own executor thread, apart from the planner."""
 import os
 import re
 

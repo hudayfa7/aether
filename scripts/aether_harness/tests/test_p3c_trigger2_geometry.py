@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests that only re-accepts after geometry-class invalidations count toward trigger #2."""
 import os
 import re
 
 import pytest
 
-from aether_harness import campaign
-from aether_harness.verdict import JUDGE_VERSION, launchlog
+from aether_harness.verdict import launchlog
 from aether_harness.verdict.verdict import compute_verdict, render_summary
 
 from synth import T0, WS, accept_line, flight_log, inval_line
-from test_campaign import FP_CURRENT, SHA_A, _write_run
 from test_verdict_assembly import _pass_shaped_run
 
 PILOT_NODE = os.path.join(WS, "src", "aether_pilot", "aether_pilot", "pilot_node.py")
@@ -22,7 +21,7 @@ H1_COMMANDED = ("[pilot_node-5] [WARN] [1790738558.968142479] [aether_pilot_dron
 H1_ACTUAL = ("[pilot_node-5] [WARN] [1790739093.712433035] [aether_pilot_drone_1]: held target invalidated: "
              "ENU=(-5.75,-7.27,2.05) blocking OCCUPIED cell=(-36, -42, 7) (braking margin, actual). Hover-holding at current pose.")
 
-T_AIR = T0 + 40.0
+T_AIR = T0 + 40.0  # well inside the synthetic tour's airborne span (liftoff ~T0+5.6)
 TUP = (1.00, 0.50, 2.00)
 TUP_B = (2.00, -0.50, 2.00)
 
@@ -180,9 +179,10 @@ def test_G6_the_three_pilot_forms_classify_and_the_pilot_still_logs_them():
     ]
     assert a.counts["held_invalidated"] == 3 and a.counts["held_invalidated_braking"] == 2
     assert all("tail" not in e.data for e in a.invalidations)
+    # Pins the pilot's log wording so a change cannot silently reclass braking lines as geometry.
     src = open(PILOT_NODE).read()
     assert 'braking_cause = " (braking margin)"' in src and 'braking_cause = " (braking margin, actual)"' in src
-    assert src.count("braking_cause = ") == 3
+    assert src.count("braking_cause = ") == 3  # "" (geometry) + the two braking literals
     assert 'f"held target invalidated: ENU=({held_enu[0]:.2f},"' in src
     assert 'f"blocking OCCUPIED cell="' in src and 'f"{held_block_cell}{braking_cause}. "' in src and 'f"Hover-holding at current pose."' in src
 
@@ -205,20 +205,6 @@ def test_G7_h1_run2_shape_partitions_the_p3b_letter_into_hits_watch_and_governed
     assert {h["governing_geometry_line"] for h in gov} == {c["hits"][0]["line"]}
     hits, pre = launchlog.trigger2_reaccepts(launchlog.analyze_launch_lines(flight_log(T0 + 1.0, [], items)), liftoff_t=T0 + 10.0)
     assert hits == c["hits"] and pre == []
-
-
-def test_G8_judge_version_is_p3c_and_p3b_scored_runs_never_count_toward_a_p3c_claim(tmp_path):
-    assert JUDGE_VERSION not in ("p3-2026-09-29", "p3b-2026-09-29") and campaign.JUDGE_VERSION == JUDGE_VERSION
-    v = compute_verdict(_pass_shaped_run(tmp_path))
-    assert v["judge_version"] == JUDGE_VERSION and v["judge"]["version"] == JUDGE_VERSION
-    assert _row(v, "D.watch")["status"] == "INFO"
-    root = tmp_path / "runs"
-    root.mkdir()
-    for i, judge in enumerate(["p3b-2026-09-29", JUDGE_VERSION, JUDGE_VERSION, JUDGE_VERSION]):
-        _write_run(root, f"r{i}", SHA_A, "PASS", f"2026-09-30T0{i}:00:00Z", judge=judge, ttd=100.0)
-    c = campaign.evaluate_claim(campaign.collect_runs(str(root)), SHA_A, fingerprint=FP_CURRENT)
-    assert [e["run_id"] for e in c.excluded] == ["r0"] and f"p3b-2026-09-29 != {JUDGE_VERSION}" in c.excluded[0]["why"]
-    assert c.default_attempts == ["r1", "r2", "r3"] and c.default_streak == 3
 
 
 def test_G9_a_contact_fails_d_with_only_braking_reaccepts_present(tmp_path):

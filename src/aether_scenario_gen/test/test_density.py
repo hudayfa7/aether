@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Density invariants for the scenario generator."""
 from aether_scenario_gen.generator import render_sdf
 from aether_scenario_gen.world_model import (
     DENSITY_MAX_OBSTACLES,

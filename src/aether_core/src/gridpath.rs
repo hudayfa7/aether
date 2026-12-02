@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Bounded 2.5D grid search for a route's final approach when no straight hop clears.
+// Backward Dijkstra on one voxel layer, string-pulled into corridor-clear waypoints.
+// Also bridges a new graph node to the flown path (`find_chain_bridge`).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -7,16 +10,20 @@ use crate::voxel_grid::{CorridorPolicy, VoxelGrid, FREE, OCCUPIED};
 
 pub(crate) const GRIDPATH_MAX_WAYPOINTS: usize = 3;
 pub(crate) const GRIDPATH_VIA_MAX: usize = GRIDPATH_MAX_WAYPOINTS - 1;
+/// Metres the targets' xy hull is padded by to form the search box.
 pub(crate) const GRIDPATH_REACH_M: f32 = 12.0;
 pub(crate) const GRIDPATH_ANCHOR_TRIES: usize = 8;
 pub(crate) const GRIDPATH_PULL_WALKS: usize = 48;
+/// Work units (~0.1 µs each) a ranking's searches may spend before later ones are deferred.
 pub(crate) const GRIDPATH_RANK_BUDGET: u64 = 12_000;
 const LEG_WORK: u64 = 150;
+/// Chebyshev xy cells within which an anchor may join a settled cell (start exemption).
 const JOIN_CELLS: i32 = 2;
 
 const STEP: u32 = 1000;
 const DIAG: u32 = 1414;
 
+/// A final approach's intermediate waypoints; empty means a straight hop.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Via {
     pts: [[f32; 3]; GRIDPATH_VIA_MAX],
@@ -93,12 +100,14 @@ impl Outcome {
     }
 }
 
+/// Per-ranking map and scratch shared by searches; it changes the cost, never the answer.
 #[derive(Default)]
 pub(crate) struct Cache {
     layers: Vec<Layer>,
     budget: Option<u64>,
     spent: u64,
     searches: u32,
+    /// Set once the first searching cluster ends; only later searches can be deferred.
     first_done: bool,
 }
 
@@ -136,14 +145,17 @@ struct Layer {
     h: i32,
     col: Vec<u8>,
     row: Vec<u8>,
+    /// 0 unread, 1 inadmissible, 2 clear at R only, 3 clear at M.
     adm: Vec<u8>,
     stamp: Vec<u32>,
     epoch: u32,
+    /// (R-only steps << 32 | length) from a target.
     dist: Vec<u64>,
     parent: Vec<u32>,
     head: Vec<u32>,
 }
 
+/// FinalApproach: one way, ends at the cell centre; CrumbJoin: both ways, ends at the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Legs {
     FinalApproach,
@@ -346,6 +358,7 @@ fn centre(res: f32, z: i32, x: i32, y: i32) -> [f32; 3] {
     ]
 }
 
+/// Searches only the first target's layer; a spent budget answers `Outcome::Deferred`.
 pub(crate) fn find_cached(
     q: &Query<'_>,
     anchors: &[[f32; 3]],
@@ -510,6 +523,7 @@ fn search_from<F: Fn([i32; 3]) -> u8>(
     tcells: &[(usize, [i32; 3])],
     waypoint_ok: &impl Fn([f32; 3]) -> bool,
 ) -> Option<Pick> {
+    // Per-cell anchor join lists, built back to front so each keeps the caller's order.
     let mut joins = Joins {
         next: Vec::new(),
         anchor: Vec::new(),
@@ -537,11 +551,14 @@ fn search_from<F: Fn([i32; 3]) -> u8>(
     search(layer, ctx, bx, (&joins, anchors), tcells, waypoint_ok)
 }
 
+/// Join-list entries: `next` links a cell's list from `Layer::head`; `u32::MAX` ends it.
 struct Joins {
     next: Vec<u32>,
     anchor: Vec<u32>,
 }
 
+/// Backward Dijkstra over R-clear cells; cost is fewest R-only steps, then length.
+/// A path with no R-only step is walked at R + 1, any other at R.
 fn search<F: Fn([i32; 3]) -> u8>(
     layer: &mut Layer,
     ctx: &Ctx<'_, F>,
@@ -656,6 +673,7 @@ fn search<F: Fn([i32; 3]) -> u8>(
             let step = if diagonal { DIAG } else { STEP };
             let mut worst = k;
             if diagonal {
+                // Never cut a corner: both side cells pass too.
                 let (sa, sb) = (cls(layer, x + dx, y), cls(layer, x, y + dy));
                 if sa < 2 || sb < 2 {
                     continue;
@@ -675,6 +693,7 @@ fn search<F: Fn([i32; 3]) -> u8>(
     None
 }
 
+/// String-pulls `cells` (anchor to target) to the farthest turning point each leg clears.
 fn pull(
     res: f32,
     z: i32,
@@ -706,6 +725,7 @@ fn pull(
     let mut walks = 0;
     loop {
         let mut picked = None;
+        // The budget's last waypoint can only be the target itself.
         let final_leg = out.len() + 1 == GRIDPATH_MAX_WAYPOINTS;
         for &k in cand.iter().rev() {
             if at.is_some_and(|a| k <= a) || (final_leg && k != last) {
@@ -834,6 +854,7 @@ mod tests {
             sum += dist3(a, b);
         }
         assert!((sum - p.via.metres).abs() < 1e-3);
+        // The L: east 9.4 m then north 9.0 m; the pull cuts the corner.
         assert!(p.via.metres >= dist3(anchor, goal) && p.via.metres <= 9.4 + 9.0 + 0.5);
         for &w in p.via.points() {
             let cw = w.map(|v| (v / 0.2).floor() as i32);
@@ -1155,6 +1176,7 @@ mod tests {
         gp_cost();
     }
 
+    /// Run with `--release -- --ignored`: the 5 ms bound holds only in release.
     #[test]
     #[ignore]
     fn test_gridpath_release_cost_per_call() {
@@ -1178,6 +1200,7 @@ mod tests {
         let mut tg = vec![goal];
         tg.extend(targets);
         let anchors = [c(12, 12, 11), c(130, 130, 11)];
+        // Best of 5: the search is deterministic, so the minimum drops preemption noise.
         let ms = (0..5)
             .map(|_| {
                 let t0 = std::time::Instant::now();
@@ -1186,7 +1209,6 @@ mod tests {
             })
             .fold(f64::INFINITY, f64::min);
         let bound = if cfg!(debug_assertions) { 500.0 } else { 5.0 };
-        eprintln!("GRIDPATH-COST worst-case box: {ms:.2} ms per call");
         assert!(ms <= bound, "{ms:.2} ms > {bound} ms");
     }
 
@@ -1277,6 +1299,7 @@ mod tests {
         );
     }
 
+    /// Mirrors `leg_verified` in graph.rs: the leg observed clear both ways.
     fn crumb_join(g: &VoxelGrid, a: [f32; 3], b: [f32; 3], pol: CorridorPolicy) -> bool {
         g.corridor_clear_observed(a, b, pol) && g.corridor_clear_observed(b, a, pol)
     }

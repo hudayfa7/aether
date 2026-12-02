@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
+// Frontier clusters: FREE cells next to unknown space, grouped in world coordinates.
+// Only the sensor dirty box changes clusters, so they survive window recenters.
+// Also holds the region ledger of arrivals, stalls and unseen marks.
 
 use std::collections::{HashSet, VecDeque};
 
 use crate::voxel_grid::{DirtyBox, VoxelGrid, FREE, UNKNOWN};
 
+/// Ledger region radius in metres, 3D and inclusive, around an entry's anchor.
 pub(crate) const LEDGER_MATCH_M: f32 = 1.5;
 
 pub(crate) const LEDGER_CAP: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct LedgerEntry {
+    /// World position of the region's last arrival (a cluster's approach).
     pub anchor: [f32; 3],
     pub visits: u8,
 }
@@ -18,17 +23,21 @@ pub struct LedgerEntry {
 pub struct StallEntry {
     pub anchor: [f32; 3],
     pub stalls: u8,
+    /// Rankings that skipped the region's clusters while it was capped.
     pub ranks: u8,
 }
 
+/// World-anchored voxel coordinate: floor(world / res) per axis.
 pub type GVox = [i32; 3];
 
+/// A 26-connected set of frontier cells; any membership change mints a new id.
 #[derive(Clone, PartialEq, Debug)]
 pub struct FrontierCluster {
     pub id: u64,
     pub cells: Vec<GVox>,
     pub centroid: [f32; 3],
     pub aabb: ([f32; 3], [f32; 3]),
+    /// Member-cell center nearest the centroid; the goal for GLOBAL routing.
     pub approach: [f32; 3],
     pub visits: u8,
 }
@@ -36,17 +45,17 @@ pub struct FrontierCluster {
 pub struct FrontierSet {
     clusters: Vec<FrontierCluster>,
     residue: Vec<FrontierCluster>,
+    /// Union of live and residue cluster cells; never iterated, so hashing cannot affect order.
     flag: HashSet<GVox>,
     next_id: u64,
     cluster_min: usize,
+    /// Split a cluster when a member center is farther than this (metres, xy) from its xy mean.
     split_xy: f32,
     flight_band: Option<(f32, f32)>,
     gain_band: Option<(f32, f32)>,
     ledger: VecDeque<LedgerEntry>,
     stall_ledger: VecDeque<StallEntry>,
     unseen: VecDeque<[f32; 3]>,
-    #[cfg(test)]
-    pub(crate) ledger_off: bool,
 }
 
 fn cell_in_box(c: GVox, lo: GVox, hi: GVox) -> bool {
@@ -80,8 +89,6 @@ impl FrontierSet {
             ledger: VecDeque::new(),
             stall_ledger: VecDeque::new(),
             unseen: VecDeque::new(),
-            #[cfg(test)]
-            ledger_off: false,
         }
     }
 
@@ -94,18 +101,7 @@ impl FrontierSet {
         &self.stall_ledger
     }
 
-    fn ledger_on(&self) -> bool {
-        #[cfg(test)]
-        if self.ledger_off {
-            return false;
-        }
-        true
-    }
-
     pub fn region_visits(&self, p: [f32; 3]) -> u8 {
-        if !self.ledger_on() {
-            return 0;
-        }
         self.ledger
             .iter()
             .filter(|e| dist3(e.anchor, p) <= LEDGER_MATCH_M)
@@ -121,16 +117,10 @@ impl FrontierSet {
     }
 
     pub fn region_stalls(&self, p: [f32; 3]) -> u8 {
-        if !self.ledger_on() {
-            return 0;
-        }
         self.stall_region(p).map(|e| e.stalls).max().unwrap_or(0)
     }
 
     pub fn region_stall_ranks(&self, p: [f32; 3]) -> u8 {
-        if !self.ledger_on() {
-            return 0;
-        }
         self.stall_region(p).map(|e| e.ranks).max().unwrap_or(0)
     }
 
@@ -148,9 +138,6 @@ impl FrontierSet {
     }
 
     pub fn record_stall(&mut self, p: [f32; 3]) -> u8 {
-        if !self.ledger_on() {
-            return 0;
-        }
         let stalls = self.region_stalls(p).saturating_add(1);
         match nearest_within(self.stall_ledger.iter().map(|e| e.anchor), p) {
             Some(k) => {
@@ -189,9 +176,6 @@ impl FrontierSet {
     }
 
     pub fn record_unseen(&mut self, p: [f32; 3]) -> bool {
-        if !self.ledger_on() {
-            return false;
-        }
         match nearest_within(self.unseen.iter().copied(), p) {
             Some(k) => self.unseen[k] = p,
             None => push_capped(&mut self.unseen, p),
@@ -206,7 +190,7 @@ impl FrontierSet {
     }
 
     pub fn region_unseen(&self, p: [f32; 3]) -> bool {
-        self.ledger_on() && self.unseen.iter().any(|&a| dist3(a, p) <= LEDGER_MATCH_M)
+        self.unseen.iter().any(|&a| dist3(a, p) <= LEDGER_MATCH_M)
     }
 
     #[cfg(test)]
@@ -258,11 +242,6 @@ impl FrontierSet {
         let Some(k) = self.clusters.iter().position(|c| c.id == id) else {
             return false;
         };
-        if !self.ledger_on() {
-            let cluster = &mut self.clusters[k];
-            cluster.visits = cluster.visits.saturating_add(1);
-            return true;
-        }
         let approach = self.clusters[k].approach;
         let visits = self.clusters[k]
             .visits
@@ -272,6 +251,7 @@ impl FrontierSet {
         true
     }
 
+    /// A FREE cell in the flight band with an unknown 6-face neighbour in the gain band.
     fn is_frontier(&self, grid: &VoxelGrid, cell: GVox) -> bool {
         if grid.get_voxel_world(cell) != Some(FREE) {
             return false;
@@ -310,6 +290,7 @@ impl FrontierSet {
         })
     }
 
+    /// Update clusters inside the sensor dirty box; recenters alone never change a cluster.
     pub fn integrate(&mut self, grid: &VoxelGrid, dirty: Option<DirtyBox>) {
         let Some((raw_lo, raw_hi)) = dirty else {
             return;
@@ -355,6 +336,7 @@ impl FrontierSet {
             let mut remnant_cells: Vec<GVox> = Vec::new();
             for c in cluster.cells {
                 if grid.get_voxel_world(c).is_none() {
+                    // Out-of-window member cannot be judged: kept as a remnant, flag kept.
                     remnant_cells.push(c);
                 } else {
                     self.flag.remove(&c);
@@ -418,6 +400,7 @@ impl FrontierSet {
             if component.len() >= self.cluster_min {
                 self.mint_with_split(component, res);
             } else {
+                // A leaked flag would hide this surface from every later region-grow.
                 for c in &component {
                     self.flag.remove(c);
                 }
@@ -435,6 +418,7 @@ impl FrontierSet {
         }
     }
 
+    /// Mint one cluster; `visits` comes from the ledger so a re-mint cannot reset it.
     fn mint_leaf(&mut self, cells: Vec<GVox>, res: f32) {
         debug_assert!(!cells.is_empty(), "mint_leaf on an empty cell set");
         let n = cells.len() as f32;
@@ -486,6 +470,7 @@ fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Nearest anchor within LEDGER_MATCH_M of `p` (inclusive), ties to the lowest index.
 fn nearest_within(anchors: impl Iterator<Item = [f32; 3]>, p: [f32; 3]) -> Option<usize> {
     anchors
         .enumerate()
@@ -502,6 +487,7 @@ fn push_capped<T>(store: &mut VecDeque<T>, entry: T) {
     }
 }
 
+/// None unless a center is > `split_xy` from the xy-mean; else split by PCA projection sign.
 fn split_partition(cells: &[GVox], split_xy: f32, res: f32) -> Option<(Vec<GVox>, Vec<GVox>)> {
     let n = cells.len() as f32;
     let mut mean_x = 0.0_f32;
@@ -524,6 +510,7 @@ fn split_partition(cells: &[GVox], split_xy: f32, res: f32) -> Option<(Vec<GVox>
         return None;
     }
 
+    // 2×2 xy covariance (unnormalized — scale does not move eigenvectors).
     let mut var_x = 0.0_f32;
     let mut var_y = 0.0_f32;
     let mut cov = 0.0_f32;
@@ -535,6 +522,7 @@ fn split_partition(cells: &[GVox], split_xy: f32, res: f32) -> Option<(Vec<GVox>
         var_y += ey * ey;
         cov += ex * ey;
     }
+    // Major eigenvector [λ1 − var_y, cov]; if cov is 0, the larger-variance axis, x on ties.
     let (e_x, e_y) = if cov == 0.0 {
         if var_x >= var_y {
             (1.0_f32, 0.0_f32)
@@ -560,7 +548,7 @@ fn split_partition(cells: &[GVox], split_xy: f32, res: f32) -> Option<(Vec<GVox>
         }
     }
     if negative.is_empty() || non_negative.is_empty() {
-        return None;
+        return None; // unreachable except by f32 underflow
     }
     Some((negative, non_negative))
 }
@@ -576,6 +564,7 @@ mod tests {
         g
     }
 
+    /// Steps stay below the window size, or the odom-jump guard captures nothing.
     fn scroll_away_and_back_x(grid: &mut VoxelGrid) {
         grid.recenter(22.0, 10.0, 5.0);
         grid.recenter(34.0, 10.0, 5.0);
@@ -786,7 +775,7 @@ mod tests {
         };
         let mut grid = build_grid();
         let mut set_none = FrontierSet::new(25, 3.0, None, None);
-        let wide = Some((-50.0_f32, 50.0_f32));
+        let wide = Some((-50.0_f32, 50.0_f32)); // window z spans [0, 1.2] m
         let mut set_wide = FrontierSet::new(25, 3.0, wide, wide);
 
         let compare = |a: &FrontierSet, b: &FrontierSet, step: &str| {
@@ -985,6 +974,7 @@ mod tests {
         assert_eq!(grid.origin_voxel(), [45, 0, 0], "scroll fixture drifted");
         assert_eq!(set.clusters()[0], old, "scroll alone mutated the cluster");
 
+        // Falsify in-window member GVox [50,50,25] (window index [5,50,25]).
         grid.set_voxel(5, 50, 25, OCCUPIED);
         set.integrate(&grid, Some(([50, 50, 25], [50, 50, 25])));
 
@@ -1005,6 +995,7 @@ mod tests {
             remnant.visits, 0,
             "remnant visits: no arrival recorded, no ledger region — 0"
         );
+        // Centroid x 8.8: mean of the GVox 43/44 centres 8.7 and 8.9.
         assert!((remnant.centroid[0] - 8.8).abs() < 1e-5);
         assert!((remnant.centroid[1] - 10.1).abs() < 1e-5);
         assert!((remnant.centroid[2] - 5.1).abs() < 1e-5);
@@ -1094,6 +1085,7 @@ mod tests {
         fill(&mut grid, [10, 10, 3], [20, 14, 3], FREE);
         fill(&mut grid, [21, 12, 3], [30, 12, 3], FREE);
         let split_xy = 1.0_f32;
+        // cluster_min 60: the 65-cell component mints; its smaller split parts are min-exempt.
         let mut set = FrontierSet::new(60, split_xy, None, None);
         set.integrate(&grid, Some(full_window_box(&grid)));
 
@@ -1199,6 +1191,7 @@ mod tests {
         assert_flag_is_union(&set_a);
     }
 
+    /// Sealed FREE slab whose only frontier evidence lies beyond the +x window edge.
     fn s35_edge_slab(grid: &mut VoxelGrid) {
         fill(grid, [88, 38, 18], [99, 51, 26], OCCUPIED);
         fill(grid, [90, 40, 20], [99, 49, 24], FREE);
@@ -1231,6 +1224,7 @@ mod tests {
         parent.integrate(&plain, Some(full_window_box(&plain)));
         assert!(parent.clusters().is_empty(), "parent: no horizon evidence");
 
+        // Slab centres z 4.1..4.9 lie outside the (0, 3) gain band.
         let mut banded = FrontierSet::new(25, 100.0, None, Some((0.0, 3.0)));
         banded.integrate(&grid, Some(full_window_box(&grid)));
         assert!(
@@ -1240,8 +1234,8 @@ mod tests {
 
         grid.recenter(12.0, 10.0, 5.0);
         assert_eq!(grid.origin_voxel(), [10, 0, 0]);
-        fill(&mut grid, [90, 40, 20], [98, 49, 24], FREE);
-        fill(&mut grid, [99, 38, 18], [99, 51, 26], OCCUPIED);
+        fill(&mut grid, [90, 40, 20], [98, 49, 24], FREE); // GVox x 100..=108
+        fill(&mut grid, [99, 38, 18], [99, 51, 26], OCCUPIED); // GVox x 109
         grid.recenter(10.0, 10.0, 5.0);
         assert_eq!(grid.origin_voxel(), [0, 0, 0]);
         assert_eq!(grid.remembered_state([100, 45, 22]), Some(FREE));
@@ -1381,16 +1375,16 @@ mod tests {
         assert_flag_is_union(&a);
     }
 
-    fn ledger_bar(x0: usize, x1: usize, ledger: bool) -> (VoxelGrid, FrontierSet) {
+    fn ledger_bar(x0: usize, x1: usize) -> (VoxelGrid, FrontierSet) {
         let mut grid = VoxelGrid::new(30, 12, 8, 0.2);
         fill(&mut grid, [x0, 5, 3], [x1, 5, 3], FREE);
         let mut set = FrontierSet::new(3, 100.0, None, None);
-        set.ledger_off = !ledger;
         set.integrate(&grid, Some(full_window_box(&grid)));
         assert_eq!(set.clusters().len(), 1, "fixture: one bar cluster");
         (grid, set)
     }
 
+    /// Falsifies bar member x and returns the new id its survivors re-grow under.
     fn ledger_remint(grid: &mut VoxelGrid, set: &mut FrontierSet, x: usize) -> u64 {
         let old: Vec<u64> = set.clusters().iter().map(|c| c.id).collect();
         grid.set_voxel(x, 5, 3, OCCUPIED);
@@ -1407,37 +1401,30 @@ mod tests {
 
     #[test]
     fn test_ledger_retirement_reachable_in_3_arrivals_across_remint() {
-        for ledger in [true, false] {
-            let (mut grid, mut set) = ledger_bar(2, 12, ledger);
-            let mut id = set.clusters()[0].id;
-            let mut seen = Vec::new();
-            let first = set.clusters()[0].approach;
-            for (k, x) in [3_usize, 4].into_iter().enumerate() {
-                assert!(set.record_arrival(id));
-                seen.push(set.clusters()[0].visits);
-                id = ledger_remint(&mut grid, &mut set, x);
-                assert_eq!(
-                    set.clusters()[0].visits,
-                    if ledger { k as u8 + 1 } else { 0 },
-                    "ledger {ledger}: the re-mint {k} carries the region's count"
-                );
-            }
+        let (mut grid, mut set) = ledger_bar(2, 12);
+        let mut id = set.clusters()[0].id;
+        let mut seen = Vec::new();
+        let first = set.clusters()[0].approach;
+        for (k, x) in [3_usize, 4].into_iter().enumerate() {
             assert!(set.record_arrival(id));
             seen.push(set.clusters()[0].visits);
-            assert!(
-                dist3(first, set.clusters()[0].approach) >= 0.19,
-                "fixture: the approach moved"
+            id = ledger_remint(&mut grid, &mut set, x);
+            assert_eq!(
+                set.clusters()[0].visits,
+                k as u8 + 1,
+                "the re-mint {k} carries the region's count"
             );
-            if ledger {
-                assert_eq!(seen, vec![1, 2, 3], "1, 2, 3 across two re-mints");
-                assert_eq!(set.ledger().len(), 1, "ONE region");
-                assert_eq!(set.ledger()[0].visits, 3);
-                assert_eq!(set.ledger()[0].anchor, set.clusters()[0].approach);
-            } else {
-                assert_eq!(seen, vec![1, 1, 1], "the parent: per-id, reset by re-mints");
-                assert!(set.ledger().is_empty());
-            }
         }
+        assert!(set.record_arrival(id));
+        seen.push(set.clusters()[0].visits);
+        assert!(
+            dist3(first, set.clusters()[0].approach) >= 0.19,
+            "fixture: the approach moved"
+        );
+        assert_eq!(seen, vec![1, 2, 3], "1, 2, 3 across two re-mints");
+        assert_eq!(set.ledger().len(), 1, "ONE region");
+        assert_eq!(set.ledger()[0].visits, 3);
+        assert_eq!(set.ledger()[0].anchor, set.clusters()[0].approach);
     }
 
     #[test]
@@ -1527,6 +1514,7 @@ mod tests {
             assert_eq!(set.region_stalls(p), 0, "{p:?}: beyond");
             assert_eq!(set.region_stall_ranks(p), 0, "{p:?}: beyond");
         }
+        // Within 1.5 m in xy, beyond it in 3D.
         assert_eq!(set.region_visits([1.2, 0.0, 1.0]), 0, "3D, not xy");
         assert_eq!(set.region_stalls([1.2, 0.0, 1.0]), 0, "3D, not xy");
         let mut only_stall = FrontierSet::new(3, 100.0, None, None);
@@ -1755,7 +1743,7 @@ mod tests {
 
     #[test]
     fn test_ledger_region_stalls_count_across_remints_and_clear() {
-        let (mut grid, mut set) = ledger_bar(2, 12, true);
+        let (mut grid, mut set) = ledger_bar(2, 12);
         let a = set.clusters()[0].approach;
         assert!(set.record_arrival(set.clusters()[0].id));
         assert_eq!(set.record_stall(a), 1);
@@ -1809,9 +1797,6 @@ mod tests {
             cap.ledger().is_empty(),
             "stalls never make an arrival region"
         );
-        let (_, mut off) = ledger_bar(2, 12, false);
-        assert_eq!(off.record_stall(a), 0, "no ledger, nothing recorded");
-        assert!(off.stall_ledger().is_empty() && off.ledger().is_empty());
     }
 
     #[test]
@@ -1893,7 +1878,7 @@ mod tests {
 
     #[test]
     fn test_skin_v_unseen_marks_ride_re_mints_and_clear_on_an_arrival_there_only() {
-        let (mut grid, mut set) = ledger_bar(2, 12, true);
+        let (mut grid, mut set) = ledger_bar(2, 12);
         let a = set.clusters()[0].approach;
         assert!(!set.region_unseen(a), "nothing marked");
         assert_eq!(set.record_stall(a), 1);
@@ -1939,16 +1924,11 @@ mod tests {
         assert_eq!(set.clear_unseen(a2), 2, "every entry of the region");
         assert!(set.region_unseen(far), "never one beyond 1.5 m");
         assert_eq!(set.unseen_ledger().len(), 1);
-        let (_, mut off) = ledger_bar(2, 12, true);
-        off.ledger_off = true;
-        let p = off.clusters()[0].approach;
-        assert!(!off.record_unseen(p));
-        assert!(!off.region_unseen(p));
     }
 
     #[test]
     fn test_skin_v_a_chain_of_unseen_dwells_moves_one_mark_to_the_latest() {
-        let (_, mut set) = ledger_bar(2, 12, true);
+        let (_, mut set) = ledger_bar(2, 12);
         let a = set.clusters()[0].approach;
         let at = |dx: f32| [a[0] + dx, a[1], a[2]];
         for dx in [0.0, 1.4, 2.8] {

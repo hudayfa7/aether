@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Importing aether_pilot.altitude must not pull in ROS or PX4 modules."""
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ _BANNED_PREFIXES = (
     "builtin_interfaces",
 )
 
+# Runs in a fresh interpreter: other tests may already have loaded rclpy in this one.
 _CHILD_SCRIPT = """\
 import json
 import sys

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Pure crash-guard triggers (sustained tilt, odometry jumps); no ROS or PX4 imports."""
 import math
 from typing import Optional, Sequence
 
@@ -20,6 +21,7 @@ def tilt_angle_rad(
     qy: float,
     qz: float,
 ) -> Optional[float]:
+    """Tilt from world-up in [0, pi] for a w-first quaternion; None if non-finite or zero."""
     if not (
         math.isfinite(qw)
         and math.isfinite(qx)
@@ -62,11 +64,3 @@ def is_odom_insane(
         jump_floor_m, speed_margin * max_velocity * max(dt_sec, 0.0)
     )
     return math.dist(new_pos, prev_pos) >= allowance_m
-
-
-def update_crash_latch(
-    already_latched: bool,
-    tilt_fired: bool,
-    odom_fired: bool,
-) -> bool:
-    return bool(already_latched or tilt_fired or odom_fired)

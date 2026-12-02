@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Rooms entered: a sustained dwell well inside the room plus a doorway crossing into it."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

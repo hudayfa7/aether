@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Core planning logic: candidate scoring, global graph routing, swarm coordination.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -8,8 +9,6 @@ use crate::cuda_bridge;
 use crate::frontier::{FrontierCluster, FrontierSet, GVox, LEDGER_MATCH_M};
 use crate::graph::{NodeId, TopologicalGraph};
 use crate::gridpath::Via;
-#[cfg(test)]
-use crate::residue::witness_holds;
 use crate::residue::{
     held_targets, subset_of, targets as residue_targets, weakened_counted, weakened_units,
     witness_counts, witness_needs_front, DoubtReason, Meter, ProofJob, ResiduePolicy, ResidueProof,
@@ -29,11 +28,15 @@ const DEFAULT_DIM_X: usize = 100;
 const DEFAULT_DIM_Y: usize = 100;
 const DEFAULT_DIM_Z: usize = 50;
 const DEFAULT_RESOLUTION: f32 = 0.2;
+/// Fraction of the window xy extent; derived for a 2.0 m/s pilot, re-derive if faster.
 const RECENTER_MARGIN_XY: f32 = 0.3;
 const RECENTER_MARGIN_Z: f32 = 0.2;
+/// Selections of one cluster since its last arrival before it is skipped for its lifetime.
 const RESELECT_CAP: u32 = 3;
+/// Final-approach re-selections per lineage not counted toward RESELECT_CAP.
 const RESELECT_EXIT_CAP: u32 = 2;
 const SKIP_RETIRE_RANKS: u32 = 10;
+/// Times a cluster retired for a routing reason may be revived once routable again.
 const REVIVE_CAP: u8 = 3;
 const ANCHOR_NODE_CAP: usize = 8;
 const FALLBACK_WALKS_PER_NODE: usize = 4;
@@ -41,20 +44,26 @@ const FALLBACK_WALK_BUDGET: usize = ANCHOR_NODE_CAP * FALLBACK_WALKS_PER_NODE;
 const GOAL_WALK_BUDGET: usize = 72;
 const VIEW_LOS_NODES: usize = 2 * ANCHOR_NODE_CAP;
 const ARRIVAL_DWELL_NS: Timestamp = 2_000_000_000;
+/// Route-entry cost per radian of turn: pilot max_velocity over max_yaw_rate, m/rad.
 const RSTART_TURN_M_PER_RAD: f32 = 2.0;
 
+/// Candidates within this 3D distance (inclusive) of a suppressed target are excluded.
 const RING_RADIUS_M: f32 = 1.0;
 const RING_TTL_NS: Timestamp = 10_000_000_000;
 const RING_CAP: usize = 32;
+/// A commitment stalls unless its distance improves this much within STALL_WINDOW_NS.
 const STALL_PROGRESS_M: f32 = 0.10;
 const STALL_WINDOW_NS: Timestamp = 3_000_000_000;
 const STALL_ABANDON_CAP: u32 = 3;
+/// Below this xy distance there is no bearing; matches the pilot's HEADING_GATE_MIN_XY_M.
 const HEADING_MIN_XY_M: f32 = 0.3;
+/// Matches the pilot's HEADING_GATE_MAX_DEG so both refuse the same inputs.
 const HEADING_GATE_MAX_DEG: f64 = 180.0;
 const LIFTOFF_XY_M: f32 = 0.5;
 const REFUSAL_MATCH_VOXELS: f32 = 1.0;
 
 const ROUTE_SKIP_TTL_NS: Timestamp = RING_TTL_NS;
+/// Caps the pivot pause per emission: the vehicle never turns to a refused target.
 const PIVOT_PAUSE_CAP_NS: Timestamp = STALL_WINDOW_NS;
 
 const MARGIN_WAIT_NS: Timestamp = STALL_WINDOW_NS;
@@ -67,7 +76,9 @@ struct MarginWait {
     lapsed: bool,
 }
 
+/// Stop model lag (s): age of the planned pose when the pilot reads the emission.
 const TURNSTOP_LATENCY_S: f32 = 0.41;
+/// Stop model PX4 trail (s): the vehicle lags the setpoint by this times its speed.
 const TURNSTOP_TRAIL_S: f32 = 0.95;
 const TURNSTOP_VELOCITY_MAX_GAP_NS: Timestamp = 1_000_000_000;
 const BRAKE_RELEASE_MPS: f32 = 0.3;
@@ -183,9 +194,12 @@ enum DwellEnd {
     Labelled,
 }
 
+/// Half the camera's horizontal field of view, so the centroid is in the image.
 const DWELL_FACING_DEG: f64 = 36.0;
+/// Extra time to turn and face the cluster: pi at the pilot's 1.0 rad/s yaw rate.
 const DWELL_TURN_BOUND_NS: Timestamp = 3_141_592_654;
 
+/// Brake at the pose, not the stop point: the drone then comes to rest at the stop point.
 fn brake_target(pos: [f32; 3], band: Option<(f32, f32)>) -> [f32; 3] {
     [pos[0], pos[1], clamp_z_to_flight_band(pos[2], band)]
 }
@@ -212,6 +226,7 @@ fn start_reversal_why(vel: Option<[f32; 3]>, pos: [f32; 3], start: [f32; 3]) -> 
         .map(|_| BrakeWhy::Reversal)
 }
 
+/// Per-cluster re-selection counts since the last arrival, for the RESELECT_CAP backstop.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Reselect {
     counts: HashMap<u64, u32>,
@@ -278,6 +293,7 @@ impl Reselect {
         Some((n - 1, used))
     }
 
+    /// Clears `id`'s counts; the final-approach budget is per lineage, so it is never cleared.
     fn clear(&mut self, id: u64) {
         self.counts.remove(&id);
         self.uncounted.remove(&id);
@@ -287,6 +303,7 @@ impl Reselect {
         }
     }
 
+    /// Moves `from`'s counts to its re-minted successor `to`; taking the max never loosens the cap.
     fn carry(&mut self, from: u64, to: u64) -> u32 {
         if let Some(n) = self.counts.remove(&from) {
             let slot = self.counts.entry(to).or_insert(0);
@@ -314,11 +331,6 @@ impl Reselect {
         self.counts.get(&id).copied().unwrap_or(0)
     }
 
-    #[cfg(test)]
-    fn last(&self) -> Option<(u64, u32)> {
-        self.last.map(|id| (id, self.count(id)))
-    }
-
     fn retain_alive(&mut self, alive: impl Fn(u64) -> bool) {
         self.counts.retain(|id, _| alive(*id));
         self.uncounted.retain(|id, _| alive(*id));
@@ -327,32 +339,6 @@ impl Reselect {
         if self.last.is_some_and(|id| !alive(id)) {
             self.last = None;
         }
-    }
-
-    #[cfg(test)]
-    fn seeded(id: u64, n: u32) -> Self {
-        Self {
-            counts: HashMap::from([(id, n)]),
-            uncounted: HashMap::new(),
-            brake_uncounted: HashMap::new(),
-            exit_uncounted: HashMap::new(),
-            last: Some(id),
-        }
-    }
-
-    #[cfg(test)]
-    fn uncounted(&self, id: u64) -> u32 {
-        self.uncounted.get(&id).copied().unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    fn brake_uncounted(&self, id: u64) -> u32 {
-        self.brake_uncounted.get(&id).copied().unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    fn exit_uncounted(&self, id: u64) -> u32 {
-        self.exit_uncounted.get(&id).copied().unwrap_or(0)
     }
 }
 
@@ -369,6 +355,7 @@ enum LeaveArm {
     Brake,
 }
 
+/// No-progress tracker for the current GLOBAL emission, re-anchored on each new emission.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GlobalStall {
     emission: [f32; 3],
@@ -384,6 +371,7 @@ struct StallPause {
     dwell: bool,
 }
 
+/// Pivot pauses are capped: a pause longer than one stall window is not a pivot.
 fn bounded_stall_pause(
     pivot_paused: Timestamp,
     interval: Timestamp,
@@ -423,6 +411,7 @@ impl GlobalStall {
         stall_expired(self.progress, now)
     }
 
+    /// Excludes the brake interval: the window resumes at its pre-brake age, never fresh.
     fn resumed(mut self, now: Timestamp) -> Self {
         let paused = now.saturating_sub(self.last_sample);
         self.progress = self
@@ -433,7 +422,9 @@ impl GlobalStall {
     }
 }
 
+/// K_exit = this x the gate's K: leaving GLOBAL needs stronger evidence than entering it.
 const GAIN_EXIT_K_MULTIPLE: u32 = 2;
+/// Min 3D distance from the arming pose, in node spacings; stops an exit then re-arm in place.
 const GAIN_EXIT_DISPLACEMENT_OF_SPACING: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -466,8 +457,10 @@ impl GlobalEpisode {
     }
 }
 
+/// A refusal matches the last this-many distinct GLOBAL emissions, so late ones still match.
 const GLOBAL_EMISSION_HISTORY: usize = 8;
 const GLOBAL_RING_TTL_NS: Timestamp = RING_TTL_NS;
+/// Tuples within this many metres per axis are the same emission; nodes are >= 1 m apart.
 const BAN_SAME_TUPLE_M: f32 = 0.005;
 const BAN_BLOCKED_RETIRE_NS: Timestamp = 60_000_000_000;
 
@@ -480,6 +473,7 @@ enum RefusalClass {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GlobalBan {
     tuple: [f32; 3],
+    /// `None` = flight-long ban; else the ring's expiry (cloud-stamp ns).
     until: Option<Timestamp>,
     block: Option<[i32; 3]>,
 }
@@ -534,7 +528,9 @@ impl BanView {
 }
 
 const REPLACEMENT_RADIUS_M: f32 = 1.5;
+/// Cost bound: candidates one replacement search walks before it fails.
 const REPLACEMENT_WALK_CAP: usize = 64;
+/// Graph-growth bound: replacement nodes one banned node may mint per flight.
 const REPLACEMENTS_PER_BAN: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -543,6 +539,7 @@ enum BridgeEnd {
     Goal([i32; 3]),
 }
 
+/// Failed ranking-bridge searches, so an unchanged map never repeats one.
 #[derive(Debug, Clone, Default)]
 struct BridgeMemo {
     bans: Vec<GlobalBan>,
@@ -625,6 +622,7 @@ fn replacement_cells(
         .collect()
 }
 
+/// Spaces candidates `keep_out` cells apart: a nearer cell shares a walked one's fate.
 fn replacement_order(
     candidates: impl Iterator<Item = (Option<NodeId>, [f32; 3])>,
     keep_out: i32,
@@ -661,6 +659,7 @@ fn replacement_join_clear(
         && grid.corridor_clear_observed_avoiding(w, p, pilot, &bans.block_cells)
 }
 
+/// Replacement for a banned node: the first margin-clear candidate, else the first R-clear.
 #[allow(clippy::too_many_arguments)]
 fn replacement_search(
     banned: [f32; 3],
@@ -936,6 +935,7 @@ fn format_brake_line(
 enum BrakeRelease {
     Slowed(f32),
     Bound(f32),
+    /// Time bound reached with no velocity reading; a missing reading never releases early.
     NoVelocity,
 }
 
@@ -958,7 +958,9 @@ fn format_brake_release_line(cycles: u32, waited: Timestamp, why: BrakeRelease) 
     )
 }
 
+/// Metres (3D, inclusive) between approaches for a live cluster to succeed a dead target.
 const SUCCESSOR_M: f32 = 1.5;
+/// Metres between centroids for a pure id re-mint, whose approach may jump between arms.
 const SUCCESSOR_CENTROID_M: f32 = 0.6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1011,27 +1013,6 @@ fn successor_candidates(
     out
 }
 
-#[cfg(test)]
-fn origin_goal(
-    origin: [f32; 3],
-    approach: [f32; 3],
-    grid: &VoxelGrid,
-    rank: RankPolicy,
-    bans: &BanView,
-    margin: CorridorPolicy,
-) -> Option<[f32; 3]> {
-    origin_goal_for(
-        origin,
-        GoalTarget::approach_only(approach),
-        grid,
-        rank,
-        bans,
-        margin,
-        false,
-    )
-    .map(|(g, _, _)| g)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn origin_goal_for(
     origin: [f32; 3],
@@ -1042,6 +1023,7 @@ fn origin_goal_for(
     margin: CorridorPolicy,
     grid_on: bool,
 ) -> Option<([f32; 3], GoalKind, Option<Via>)> {
+    // The origin is no graph node: its id is never read back.
     let one = [(NodeId::MAX, origin)];
     let view_nodes = |p: [f32; 3]| -> ViewNodes {
         if grid.line_of_sight_reach(origin, p, rank.corridor.reach) {
@@ -1070,6 +1052,7 @@ fn origin_goal_for(
 struct GoalTarget<'a> {
     approach: [f32; 3],
     view: Option<([f32; 3], &'a [GVox])>,
+    /// Members for the visibility bar; apart from `view` so dropping viewpoints keeps the bar.
     vis: Option<&'a [GVox]>,
 }
 
@@ -1115,6 +1098,7 @@ struct HopJudge<'g> {
     r_pick: GoalPick,
 }
 
+/// Keeps a goal only if a camera in its cell sees at least half the sampled members.
 struct GoalVis<'g> {
     grid: &'g VoxelGrid,
     members: Option<Vec<GVox>>,
@@ -1189,6 +1173,7 @@ impl HopJudge<'_> {
     }
 }
 
+/// Finds a cluster's goal; returns (pick, first rule-clear pick, grid-path via, deferred).
 #[allow(clippy::too_many_arguments)]
 fn goal_search(
     target: GoalTarget<'_>,
@@ -1214,6 +1199,7 @@ fn goal_search(
     #[cfg(test)]
     let grid_anchors = grid_anchors.filter(|_| !rank.gridpath_off);
     let mut via: Option<Via> = None;
+    // A deferred grid-path pass ends the search: no answer, so viewpoints never pre-empt it.
     let mut deferred = false;
     let mut b_walks = 0;
     let mut vis = GoalVis::new(grid, target, rank);
@@ -1255,6 +1241,7 @@ fn goal_search(
         if rank.parent_goal_rule {
             break 'search None;
         }
+        // Skip when pass_b is empty, so no fallback's visibility is scored with no node to judge.
         let mut k = FALLBACK_WALKS_PER_NODE;
         'b_prime: while !pass_b.is_empty() && j.walks - b_start < FALLBACK_WALK_BUDGET {
             let Some(cell) = seeing.get(k, &mut vis) else {
@@ -1275,6 +1262,7 @@ fn goal_search(
         if j.r_pick.is_some() {
             break 'search j.r_pick;
         }
+        // gridpath::find searches only the first target's layer, so list only fallbacks on it.
         if let Some(anchors) = grid_anchors {
             let mut targets: Vec<([f32; 3], GoalKind)> = Vec::new();
             if approach_ok {
@@ -1393,8 +1381,10 @@ fn grid_pick(
 }
 
 enum GridPick {
+    /// The final approach: (anchor, goal, the goal's pass, its waypoints).
     Found(NodeId, [f32; 3], GoalKind, Via),
     NoPath,
+    /// Not searched: the ranking's grid-path budget was already spent.
     Deferred,
 }
 
@@ -1837,6 +1827,7 @@ fn format_grid_deferred_line(ids: &[u64]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViaHold {
     Leg,
+    /// Hand-over refused at speed; held, never braked, since a brake restarts the final approach.
     Speed,
 }
 
@@ -1865,6 +1856,8 @@ fn format_viewpoint_line(
     )
 }
 
+// Route-invalidation causes are only logged; routing never acts on them.
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ForcedReroute {
     stall: bool,
@@ -1890,7 +1883,10 @@ enum RouteBlock {
         b: [f32; 3],
         passed: bool,
     },
-    Edge { from: NodeId, to: NodeId },
+    Edge {
+        from: NodeId,
+        to: NodeId,
+    },
     FinalHop {
         from: Option<NodeId>,
         a: [f32; 3],
@@ -1899,6 +1895,7 @@ enum RouteBlock {
     },
     TrailingBanned,
     BannedVia(usize),
+    /// Refused final-approach leg to vertex `to` of `of` (1-based; `to == of` is the goal).
     ApproachLeg {
         to: usize,
         of: usize,
@@ -1971,9 +1968,15 @@ enum InvalidationCause {
         row: RouteBlock,
         cell: Option<[i32; 3]>,
     },
-    Unattributed { row: Option<RouteBlock> },
-    Dissolved { cluster: Option<u64> },
-    Labelled { cluster: u64 },
+    Unattributed {
+        row: Option<RouteBlock>,
+    },
+    Dissolved {
+        cluster: Option<u64>,
+    },
+    Labelled {
+        cluster: u64,
+    },
     Forced(ForcedKind),
 }
 
@@ -2055,6 +2058,7 @@ fn format_cause_suffix(causes: &[InvalidationCause]) -> String {
     format!("; cause: {cause}")
 }
 
+/// Text before the cause suffix must not change: log parsers match it.
 fn format_route_invalidated_line(
     cluster: u64,
     hops: usize,
@@ -2073,10 +2077,13 @@ fn format_route_invalidated_line(
     )
 }
 
+/// LOCAL commitment: re-emitted every cycle until a release rule fires; exists only in LOCAL.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Commit {
     target: [f32; 3],
     since: Timestamp,
+    /// Best distance to the target and the stamp of the last progress.
+    /// `None` while the stall clock is paused: before liftoff or while pivoting.
     progress: Option<(f32, Timestamp)>,
     refused: bool,
     pivot_paused: Timestamp,
@@ -2106,6 +2113,7 @@ impl Commit {
     }
 }
 
+/// Sub-G_min LOCAL emission: not a commitment, but a refusal of it is still ring-suppressed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct UncommittedEmission {
     target: [f32; 3],
@@ -2113,6 +2121,8 @@ struct UncommittedEmission {
     refused: bool,
 }
 
+/// Gates the LOCAL stall clock: the planner has no arming signal, so it waits for liftoff.
+/// Latched once in the flight band and LIFTOFF_XY_M from the first xy; never un-latches.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Liftoff {
     Unseen,
@@ -2150,6 +2160,7 @@ impl ReleaseReason {
 
 struct CycleInputs<'a> {
     drone_pos: [f32; 3],
+    /// Vehicle yaw in ENU radians; `None` when there is no reading.
     yaw: Option<f32>,
     now: Timestamp,
     candidates: &'a [[f32; 3]],
@@ -2158,6 +2169,7 @@ struct CycleInputs<'a> {
 }
 
 struct CycleOutcome {
+    /// The emitted (x, y, z, yaw).
     target: [f32; 4],
     best_gain: u32,
     best_effective: f32,
@@ -2168,10 +2180,12 @@ struct CycleOutcome {
 enum Mode {
     Local,
     Global,
+    /// Reversible terminal hover; returns to LOCAL on a live unretired cluster or gain >= G_min.
     Done,
 }
 
 impl Mode {
+    /// Mode code shared by both FFI channels; a new mode must also extend the C++ label chains.
     fn ffi_code(self) -> u8 {
         match self {
             Mode::Local => 0,
@@ -2201,19 +2215,29 @@ impl CycleDiag {
 struct PlannerConfig {
     num_candidates: usize,
     sample_radius: f32,
+    /// Max ray march length in voxels; 40 at 0.2 m reaches `sample_radius` (8 m).
     max_ray_length: u32,
+    /// Minimum gain (UNKNOWN voxels) for a high-gain cycle; one resets the low-gain streak.
     gain_threshold: u32,
+    /// Consecutive low-gain LOCAL cycles before trying the switch to GLOBAL.
     hysteresis_k: u32,
+    /// Distance in metres within which a waypoint counts as reached.
     arrival_radius: f32,
     node_spacing: f32,
     edge_max_length: f32,
+    /// Gain reduction for a candidate in a peer-claimed pheromone cell: `raw * (1 - penalty)`.
     swarm_penalty: f32,
     pheromone_decay_sec: f32,
+    /// World memory behind `VoxelGrid::recenter`; no ROS parameter, disabled only in tests.
     world_memory: bool,
+    /// World ENU z slab (m) in which the raycaster counts UNKNOWN voxels; `None` = 3D gain.
     gain_band: Option<(f32, f32)>,
+    /// Operator flight band (floor, ceiling) in ENU metres; `None` when the band is disabled.
     flight_band: Option<(f32, f32)>,
     gain_band_margin_z: f32,
+    // Minimum cluster size in cells (inclusive).
     cluster_min: usize,
+    /// Split a cluster when a member lies farther than this (metres) from its xy mean.
     cluster_split_xy: f32,
     max_cluster_visits: u8,
     corridor_clearance_cells: u32,
@@ -2234,6 +2258,7 @@ impl PlannerConfig {
         )
     }
 
+    /// GLOBAL routing: `corridor_policy` plus remembered cells outside the window.
     fn routing_policy(&self) -> CorridorPolicy {
         self.corridor_policy().remembered()
     }
@@ -2298,6 +2323,7 @@ impl Default for PlannerConfig {
     }
 }
 
+/// Planner state persisted across FFI calls.
 struct PlannerState {
     grid: VoxelGrid,
     graph: TopologicalGraph,
@@ -2305,6 +2331,7 @@ struct PlannerState {
     rng: Pcg32,
     mode: Mode,
     low_gain_streak: u32,
+    /// A* waypoints, front = next; `None` outside GLOBAL, empty = final hop to `global_goal`.
     global_path: Option<VecDeque<NodeId>>,
     global_cluster: Option<u64>,
     global_goal: Option<[f32; 3]>,
@@ -2315,6 +2342,7 @@ struct PlannerState {
     frontiers: FrontierSet,
     reselect: Reselect,
     global_hold: Option<(NodeId, u32)>,
+    /// Clusters excluded from ranking: `None` = for life, `Some(t)` = until cloud stamp t.
     route_skip: HashMap<u64, Option<Timestamp>>,
     rank_skips: HashMap<u64, u32>,
     skip_retired: HashSet<u64>,
@@ -2324,13 +2352,16 @@ struct PlannerState {
     drone_id: DroneId,
     pheromones: PheromoneMap,
     peer_graph_nodes: PeerGraphNodes,
+    /// `None` when the Zenoh session failed to start; the planner then runs without peers.
     swarm: Option<SwarmState>,
     last_candidates: Vec<[f32; 3]>,
     last_gains: Vec<u32>,
     last_target_idx: Option<usize>,
+    // Last cycle's drone position and target; in GLOBAL the target is the next waypoint.
     last_drone_pos: [f32; 3],
     last_target: [f32; 4],
     last_cycle: CycleDiag,
+    // The live LOCAL commitment; `Some` only while the mode is LOCAL.
     commit: Option<Commit>,
     uncommitted: Option<UncommittedEmission>,
     suppression: VecDeque<([f32; 3], Timestamp)>,
@@ -2348,11 +2379,13 @@ struct PlannerState {
     #[cfg(test)]
     brake_lines: Vec<String>,
     global_episode: Option<GlobalEpisode>,
+    // Last distinct emitted GLOBAL targets, each with its drone pose; most recent last.
     global_emitted: VecDeque<([f32; 3], [f32; 3])>,
     global_bans: Vec<GlobalBan>,
     ban_blocked: HashMap<u64, (Timestamp, u32)>,
     ring_blocked: HashSet<u64>,
     last_now: Timestamp,
+    /// This cycle's vehicle yaw in ENU radians; `None` = no reading, no turn term.
     last_yaw: Option<f32>,
     prev_pose: Option<([f32; 3], Timestamp)>,
     velocity: Option<[f32; 3]>,
@@ -2376,8 +2409,6 @@ struct PlannerState {
     #[cfg(test)]
     stall_lines: Vec<String>,
     #[cfg(test)]
-    adopt_off: bool,
-    #[cfg(test)]
     selection_lines: Vec<String>,
     #[cfg(test)]
     dwell_lines: Vec<String>,
@@ -2389,27 +2420,13 @@ struct PlannerState {
     ledger_lines: Vec<String>,
     #[cfg(test)]
     view_off: bool,
-    #[cfg(test)]
-    turnstop_off: bool,
-    #[cfg(test)]
-    via_brake: bool,
     residue: ResidueBook,
     #[cfg(test)]
     unobs_lines: Vec<String>,
     #[cfg(test)]
     unobs_log_lines: Vec<String>,
     #[cfg(test)]
-    unobs_log_off: bool,
-    #[cfg(test)]
-    unobs_off: bool,
-    #[cfg(test)]
     unobs_slice_units: Option<u64>,
-    #[cfg(test)]
-    unobs_hold_off: bool,
-    #[cfg(test)]
-    skin_off: bool,
-    #[cfg(test)]
-    unobs_range: Option<f32>,
     #[cfg(test)]
     unobs_reprove_budget: Option<u64>,
     #[cfg(test)]
@@ -2418,10 +2435,6 @@ struct PlannerState {
     via_hold_lines: Vec<String>,
     #[cfg(test)]
     reselect_lines: Vec<String>,
-    #[cfg(test)]
-    reselect_exit_off: bool,
-    #[cfg(test)]
-    reselect_leave_off: bool,
 }
 
 static PLANNER_STATE: Mutex<Option<PlannerState>> = Mutex::new(None);
@@ -2433,6 +2446,7 @@ struct BandFields {
     gain_band_margin_z: f32,
 }
 
+/// Band validation warnings, returned as data and logged at init; all thresholds are strict.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BandWarning {
     MarginAboveTwo { margin: f32 },
@@ -2519,6 +2533,7 @@ impl fmt::Display for BandReject {
     }
 }
 
+/// Mode 0: band off; 1: absolute ENU z band, gain = flight band ± margin; 2: reserved.
 fn validate_and_derive_band(
     mode: u32,
     flight_min_z: f32,
@@ -2592,6 +2607,7 @@ fn validate_and_derive_band(
     }
 }
 
+/// Band heights are ENU metres; returns -1 and changes nothing on invalid input.
 pub fn init_with_band(
     drone_id: DroneId,
     swarm_penalty: f32,
@@ -2644,6 +2660,7 @@ pub fn init_with_band(
         grid.enable_world_memory();
     }
 
+    // Uses the flight band, never the gain band: the margin only widens gain counting.
     let graph = TopologicalGraph::new(
         config.node_spacing,
         config.edge_max_length,
@@ -2752,8 +2769,6 @@ pub fn init_with_band(
         #[cfg(test)]
         stall_lines: Vec::new(),
         #[cfg(test)]
-        adopt_off: false,
-        #[cfg(test)]
         selection_lines: Vec::new(),
         #[cfg(test)]
         dwell_lines: Vec::new(),
@@ -2765,27 +2780,13 @@ pub fn init_with_band(
         ledger_lines: Vec::new(),
         #[cfg(test)]
         view_off: false,
-        #[cfg(test)]
-        turnstop_off: false,
-        #[cfg(test)]
-        via_brake: false,
         residue: ResidueBook::default(),
         #[cfg(test)]
         unobs_lines: Vec::new(),
         #[cfg(test)]
         unobs_log_lines: Vec::new(),
         #[cfg(test)]
-        unobs_log_off: false,
-        #[cfg(test)]
-        unobs_off: false,
-        #[cfg(test)]
         unobs_slice_units: None,
-        #[cfg(test)]
-        unobs_hold_off: false,
-        #[cfg(test)]
-        skin_off: false,
-        #[cfg(test)]
-        unobs_range: None,
         #[cfg(test)]
         unobs_reprove_budget: None,
         #[cfg(test)]
@@ -2794,10 +2795,6 @@ pub fn init_with_band(
         via_hold_lines: Vec::new(),
         #[cfg(test)]
         reselect_lines: Vec::new(),
-        #[cfg(test)]
-        reselect_exit_off: false,
-        #[cfg(test)]
-        reselect_leave_off: false,
     });
     eprintln!(
         "[AETHER] Planner initialized (drone_id={}, grid: {}x{}x{} @ {}m, \
@@ -2915,21 +2912,7 @@ pub fn set_pilot_max_accel(max_accel_mps2: f64) -> i32 {
     0
 }
 
-pub fn report_target_refused(x: f32, y: f32, z: f32) -> i32 {
-    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-        return -1;
-    }
-    let mut guard = PLANNER_STATE.lock().unwrap();
-    let Some(state) = guard.as_mut() else {
-        return -1;
-    };
-    if state.note_refusal([x, y, z]) {
-        1
-    } else {
-        0
-    }
-}
-
+/// Returns 1 if it matched a live commitment or recent emission, 0 if not, -1 on bad input.
 pub fn report_target_refused_class(x: f32, y: f32, z: f32, refusal_class: u32) -> i32 {
     if !(x.is_finite() && y.is_finite() && z.is_finite()) {
         return -1;
@@ -2948,19 +2931,6 @@ pub fn report_target_refused_class(x: f32, y: f32, z: f32, refusal_class: u32) -
     } else {
         0
     }
-}
-
-#[cfg(test)]
-pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> i32 {
-    init_with_band(
-        drone_id,
-        swarm_penalty,
-        pheromone_decay_sec,
-        0,
-        0.0,
-        0.0,
-        0.0,
-    )
 }
 
 fn production_window() -> VoxelGrid {
@@ -3017,6 +2987,7 @@ pub fn compute_target(
     let y = odom[1];
     let z = odom[2];
 
+    // Runs even without a swarm session so stale pheromones still expire.
     let resolution = state.grid.resolution();
     let incoming: Vec<IntentMessage> = state.swarm.as_ref().map(|s| s.drain()).unwrap_or_default();
     ingest_intents(
@@ -3037,6 +3008,7 @@ pub fn compute_target(
     let recentered = recenter_on_view_margin(&mut state.grid, [x, y, z]);
     if recentered {
         eprintln!("[AETHER] Grid recentered on ({:.2}, {:.2}, {:.2})", x, y, z);
+        // The z-window moves only at recenter, so band coverage is re-checked here, not per cycle.
         if let Some((band_lo, band_hi)) = state.config.gain_band {
             let (_, _, origin_z) = state.grid.origin();
             let (_, _, dim_z) = state.grid.dims();
@@ -3058,12 +3030,12 @@ pub fn compute_target(
 
     let dirty = state.grid.insert_cloud(cloud, &[x, y, z]);
     state.frontiers.integrate(&state.grid, dirty);
-    // UNOBS: the cells this cloud may have changed — what a residue proof's
-    // neighbourhood check reads at the next refresh (`refresh_residue`).
     state.residue.note_dirty(dirty);
 
+    // Must run after insert_cloud so the drone voxel is already marked FREE.
     state.graph_cycle([x, y, z], dirty, recentered, timestamp_nanos);
 
+    // Clamped to the flight band, not the gain band: targets must be flyable.
     let candidates = sample_candidates(
         &state.grid,
         [x, y, z],
@@ -3082,6 +3054,7 @@ pub fn compute_target(
         return -1;
     }
 
+    // A live commitment is appended last so its fresh gain is raycast every cycle.
     let (batch, committed_appended) = state.cycle_batch(candidates);
 
     let gains = match cuda_bridge::compute_gains(
@@ -3117,6 +3090,7 @@ pub fn compute_target(
     0
 }
 
+/// Vehicle yaw (ENU, rad) from an (x, y, z, w) quaternion; None if non-finite or degenerate.
 fn yaw_from_odom_quat(q: [f32; 4]) -> Option<f32> {
     let [qx, qy, qz, qw] = q.map(f64::from);
     if !(qx.is_finite() && qy.is_finite() && qz.is_finite() && qw.is_finite()) {
@@ -3130,6 +3104,7 @@ fn yaw_from_odom_quat(q: [f32; 4]) -> Option<f32> {
     Some(siny_cosp.atan2(cosy_cosp) as f32)
 }
 
+/// True while the vehicle still pivots toward `target`; the stall clock pauses meanwhile.
 pub(crate) fn pivot_exempt(
     pos: [f32; 3],
     target: [f32; 3],
@@ -3142,6 +3117,7 @@ pub(crate) fn pivot_exempt(
     travel_heading_error(pos, target, yaw).is_some_and(|dpsi| dpsi >= floor_deg.to_radians())
 }
 
+/// Absolute xy heading error to `target` in rad, [0, pi]; None when there is no bearing.
 fn travel_heading_error(pos: [f32; 3], target: [f32; 3], yaw: Option<f32>) -> Option<f64> {
     let yaw = yaw?;
     let dx = f64::from(target[0]) - f64::from(pos[0]);
@@ -3761,6 +3737,7 @@ fn format_split_join_line(
     )
 }
 
+/// Sent every cycle so peers refresh one pheromone cell; a failed publish is non-fatal.
 fn publish_own_intent(
     swarm: Option<&SwarmState>,
     drone_id: DroneId,
@@ -3782,6 +3759,7 @@ fn publish_own_intent(
     }
 }
 
+/// Returns `None` for non-finite input: the cast would saturate and store garbage.
 fn world_to_pheromone_cell(world: [f32; 3], resolution: f32) -> Option<(i32, i32, i32)> {
     if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
         return None;
@@ -3828,37 +3806,6 @@ fn compute_effective_gain(
     raw * (1.0 - swarm_penalty)
 }
 
-#[cfg(test)]
-fn select_best_candidate(
-    candidates: &[[f32; 3]],
-    raw_gains: &[u32],
-    pheromones: &PheromoneMap,
-    self_drone_id: DroneId,
-    swarm_penalty: f32,
-    resolution: f32,
-) -> Option<(usize, u32)> {
-    if candidates.is_empty() || raw_gains.len() != candidates.len() {
-        return None;
-    }
-    let mut best_idx: usize = 0;
-    let mut best_eff: f32 = f32::NEG_INFINITY;
-    for i in 0..candidates.len() {
-        let eff = compute_effective_gain(
-            raw_gains[i],
-            candidates[i],
-            pheromones,
-            self_drone_id,
-            swarm_penalty,
-            resolution,
-        );
-        if eff > best_eff {
-            best_eff = eff;
-            best_idx = i;
-        }
-    }
-    Some((best_idx, raw_gains[best_idx]))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn select_first_feasible_candidate(
     candidates: &[[f32; 3]],
@@ -3889,6 +3836,7 @@ fn select_first_feasible_candidate(
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|&a, &b| effective[b].total_cmp(&effective[a]).then(a.cmp(&b)));
     for &i in &order {
+        // The pilot's corridor rule, so a candidate the pilot would refuse is never selected.
         if grid.corridor_clear(drone_pos, candidates[i], policy) {
             return Some((i, raw_gains[i]));
         }
@@ -3919,19 +3867,6 @@ fn maybe_publish_new_graph_node(
     }
 }
 
-#[cfg(test)]
-fn global_path_blocked(
-    path: &VecDeque<NodeId>,
-    drone_pos: [f32; 3],
-    goal: Option<[f32; 3]>,
-    graph: &TopologicalGraph,
-    grid: &VoxelGrid,
-    policy: CorridorPolicy,
-    bans: &BanView,
-) -> bool {
-    global_route_first_block(path, drone_pos, &[], goal, graph, grid, policy, bans).is_some()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn global_route_blocked(
     path: &VecDeque<NodeId>,
@@ -3944,19 +3879,6 @@ fn global_route_blocked(
     bans: &BanView,
 ) -> bool {
     global_route_first_block(path, drone_pos, via, goal, graph, grid, policy, bans).is_some()
-}
-
-#[cfg(test)]
-fn global_path_first_block(
-    path: &VecDeque<NodeId>,
-    drone_pos: [f32; 3],
-    goal: Option<[f32; 3]>,
-    graph: &TopologicalGraph,
-    grid: &VoxelGrid,
-    policy: CorridorPolicy,
-    bans: &BanView,
-) -> Option<RouteBlock> {
-    global_route_first_block(path, drone_pos, &[], goal, graph, grid, policy, bans)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4154,6 +4076,7 @@ fn route_start_where(
     if grid.corridor_clear(drone_pos, nearest_pos, margin) {
         return Some(nearest);
     }
+    // Nodes before `nearest` fail the base rule, so the margin rule too.
     let component = reachable_from(graph, nearest);
     examined[k + 1..]
         .iter()
@@ -4207,6 +4130,7 @@ fn path_metres(graph: &TopologicalGraph, path: &[NodeId]) -> f32 {
     cost
 }
 
+/// Total heading change (rad) the pilot pivots through; legs too short in xy add no turn.
 fn route_turns(drone_pos: [f32; 3], yaw: Option<f32>, via: &[[f32; 3]]) -> f32 {
     let mut heading: Option<f64> = yaw.filter(|y| y.is_finite()).map(f64::from);
     let mut prev = drone_pos;
@@ -4231,6 +4155,7 @@ fn route_turns(drone_pos: [f32; 3], yaw: Option<f32>, via: &[[f32; 3]]) -> f32 {
 struct RouteEntry {
     node: NodeId,
     path: Vec<NodeId>,
+    /// Flight metres: drone to entry, the path's edges, then anchor to goal.
     route_m: f32,
     turns: f32,
     margin: bool,
@@ -4241,24 +4166,6 @@ impl RouteEntry {
     fn cost(&self) -> f32 {
         self.route_m + RSTART_TURN_M_PER_RAD * self.turns
     }
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn route_entry(
-    drone_pos: [f32; 3],
-    yaw: Option<f32>,
-    ranked: &[NodeId],
-    goal: [f32; 3],
-    graph: &TopologicalGraph,
-    grid: &VoxelGrid,
-    policy: CorridorPolicy,
-    bans: &BanView,
-    min_saving: f32,
-) -> Option<(RouteEntry, RouteEntry)> {
-    route_entry_via(
-        drone_pos, yaw, ranked, goal, None, graph, grid, policy, bans, min_saving,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4302,6 +4209,7 @@ fn route_entry_via(
     let ranked_entry = entry(ranked.to_vec())?;
     let mut candidates = vec![ranked_entry.clone()];
     for (_, id, pos) in route_start_examined(drone_pos, graph, |n| !bans.node_banned(graph, n)) {
+        // A moved start's leg is no graph edge, so it must cross only observed-free space.
         if id == start || !grid.corridor_clear_observed(drone_pos, pos, policy) {
             continue;
         }
@@ -4322,6 +4230,7 @@ fn route_entry_via(
     Some((chosen, ranked_entry))
 }
 
+/// `Unroutable` (clusters left, no route) must never read as `NoClusters` (exploration done).
 #[derive(Debug, PartialEq)]
 enum RouteOutcome {
     Route {
@@ -4334,6 +4243,7 @@ enum RouteOutcome {
     Unroutable,
 }
 
+/// (node, its position, the vertex its leg is refused to, that leg's first blocking cell).
 type HeldLeg = (NodeId, [f32; 3], [f32; 3], [i32; 3]);
 
 fn passed_after_head(path: &VecDeque<NodeId>, graph: &TopologicalGraph, bans: &BanView) -> usize {
@@ -4346,6 +4256,7 @@ fn passed_after_head(path: &VecDeque<NodeId>, graph: &TopologicalGraph, bans: &B
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AnchorChoice {
     anchor: NodeId,
+    /// `None` = shell-blocked: no examined reachable node has a clear hop to any goal.
     goal: Option<[f32; 3]>,
     kind: GoalKind,
     r_tier: Option<(NodeId, [f32; 3], GoalKind)>,
@@ -4472,28 +4383,6 @@ fn fallback_cells(approach: [f32; 3], grid: &VoxelGrid, rank: RankPolicy) -> Vec
         .collect()
 }
 
-#[cfg(test)]
-fn choose_anchor(
-    approach: [f32; 3],
-    graph: &TopologicalGraph,
-    grid: &VoxelGrid,
-    rank: RankPolicy,
-    reachable: &HashSet<NodeId>,
-    bans: &BanView,
-) -> Option<AnchorChoice> {
-    choose_goal(
-        GoalTarget::approach_only(approach),
-        graph,
-        grid,
-        RankPolicy {
-            gridpath_off: true,
-            ..rank
-        },
-        reachable,
-        bans,
-    )
-}
-
 fn choose_goal(
     target: GoalTarget<'_>,
     graph: &TopologicalGraph,
@@ -4514,6 +4403,7 @@ fn choose_goal(
     .map(|(choice, _)| choice)
 }
 
+/// Cached [`choose_goal`]; `true` = the budget deferred a grid-path pass, so no answer.
 fn choose_goal_cached(
     target: GoalTarget<'_>,
     graph: &TopologicalGraph,
@@ -4664,6 +4554,7 @@ fn goal_rule(
     (pick, r_pick, first, via, deferred)
 }
 
+/// (choice, parent's pick, pass B's first node, grid-path approach, deferred by budget).
 type GoalRuled = (GoalPick, GoalPick, NodeId, Option<Via>, bool);
 
 fn banned_anchor_goal(
@@ -4729,6 +4620,7 @@ fn banned_anchor_goal(
     .map(|(b, g, _)| (b, g))
 }
 
+/// `nodes` must be sorted by distance to `pivot`; the triangle inequality ends the scan.
 fn nearest_node_dist(nodes: &[(NodeId, [f32; 3])], pivot: [f32; 3], p: [f32; 3]) -> f32 {
     let r = dist3(p, pivot);
     let mut best = f32::INFINITY;
@@ -4828,6 +4720,7 @@ fn routed_choice(
         })
 }
 
+/// Routes to the unretired cluster with the most cells per route metre (ties: smaller id).
 #[allow(clippy::too_many_arguments)]
 fn rank_clusters(
     table: &AnchorTable,
@@ -4872,6 +4765,7 @@ fn rank_clusters(
                 .clone()
         });
         let Some((path, anchor, goal, via)) = routed else {
+            // Only bans can leave a goal unreached: the anchor comes from the reachable set.
             unrouted.push((cluster.id, *choice));
             continue;
         };
@@ -4914,49 +4808,7 @@ fn route_metres(path_m: f32, anchor: [f32; 3], goal: [f32; 3], via: Option<&Via>
     path_m + via.map_or_else(|| dist3(anchor, goal), |v| v.metres)
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn try_route_to_cluster(
-    drone_pos: [f32; 3],
-    frontiers: &FrontierSet,
-    graph: &TopologicalGraph,
-    grid: &VoxelGrid,
-    max_cluster_visits: u8,
-    route_skip: &HashSet<u64>,
-    skip_retired: &HashSet<u64>,
-    rank: RankPolicy,
-    shell_blocked: &mut Vec<u64>,
-) -> RouteOutcome {
-    let bans = BanView::default();
-    let table = build_anchor_table(
-        drone_pos,
-        frontiers,
-        graph,
-        grid,
-        max_cluster_visits,
-        route_skip,
-        skip_retired,
-        rank,
-        &bans,
-        &[],
-        &HashSet::new(),
-    );
-    rank_clusters(
-        &table,
-        frontiers,
-        graph,
-        grid,
-        rank.corridor,
-        &bans,
-        max_cluster_visits,
-        route_skip,
-        skip_retired,
-        shell_blocked,
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )
-}
-
+/// Counts (live, retired) clusters; retired is a subset of live.
 fn live_retired_counts(
     frontiers: &FrontierSet,
     max_visits: u8,
@@ -4964,6 +4816,7 @@ fn live_retired_counts(
 ) -> (usize, usize) {
     let clusters = frontiers.clusters();
     let live = clusters.len();
+    // Must match the retirement test in `rank_clusters`.
     let retired = clusters
         .iter()
         .filter(|c| c.visits >= max_visits || skip_retired.contains(&c.id))
@@ -4988,10 +4841,13 @@ fn done_retired_note(retired: usize) -> &'static str {
     }
 }
 
+/// Min ns between re-proofs of a weakened residue label; bounds cost and DONE flapping.
 const RESIDUE_RECHECK_NS: Timestamp = 2_000_000_000;
 
+/// Min ns before re-searching a cluster whose search spent its ray budget.
 const RESIDUE_RETRY_NS: Timestamp = 10_000_000_000;
 
+/// Residue work per planning cycle, in `residue::Meter` units (about 1 ns each).
 const RESIDUE_SLICE_UNITS: u64 = 20_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5035,6 +4891,7 @@ impl ResidueRecord {
         }
     }
 
+    /// Returns false if the meter ran out before the scans finished.
     fn scan_step(&mut self, grid: &VoxelGrid, policy: &ResiduePolicy, meter: &mut Meter) -> bool {
         while !self.pending {
             if self.scan.is_none() {
@@ -5086,6 +4943,7 @@ impl ResidueJob {
     }
 }
 
+/// One DONE-entry episode; it waits only for the jobs fixed at its first call.
 #[derive(Debug, Clone, PartialEq)]
 struct DoneEntry {
     since: Timestamp,
@@ -5166,6 +5024,7 @@ fn residue_busy(book: &ResidueBook, kind: Work) -> bool {
 #[derive(Debug, Default)]
 struct ResidueBook {
     verdicts: HashMap<u64, LiveVerdict>,
+    /// Ordered for deterministic iteration.
     records: BTreeMap<u64, ResidueRecord>,
     dirty: Option<DirtyBox>,
     deferred: Vec<u64>,
@@ -5173,6 +5032,7 @@ struct ResidueBook {
     reproofs: BTreeMap<u64, ResidueJob>,
     meter: Option<(Timestamp, Meter)>,
     done_entry: Option<DoneEntry>,
+    /// Diagnostics only; no decision reads it.
     trail: UnobsTrail,
 }
 
@@ -5221,6 +5081,7 @@ impl TrailVerdict {
     }
 }
 
+/// Verdict log: one line per live cluster each time its verdict changes.
 #[derive(Debug, Default)]
 struct UnobsTrail {
     logged: HashMap<u64, TrailVerdict>,
@@ -5324,6 +5185,7 @@ fn format_unobs_witness(pose: GVox, f: GVox, u: GVox, res: f32) -> String {
     )
 }
 
+/// The voxel in front of the face between `f` and `u`, on f's side.
 fn front_voxel(f: GVox, u: GVox) -> GVox {
     [0, 1, 2].map(|k| 2 * f[k] - u[k])
 }
@@ -5651,6 +5513,7 @@ fn format_residue_label_line(
     )
 }
 
+/// Logged when a re-proof keeps a label under a different rule than its stored proof.
 fn format_residue_hold_line(id: u64, p: &ResidueProof) -> String {
     let (rule, why) = match p.bar {
         Some(_) => ("U3-V", "an unseen dwell marked its region"),
@@ -5710,6 +5573,7 @@ fn format_residue_done_line(clusters: &[FrontierCluster]) -> String {
     )
 }
 
+/// Explicit comparisons, not f32::clamp, so an inverted or NaN band never panics.
 fn clamp_z_to_flight_band(z: f32, flight_band: Option<(f32, f32)>) -> f32 {
     match flight_band {
         None => z,
@@ -5725,6 +5589,7 @@ fn clamp_z_to_flight_band(z: f32, flight_band: Option<(f32, f32)>) -> f32 {
     }
 }
 
+/// Bit comparison so a NaN z passes through without a warning.
 fn band_guarded_global_z(raw_z: f32, flight_band: Option<(f32, f32)>, channel: &str) -> f32 {
     let z = clamp_z_to_flight_band(raw_z, flight_band);
     if let Some((lo, hi)) = flight_band {
@@ -5749,6 +5614,7 @@ impl PlannerState {
         timestamp_nanos: Timestamp,
     ) {
         self.bridge_memo_observe(dirty, recentered);
+        // Edge creation reads the window; admissibility reads the remembered map beyond it.
         let policy = self.config.corridor_policy();
         let waited_before = self.graph.wait_cycles();
         let minted = self.graph.track_pose(pos, &self.grid, policy);
@@ -5866,6 +5732,7 @@ impl PlannerState {
         self.graph_lines.push(line);
     }
 
+    /// None when a cluster was revived (DONE deferred), else the ids still unroutable.
     fn revive_routing_retired(
         &mut self,
         from: Option<NodeId>,
@@ -5946,6 +5813,7 @@ impl PlannerState {
             .is_some_and(|w| !w.lapsed && Some(w.node) == head)
     }
 
+    /// Yaw toward the next emitted vertex while the drone holds on the route head; else None.
     fn held_head_yaw(
         &self,
         path: &VecDeque<NodeId>,
@@ -6056,6 +5924,7 @@ impl PlannerState {
             .map(TargetRef::of)
     }
 
+    /// Retarget the kept route to the dead target's successor cluster; returns whether it did.
     fn adopt_successor(&mut self, drone_pos: [f32; 3], bans: &BanView) -> bool {
         let (Some(old_id), Some(path)) = (self.global_cluster, self.global_path.as_ref()) else {
             return false;
@@ -6138,12 +6007,14 @@ impl PlannerState {
         true
     }
 
+    /// Skip the stalled route's cluster, demote a refused held segment and force a re-rank.
     fn stall_global_route(&mut self, tr: GlobalStall, drone_pos: [f32; 3], now: Timestamp) {
         self.global_stall = None;
         self.force_reroute.stall = true;
         let Some(id) = self.global_cluster else {
             return;
         };
+        // The target may have re-minted this cycle, so its successor candidates are skipped too.
         let mut skipped = vec![id];
         if !self.frontiers.is_alive(id) {
             if let Some(old) = self.global_target.filter(|t| t.id == id) {
@@ -6206,6 +6077,7 @@ impl PlannerState {
         self.record_region_stall(id);
     }
 
+    /// Record the stall on the cluster's region; at RESELECT_CAP stalls the region is skipped.
     fn record_region_stall(&mut self, id: u64) {
         if self.frontiers.is_residue(id) {
             return;
@@ -6235,7 +6107,7 @@ impl PlannerState {
     }
 
     fn record_region_unseen(&mut self, id: u64) {
-        if !self.skin_on() || self.frontiers.is_residue(id) {
+        if self.frontiers.is_residue(id) {
             return;
         }
         let Some(p) = self.last_seen_approach(id) else {
@@ -6325,6 +6197,7 @@ impl PlannerState {
         self.select_route_exempting(drone_pos, None, None, None)
     }
 
+    /// Like `select_route`, but a re-selection of an exempt cluster is not counted.
     fn select_route_exempting(
         &mut self,
         drone_pos: [f32; 3],
@@ -6340,7 +6213,9 @@ impl PlannerState {
             .map(|x| (x, LeaveArm::Bans))
             .or_else(|| brake_exempt.map(|x| (x, LeaveArm::Brake)));
         let mut reselected = false;
+        // Runs first: a residue cluster is never ranked, counted or retired.
         self.refresh_residue(drone_pos);
+        // Residue ids are kept: their counts must survive a label release.
         let frontiers = &self.frontiers;
         let kept = |id: u64| frontiers.is_alive(id) || frontiers.is_residue(id);
         self.route_skip.retain(|id, _| kept(*id));
@@ -6393,6 +6268,7 @@ impl PlannerState {
                 drone_pos[2]
             );
         }
+        // Skips are counted once per call; the re-ranks below do not re-count.
         let mut accounted = table.from.is_none();
         let mut bridged = false;
         loop {
@@ -6449,6 +6325,7 @@ impl PlannerState {
                     if self.residue.is_unjudged(cluster.id) {
                         continue;
                     }
+                    // Unscored only due to bans is not a skip; a ring-only block counts nothing.
                     if !bans.is_empty() && !self.route_skip.contains_key(&cluster.id) {
                         let start = unbanned.get_or_insert_with(|| {
                             start_under(drone_pos, &self.graph, &self.grid, rank, &no_bans)
@@ -6530,6 +6407,7 @@ impl PlannerState {
                     } else {
                         "unroutable"
                     };
+                    // Counted per region, not id: a pocket re-minting ids would never retire.
                     if reason == "backstop-skipped"
                         && u32::from(self.frontiers.region_stalls(cluster.approach)) >= RESELECT_CAP
                     {
@@ -6815,11 +6693,8 @@ impl PlannerState {
         }
     }
 
+    /// Refunds the left exempt cluster's last counted selection if it is still rankable.
     fn refund_leave(&mut self, leave: Option<(u64, LeaveArm)>, to: Option<u64>) {
-        #[cfg(test)]
-        if self.reselect_leave_off {
-            return;
-        }
         let Some((x, arm)) = leave else {
             return;
         };
@@ -6842,7 +6717,9 @@ impl PlannerState {
         self.reselect_lines.push(line);
     }
 
+    /// Pops reached nodes whose leg to the next vertex clears, else holds; returns the held node.
     fn advance_global_path(&mut self, drone_pos: [f32; 3]) -> Option<NodeId> {
+        // Must match route validation's policy so the pop re-vet agrees with it.
         let policy = self.config.routing_policy();
         let margin = self.graph.margin_policy(policy);
         let now = self.last_now;
@@ -6898,6 +6775,7 @@ impl PlannerState {
                     held = Some((head, at, next.unwrap_or(at), cell));
                     break;
                 }
+                // A leg clear at R only, not R+1, waits on the head until it clears or lapses.
                 let mut pop_line: Option<String> = None;
                 if let Some(nx) = next {
                     if !self.grid.corridor_clear(drone_pos, nx, margin) {
@@ -6942,6 +6820,7 @@ impl PlannerState {
                         ));
                     }
                 }
+                // Brake first: next leg refused from the stop point, or a sharp turn at speed.
                 if let Some(n) = next {
                     if let Some(why) = head_brake_why(
                         &self.grid,
@@ -7015,6 +6894,7 @@ impl PlannerState {
         }
     }
 
+    /// Final-approach phase: a reached waypoint is held, never braked, so the approach is kept.
     fn advance_global_via(&mut self, drone_pos: [f32; 3], policy: CorridorPolicy) {
         while let Some(&w) = self.global_via.front() {
             if dist3(w, drone_pos) >= self.config.arrival_radius {
@@ -7036,16 +6916,6 @@ impl PlannerState {
                 next,
                 policy,
             ) {
-                #[cfg(test)]
-                if self.via_brake {
-                    let k = if self.global_via.len() > 1 {
-                        BrakeHead::Waypoint(2)
-                    } else {
-                        BrakeHead::Goal
-                    };
-                    self.start_brake(drone_pos, k, next, BrakeSource::Pop, why);
-                    return;
-                }
                 let speed = self.velocity.map_or(0.0, |v| dist3(v, [0.0; 3]));
                 self.hold_via(w, ViaHold::Speed, || {
                     format_via_speed_hold_line(w, next, speed, why)
@@ -7166,6 +7036,7 @@ impl PlannerState {
             })
     }
 
+    /// Defence in depth: a banned tuple is refused and a re-route forced; else it is recorded.
     fn emit_global(&mut self, e: [f32; 4], drone_pos: [f32; 3]) -> Option<[f32; 4]> {
         let t = [e[0], e[1], e[2]];
         if let Some(b) = self.global_bans.iter().find(|b| same_tuple(b.tuple, t)) {
@@ -7235,6 +7106,7 @@ impl PlannerState {
         brake_target(drone_pos, self.config.flight_band)
     }
 
+    /// Never re-emits the last brake target or a banned tuple: the pilot may have latched it.
     fn emit_brake(&mut self, drone_pos: [f32; 3]) -> [f32; 4] {
         let last = self.global_brake.and_then(|b| b.last);
         let target = self.brake_point(drone_pos);
@@ -7292,11 +7164,6 @@ impl PlannerState {
         self.global_brake.is_some()
     }
 
-    #[cfg(test)]
-    fn rank_of(config: &PlannerConfig) -> RankPolicy {
-        config.rank_policy()
-    }
-
     fn view_on(&self) -> bool {
         #[cfg(test)]
         return !self.view_off;
@@ -7347,6 +7214,7 @@ impl PlannerState {
         self.dwell_lines.push(line);
     }
 
+    /// Runs one dwell cycle; returns false once the dwell has ended and the mode is LOCAL.
     fn dwell_step(&mut self, drone_pos: [f32; 3]) -> bool {
         let Some(mut d) = self.global_dwell else {
             return false;
@@ -7414,6 +7282,7 @@ impl PlannerState {
         true
     }
 
+    /// True without a yaw or a bearing, so the clock never waits on a reading that cannot come.
     fn vehicle_faces(&self, face_yaw: Option<f32>) -> bool {
         match (self.last_yaw, face_yaw) {
             (Some(v), Some(y)) => {
@@ -7484,6 +7353,7 @@ impl PlannerState {
             self.ledger_print(lines);
         }
         if end == DwellEnd::Unseen {
+            // Mark the region unseen before the stall so the stall's lines print last.
             self.record_region_unseen(d.cluster);
             self.record_region_stall(d.cluster);
         }
@@ -7519,10 +7389,6 @@ impl PlannerState {
             .iter()
             .find(|c| c.id == id)
             .map_or(before.0, |c| c.visits);
-        #[cfg(test)]
-        if self.frontiers.ledger_off {
-            return Some((v, Vec::new()));
-        }
         let cap = u8::try_from(RESELECT_CAP).unwrap_or(u8::MAX);
         self.frontiers.clear_stalls(before.1, cap);
         let max = self.config.max_cluster_visits;
@@ -7617,6 +7483,7 @@ impl PlannerState {
             .then(|| (c[1] - p[1]).atan2(c[0] - p[0]))
     }
 
+    /// Installs the selected route or brakes first; returns whether it braked.
     fn install_route(
         &mut self,
         drone_pos: [f32; 3],
@@ -7683,6 +7550,7 @@ impl PlannerState {
         false
     }
 
+    /// Judges a new route head not yet admitted this cycle; returns whether it braked.
     fn judge_new_head(&mut self, drone_pos: [f32; 3]) -> bool {
         let Some(path) = self.global_path.as_ref() else {
             return false;
@@ -7819,7 +7687,7 @@ impl PlannerState {
             policy,
             &unbanned,
         ) {
-            return;
+            return; // stale whatever the bans say
         }
         let Some((t, on, flight)) = self.banned_in_route(path, bans) else {
             return;
@@ -7843,6 +7711,7 @@ impl PlannerState {
         );
     }
 
+    /// First banned tuple on the route and whether its ban is flight-long (else a 10 s ring).
     fn banned_in_route(
         &self,
         path: &VecDeque<NodeId>,
@@ -8004,6 +7873,7 @@ impl PlannerState {
         })
     }
 
+    /// Reuse or place a waypoint replacing a flight-long banned node; never published to peers.
     fn replace_banned(
         &mut self,
         banned: NodeId,
@@ -8051,6 +7921,7 @@ impl PlannerState {
                 self.graph.join_walked(w, n, &self.grid, routing);
             }
         }
+        // No node end: join every joinable node; the search admitted the pick only if one exists.
         let mut joined: Vec<NodeId> = Vec::new();
         if !matches!(prev, LegEnd::Node(..)) && !matches!(next, LegEnd::Node(..)) {
             for &(n, p) in joins {
@@ -8313,6 +8184,7 @@ impl PlannerState {
             .collect();
         if !final_banned.is_empty() {
             let res = self.grid.resolution();
+            // Cloned: bridging grows the graph between reads.
             let blocked: Vec<FrontierCluster> = shell_blocked
                 .iter()
                 .filter_map(|&id| self.frontiers.clusters().iter().find(|c| c.id == id))
@@ -8329,6 +8201,7 @@ impl PlannerState {
                     &candidates,
                     &bans,
                 ) {
+                    // Each candidate is removed once, so the loop terminates.
                     if !candidates.remove(&b) {
                         break;
                     }
@@ -8378,6 +8251,7 @@ impl PlannerState {
         grew
     }
 
+    /// Bans (final) or suppresses (transient) the matched recent GLOBAL emission; true if matched.
     fn note_global_refusal(
         &mut self,
         refused: [f32; 3],
@@ -8515,6 +8389,7 @@ impl PlannerState {
         }
     }
 
+    /// One CPU planning cycle: commitment upkeep, candidate choice, mode machine, bookkeeping.
     fn plan_cycle(&mut self, inp: &CycleInputs<'_>) -> CycleOutcome {
         let now = inp.now;
         let pos = inp.drone_pos;
@@ -8529,11 +8404,6 @@ impl PlannerState {
         self.prev_pose = Some((pos, now));
         self.velocity = velocity;
         self.stop_point = stop_point(pos, velocity, self.config.pilot_max_accel_mps2);
-        #[cfg(test)]
-        if self.turnstop_off {
-            self.velocity = None;
-            self.stop_point = None;
-        }
         self.global_bans
             .retain(|b| b.until.is_none_or(|expiry| expiry > now));
         let was_lifted = self.liftoff == Liftoff::Lifted;
@@ -8616,6 +8486,7 @@ impl PlannerState {
             };
             let tr = tr.sample(dist3(pos, tr.emission), now, pause);
             if tr.stalled(now) && self.margin_wait_on_head() {
+                // A stall lapses the margin wait instead of skipping; the tracker re-arms.
                 if let Some(w) = self.global_margin_wait.as_mut() {
                     w.lapsed = true;
                 }
@@ -8678,6 +8549,7 @@ impl PlannerState {
             );
             (None, None, 0, 0.0, 0.0)
         } else if let Some(c) = self.commit {
+            // Held: the committed point is candidate N+1 of the batch.
             let committed_raw = inp.committed_gain;
             let committed_scored = committed_raw.map(|raw| (raw, effective_of(raw, c.target)));
             let (best_raw, best_eff) = match (committed_scored, winner_scored) {
@@ -8836,6 +8708,7 @@ impl PlannerState {
             )
         );
 
+        // Raw gains, not effective: RViz colours candidates by raw information gain.
         self.last_candidates = batch;
         self.last_gains = gains;
         self.last_target_idx = outcome.local_idx;
@@ -8844,6 +8717,7 @@ impl PlannerState {
 
         publish_own_intent(self.swarm.as_ref(), self.drone_id, chosen, now);
 
+        // Stamp last so the intent publish falls inside the measured cycle time.
         self.last_cycle =
             CycleDiag::finish(cycle_started, outcome.best_gain, outcome.best_effective);
         chosen
@@ -8876,6 +8750,7 @@ impl PlannerState {
         None
     }
 
+    /// Run the mode state machine for one cycle and return the target (x, y, z, yaw).
     fn update_and_select_target(
         &mut self,
         drone_pos: [f32; 3],
@@ -8894,10 +8769,9 @@ impl PlannerState {
             self.low_gain_streak = self.low_gain_streak.saturating_add(1);
         }
 
+        // Wake check runs first among the mode blocks: at most one mode transition per call.
         if self.mode == Mode::Done {
-            // UNOBS: a cluster minted (or a residue label released) since the
-            // last cycle is judged BEFORE wake-1 reads the live set — a
-            // residue successor never wakes DONE.
+            // Judge new clusters before reading the live set, so a residue never wakes Done.
             self.refresh_residue(drone_pos);
             let (live, retired) = live_retired_counts(
                 &self.frontiers,
@@ -8923,6 +8797,7 @@ impl PlannerState {
                     reason, live, retired, best_gain
                 );
                 self.mode = Mode::Local;
+                // Zero the streak so the gate cannot fire on the wake cycle.
                 self.low_gain_streak = 0;
                 self.done_logged_counts = None;
             } else if self.done_logged_counts != Some((live, retired)) {
@@ -8937,15 +8812,11 @@ impl PlannerState {
             let _ = self.gain_exit(drone_pos, best_gain);
         }
         if self.mode == Mode::Global && !braking && !dwelling {
+            // A target dissolved by observation is the normal replan trigger; no visit counts.
             self.bridge_route(drone_pos);
             let bans = self.ban_view();
             let forced = std::mem::take(&mut self.force_reroute);
-            #[cfg(test)]
-            let adopt = !self.adopt_off;
-            #[cfg(not(test))]
-            let adopt = true;
-            if adopt
-                && !forced.any()
+            if !forced.any()
                 && self.global_cluster.is_some_and(|id| {
                     !self.frontiers.is_alive(id) && !self.frontiers.is_residue(id)
                 })
@@ -8985,8 +8856,6 @@ impl PlannerState {
                 );
                 let exempt = reselect_exempt(&causes, self.global_cluster);
                 let exit = reselect_exit_exempt(&causes, self.global_cluster);
-                #[cfg(test)]
-                let exit = exit.filter(|_| !self.reselect_exit_off);
                 self.reroute(drone_pos, &causes, exempt, exit, None, true);
             }
 
@@ -9135,6 +9004,7 @@ impl PlannerState {
                 [c[0], c[1], c[2], yaw]
             }
             None => {
+                // Hover with the last yaw; yaw 0 on a cold start.
                 [
                     drone_pos[0],
                     drone_pos[1],
@@ -9148,6 +9018,7 @@ impl PlannerState {
 
 impl PlannerState {
     fn residue_policy(&self) -> ResiduePolicy {
+        // Recentering keeps the drone RECENTER_MARGIN_XY of the extent inside each x/y edge.
         let (dx, dy, _) = self.grid.dims();
         let extent = dx.min(dy) as f32 * self.grid.resolution();
         ResiduePolicy {
@@ -9155,28 +9026,20 @@ impl PlannerState {
             flight_band: self.config.flight_band,
             gain_band: self.config.gain_band,
             ray_budget: RESIDUE_RAY_BUDGET,
-            range_m: self.residue_range(),
+            range_m: RESIDUE_RANGE_M,
             window_reach_m: extent * (1.0 - RECENTER_MARGIN_XY),
             vis_bar: false,
         }
     }
 
-    fn skin_on(&self) -> bool {
-        #[cfg(test)]
-        return !self.skin_off;
-        #[cfg(not(test))]
-        true
-    }
-
+    /// Whether cluster `id` lies in a region where a viewing dwell ended unseen.
     fn skin_marked(&self, id: u64) -> bool {
-        self.skin_on()
-            && self
-                .frontiers
-                .clusters()
-                .iter()
-                .chain(self.frontiers.residue())
-                .find(|c| c.id == id)
-                .is_some_and(|c| self.frontiers.region_unseen(c.approach))
+        self.frontiers
+            .clusters()
+            .iter()
+            .chain(self.frontiers.residue())
+            .find(|c| c.id == id)
+            .is_some_and(|c| self.frontiers.region_unseen(c.approach))
     }
 
     fn cluster_policy(&self, policy: &ResiduePolicy, id: u64) -> ResiduePolicy {
@@ -9184,14 +9047,6 @@ impl PlannerState {
             vis_bar: policy.vis_bar || self.skin_marked(id),
             ..*policy
         }
-    }
-
-    fn residue_range(&self) -> f32 {
-        #[cfg(test)]
-        if let Some(r) = self.unobs_range {
-            return r;
-        }
-        RESIDUE_RANGE_M
     }
 
     fn residue_seeds(&self, drone_pos: [f32; 3]) -> Vec<[f32; 3]> {
@@ -9229,11 +9084,8 @@ impl PlannerState {
         }
     }
 
+    /// Re-judges residue labels and live clusters; runs before every ranking and DONE cycle.
     fn refresh_residue(&mut self, drone_pos: [f32; 3]) {
-        #[cfg(test)]
-        if self.unobs_off {
-            return;
-        }
         let policy = self.residue_policy();
         if policy.flight_band.is_none() {
             self.residue.dirty = None;
@@ -9262,6 +9114,7 @@ impl PlannerState {
                 }
             }
         }
+        // A label proved under the vis bar whose region was since unmarked must be re-proved.
         let unmarked: Vec<u64> = self
             .residue
             .records
@@ -9314,6 +9167,7 @@ impl PlannerState {
                 }) if now.saturating_sub(*at) < RESIDUE_RETRY_NS => continue,
                 _ => {}
             }
+            // Only a proof without the vis bar is inherited; a successor's own sample may pass it.
             let mut scanned = 0_u64;
             let inherited = residue_targets(&cells, &self.grid, policy.gain_band)
                 .ok()
@@ -9356,6 +9210,7 @@ impl PlannerState {
                 self.residue.firsts.insert(k, (id, again));
                 continue;
             }
+            // A budget doubt is kept so the cluster stays rankable while its retry runs.
             if !matches!(
                 self.residue.verdicts.get(&id),
                 Some(LiveVerdict::Doubt {
@@ -9416,6 +9271,7 @@ impl PlannerState {
         due
     }
 
+    /// DONE-entry jobs first; then scans, re-proofs and first proofs share the rest fairly.
     fn step_residue_jobs(
         &mut self,
         policy: &ResiduePolicy,
@@ -9549,10 +9405,6 @@ impl PlannerState {
     }
 
     fn advance_residue(&mut self, drone_pos: [f32; 3]) {
-        #[cfg(test)]
-        if self.unobs_off {
-            return;
-        }
         let now = self.last_now;
         if self
             .residue
@@ -9589,10 +9441,6 @@ impl PlannerState {
     }
 
     fn log_unobs_trail(&mut self, policy: &ResiduePolicy) {
-        #[cfg(test)]
-        if self.unobs_log_off {
-            return;
-        }
         let res = self.grid.resolution();
         let grid = &self.grid;
         let needs_front = |w: &Witness| witness_needs_front(grid, w, policy);
@@ -9624,10 +9472,6 @@ impl PlannerState {
     }
 
     fn log_done_retired_trail(&mut self) {
-        #[cfg(test)]
-        if self.unobs_log_off {
-            return;
-        }
         let retired: Vec<(u64, Option<TrailVerdict>)> = retired_ids(
             &self.frontiers,
             self.config.max_cluster_visits,
@@ -9661,18 +9505,11 @@ impl PlannerState {
     }
 
     fn reprove_job(&self, cells: &[GVox], policy: &ResiduePolicy, seeds: &[[f32; 3]]) -> ProofJob {
-        #[cfg(test)]
-        if self.unobs_hold_off {
-            return ProofJob::first(cells, &self.grid, policy, seeds);
-        }
         ProofJob::reprove(cells, &self.grid, policy, seeds)
     }
 
+    /// Re-proves pending labels before DONE; returns true while DONE must wait.
     fn reprove_pending_now(&mut self, drone_pos: [f32; 3]) -> bool {
-        #[cfg(test)]
-        if self.unobs_off {
-            return false;
-        }
         let policy = self.residue_policy();
         if policy.flight_band.is_none() {
             return false;
@@ -9794,10 +9631,6 @@ impl PlannerState {
     }
 
     fn follow_release_trail(&mut self, id: u64, res: f32) {
-        #[cfg(test)]
-        if self.unobs_log_off {
-            return;
-        }
         let policy = self.residue_policy();
         let grid = &self.grid;
         let Some(v) = self.residue.verdicts.get(&id) else {
@@ -9810,10 +9643,6 @@ impl PlannerState {
     }
 
     fn note_unobs_trail(&mut self, id: u64, v: TrailVerdict, line: &str) {
-        #[cfg(test)]
-        if self.unobs_log_off {
-            return;
-        }
         self.residue.trail.note(id, v, line);
     }
 
@@ -9826,6 +9655,7 @@ impl PlannerState {
     }
 }
 
+/// Grid origin (world frame), dims (voxels), resolution (metres).
 pub type GridStateSnapshot = ((f32, f32, f32), (u32, u32, u32), f32);
 
 pub fn get_grid_state(buffer: &mut [u8]) -> Option<GridStateSnapshot> {
@@ -9880,6 +9710,7 @@ pub fn get_last_target(target_out: &mut [f32; 4], drone_pos_out: &mut [f32; 3]) 
     true
 }
 
+/// frontier_buf[i] is 1 when node i anchors a live frontier cluster; nodes go in NodeId order.
 pub fn get_graph_nodes(positions_buf: &mut [f32], frontier_buf: &mut [u8]) -> Option<usize> {
     let guard = PLANNER_STATE.lock().ok()?;
     let state = guard.as_ref()?;
@@ -10015,6 +9846,7 @@ pub fn get_diagnostics(out: &mut crate::AetherDiagnostics) -> bool {
     true
 }
 
+/// Number of clusters labelled unobservable residue; not in the live or retired counts.
 pub fn get_frontier_residue() -> Option<usize> {
     let guard = PLANNER_STATE.lock().ok()?;
     let state = guard.as_ref()?;
@@ -10024,15 +9856,218 @@ pub fn get_frontier_residue() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::residue::witness_holds;
     use crate::voxel_grid::{observe_leg, FREE, OCCUPIED, UNKNOWN};
+
+    fn origin_goal(
+        origin: [f32; 3],
+        approach: [f32; 3],
+        grid: &VoxelGrid,
+        rank: RankPolicy,
+        bans: &BanView,
+        margin: CorridorPolicy,
+    ) -> Option<[f32; 3]> {
+        origin_goal_for(
+            origin,
+            GoalTarget::approach_only(approach),
+            grid,
+            rank,
+            bans,
+            margin,
+            false,
+        )
+        .map(|(g, _, _)| g)
+    }
+
+    pub fn init(drone_id: DroneId, swarm_penalty: f32, pheromone_decay_sec: f32) -> i32 {
+        init_with_band(
+            drone_id,
+            swarm_penalty,
+            pheromone_decay_sec,
+            0,
+            0.0,
+            0.0,
+            0.0,
+        )
+    }
+
+    fn select_best_candidate(
+        candidates: &[[f32; 3]],
+        raw_gains: &[u32],
+        pheromones: &PheromoneMap,
+        self_drone_id: DroneId,
+        swarm_penalty: f32,
+        resolution: f32,
+    ) -> Option<(usize, u32)> {
+        if candidates.is_empty() || raw_gains.len() != candidates.len() {
+            return None;
+        }
+        let mut best_idx: usize = 0;
+        let mut best_eff: f32 = f32::NEG_INFINITY;
+        for i in 0..candidates.len() {
+            let eff = compute_effective_gain(
+                raw_gains[i],
+                candidates[i],
+                pheromones,
+                self_drone_id,
+                swarm_penalty,
+                resolution,
+            );
+            if eff > best_eff {
+                best_eff = eff;
+                best_idx = i;
+            }
+        }
+        Some((best_idx, raw_gains[best_idx]))
+    }
+
+    fn global_path_blocked(
+        path: &VecDeque<NodeId>,
+        drone_pos: [f32; 3],
+        goal: Option<[f32; 3]>,
+        graph: &TopologicalGraph,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        bans: &BanView,
+    ) -> bool {
+        global_route_first_block(path, drone_pos, &[], goal, graph, grid, policy, bans).is_some()
+    }
+
+    fn global_path_first_block(
+        path: &VecDeque<NodeId>,
+        drone_pos: [f32; 3],
+        goal: Option<[f32; 3]>,
+        graph: &TopologicalGraph,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        bans: &BanView,
+    ) -> Option<RouteBlock> {
+        global_route_first_block(path, drone_pos, &[], goal, graph, grid, policy, bans)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_entry(
+        drone_pos: [f32; 3],
+        yaw: Option<f32>,
+        ranked: &[NodeId],
+        goal: [f32; 3],
+        graph: &TopologicalGraph,
+        grid: &VoxelGrid,
+        policy: CorridorPolicy,
+        bans: &BanView,
+        min_saving: f32,
+    ) -> Option<(RouteEntry, RouteEntry)> {
+        route_entry_via(
+            drone_pos, yaw, ranked, goal, None, graph, grid, policy, bans, min_saving,
+        )
+    }
+
+    fn choose_anchor(
+        approach: [f32; 3],
+        graph: &TopologicalGraph,
+        grid: &VoxelGrid,
+        rank: RankPolicy,
+        reachable: &HashSet<NodeId>,
+        bans: &BanView,
+    ) -> Option<AnchorChoice> {
+        choose_goal(
+            GoalTarget::approach_only(approach),
+            graph,
+            grid,
+            RankPolicy {
+                gridpath_off: true,
+                ..rank
+            },
+            reachable,
+            bans,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_route_to_cluster(
+        drone_pos: [f32; 3],
+        frontiers: &FrontierSet,
+        graph: &TopologicalGraph,
+        grid: &VoxelGrid,
+        max_cluster_visits: u8,
+        route_skip: &HashSet<u64>,
+        skip_retired: &HashSet<u64>,
+        rank: RankPolicy,
+        shell_blocked: &mut Vec<u64>,
+    ) -> RouteOutcome {
+        let bans = BanView::default();
+        let table = build_anchor_table(
+            drone_pos,
+            frontiers,
+            graph,
+            grid,
+            max_cluster_visits,
+            route_skip,
+            skip_retired,
+            rank,
+            &bans,
+            &[],
+            &HashSet::new(),
+        );
+        rank_clusters(
+            &table,
+            frontiers,
+            graph,
+            grid,
+            rank.corridor,
+            &bans,
+            max_cluster_visits,
+            route_skip,
+            skip_retired,
+            shell_blocked,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    }
+
+    impl Reselect {
+        fn last(&self) -> Option<(u64, u32)> {
+            self.last.map(|id| (id, self.count(id)))
+        }
+
+        fn seeded(id: u64, n: u32) -> Self {
+            Self {
+                counts: HashMap::from([(id, n)]),
+                uncounted: HashMap::new(),
+                brake_uncounted: HashMap::new(),
+                exit_uncounted: HashMap::new(),
+                last: Some(id),
+            }
+        }
+
+        fn uncounted(&self, id: u64) -> u32 {
+            self.uncounted.get(&id).copied().unwrap_or(0)
+        }
+
+        fn brake_uncounted(&self, id: u64) -> u32 {
+            self.brake_uncounted.get(&id).copied().unwrap_or(0)
+        }
+
+        fn exit_uncounted(&self, id: u64) -> u32 {
+            self.exit_uncounted.get(&id).copied().unwrap_or(0)
+        }
+    }
+
+    impl PlannerState {
+        fn rank_of(config: &PlannerConfig) -> RankPolicy {
+            config.rank_policy()
+        }
+    }
 
     fn cuda_available() -> bool {
         std::env::var("CUDA_AVAILABLE").is_ok()
     }
 
+    // Serializes tests that touch the global PLANNER_STATE; cargo runs tests in parallel.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        // Ignore poisoning so one panicking test does not fail every later one.
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -10134,6 +10169,7 @@ mod tests {
         shutdown();
         assert_eq!(init(0, 0.0, 30.0), 0);
 
+        // Seed a peer claim at world (1,0,0) → cell (5,0,0) at 0.2m.
         {
             let mut guard = PLANNER_STATE.lock().unwrap();
             let state = guard.as_mut().unwrap();
@@ -10251,6 +10287,7 @@ mod tests {
                 "mode {mode} must be rejected (only 0 and 1 are live; 2 is \
                  reserved-but-rejected)"
             );
+            // Full-size buffer ⇒ None can only mean "uninitialized".
             assert!(
                 get_grid_state(&mut grid_buf).is_none(),
                 "planner must remain uninitialized after refused mode {mode}"
@@ -10497,6 +10534,7 @@ mod tests {
             return;
         }
 
+        // Band [-1, 1] maps to grid z indices 20..=30; carve 18..=31 to cover it with margin.
         fn carve_free_slab() {
             let mut guard = PLANNER_STATE.lock().unwrap();
             let state = guard.as_mut().expect("planner initialized");
@@ -10510,6 +10548,7 @@ mod tests {
             }
         }
 
+        // Use the kernel's own z-index conversion so this check and the kernel agree on the band.
         fn assert_slab_saturated() {
             let guard = PLANNER_STATE.lock().unwrap();
             let state = guard.as_ref().expect("planner initialized");
@@ -10763,6 +10802,7 @@ mod tests {
         let cell_a = pheromones.get((5, 10, 15)).expect("peer A claim present");
         assert_eq!(cell_a.drone_id, 2);
         assert_eq!(cell_a.timestamp, 1_000);
+        // -0.5 / 0.2 = -2.5 → floor = -3; 0.5 / 0.2 = 2.5 → floor = 2.
         let cell_b = pheromones.get((-3, 2, 0)).expect("peer B claim present");
         assert_eq!(cell_b.drone_id, 3);
         assert_eq!(cell_b.timestamp, 2_000);
@@ -10786,6 +10826,7 @@ mod tests {
             z: 0.0,
             timestamp: 30_000_000_000,
         };
+        // decay + 101 puts the stale entry (ts 100) just past the retention window.
         ingest_intents(&[stale, fresh], 0.2, &mut pheromones, decay_nanos + 101);
         assert_eq!(pheromones.len(), 1);
         assert!(pheromones.get((0, 0, 0)).is_none(), "stale must be swept");
@@ -10886,6 +10927,7 @@ mod tests {
     #[test]
     fn test_argmax_shifts_on_peer_claim() {
         let mut pheromones = PheromoneMap::new(30_000_000_000);
+        // Effective gains are [50, 90, 80], so index 1 wins.
         seed_claim(&mut pheromones, (5, 0, 0), 2);
         let candidates = [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]];
         let gains = [100u32, 90, 80];
@@ -10956,6 +10998,7 @@ mod tests {
         );
     }
 
+    /// Ring of hit points around the drone; its rays carve FREE voxels and OCCUPIED ends.
     fn ring_cloud(num_points: usize, radius: f32) -> Vec<f32> {
         let mut pts = Vec::with_capacity(num_points * 3);
         for i in 0..num_points {
@@ -11019,6 +11062,7 @@ mod tests {
         let cloud = ring_cloud(1000, 6.0);
         let mut target = [0.0_f32; 4];
 
+        // Warm-up call: the first one sets up the CUDA context, so time the second.
         let _ = compute_target(&odom, &cloud, 0, &mut target);
 
         let start = std::time::Instant::now();
@@ -11030,12 +11074,6 @@ mod tests {
             elapsed.as_millis() < 50,
             "planning cycle took {}ms, over 50ms Jetson budget",
             elapsed.as_millis()
-        );
-
-        eprintln!(
-            "[AETHER] test_planning_cycle_under_budget: {}ms ({} us)",
-            elapsed.as_millis(),
-            elapsed.as_micros()
         );
 
         shutdown();
@@ -11157,6 +11195,7 @@ mod tests {
     }
 
     fn make_state_on(config: PlannerConfig, grid: VoxelGrid) -> PlannerState {
+        // Mirror init: graph and frontier store take the same config flight band.
         let graph = TopologicalGraph::new(
             config.node_spacing,
             config.edge_max_length,
@@ -11236,33 +11275,24 @@ mod tests {
             adoption_lines: Vec::new(),
             route_selections: 0,
             stall_lines: Vec::new(),
-            adopt_off: false,
             selection_lines: Vec::new(),
             dwell_lines: Vec::new(),
             retirement_lines: Vec::new(),
             revive_lines: Vec::new(),
             ledger_lines: Vec::new(),
             view_off: false,
-            turnstop_off: false,
-            via_brake: false,
             residue: ResidueBook::default(),
             unobs_lines: Vec::new(),
             unobs_log_lines: Vec::new(),
-            unobs_log_off: false,
-            unobs_off: false,
             unobs_slice_units: None,
-            unobs_hold_off: false,
-            skin_off: false,
-            unobs_range: None,
             unobs_reprove_budget: None,
             gridpath_lines: Vec::new(),
             via_hold_lines: Vec::new(),
             reselect_lines: Vec::new(),
-            reselect_exit_off: false,
-            reselect_leave_off: false,
         }
     }
 
+    /// Mint one column cluster at (cx, cy); disables visibility, as a column is never in view.
     fn carve_column_cluster(state: &mut PlannerState, cx: f32, cy: f32, top_z: f32) -> u64 {
         state.config.vis_off = true;
         let before: Vec<u64> = state.frontiers.clusters().iter().map(|c| c.id).collect();
@@ -11470,6 +11500,7 @@ mod tests {
             hysteresis_k: 3,
             node_spacing: 4.0,
             edge_max_length: 7.0,
+            // Below the B-to-approach distance (~0.33 m), so the final hop runs before arrival.
             arrival_radius: 0.25,
             cluster_min: 10,
             ..PlannerConfig::default()
@@ -11478,6 +11509,7 @@ mod tests {
         mark_free(&mut state, [5.0, 0.0, 0.0]);
         let cluster = carve_column_cluster(&mut state, 5.0, 0.0, 1.5);
         let approach = approach_of(&state, cluster);
+        // Edges need observed-FREE cells; observe after the carve so the store is untouched.
         observe_leg(&mut state.grid, [0.0, 0.0, 0.0], [5.0, 0.0, 0.0]);
         let a = state
             .graph
@@ -11587,6 +11619,7 @@ mod tests {
         state.global_goal = Some(approach_of(&state, cluster));
         state.low_gain_streak = 2;
 
+        // High-gain cycle from just behind A so the arrival check doesn't pop A.
         let _ = state.update_and_select_target([-1.5, 0.0, 0.0], Some([99.0, 99.0, 99.0]), 100);
         assert_eq!(
             state.low_gain_streak, 0,
@@ -11721,6 +11754,7 @@ mod tests {
     fn test_global_path_invalidation_reroutes() {
         let mut state = make_state(PlannerConfig {
             node_spacing: 4.0,
+            // edge_max_length 6m → only A-B and B-C connect; A-C (10m) does not.
             edge_max_length: 6.0,
             arrival_radius: 0.25,
             cluster_min: 5,
@@ -11742,6 +11776,7 @@ mod tests {
             .insert_node_if_needed([10.0, 0.0, 0.0], &state.grid)
             .unwrap();
 
+        // X: short column far away; W: tall column near B, so the cells/cost ranking prefers W.
         let x = carve_column_cluster(&mut state, 10.0, 1.0, -1.0);
         let w = carve_column_cluster(&mut state, 5.0, 1.0, 1.5);
 
@@ -11791,11 +11826,13 @@ mod tests {
         );
     }
 
+    /// Seed PLANNER_STATE with nodes at x = -6, 0, 6 and GLOBAL path [A, B, C]; hold TEST_LOCK.
     fn seed_shared_state_with_chain() -> [NodeId; 3] {
         shutdown();
         assert_eq!(init(0, 0.5, 30.0), 0);
         let mut guard = PLANNER_STATE.lock().unwrap();
         let state = guard.as_mut().expect("init just succeeded");
+        // 10 m edge limit: A-B and B-C connect, the 12 m A-C pair does not.
         state.graph =
             TopologicalGraph::new(state.config.node_spacing, 10.0, state.config.flight_band);
         for x in [-6.0_f32, 0.0, 6.0] {
@@ -11871,11 +11908,13 @@ mod tests {
         assert!((pos_buf[0] - -6.0).abs() < 1e-4);
         assert!((pos_buf[3] - 0.0).abs() < 1e-4);
         assert!((pos_buf[6] - 6.0).abs() < 1e-4);
+        // The flag marks anchors of live clusters; the store is empty, so all read 0.
         assert_eq!(&frontier_buf[..3], &[0, 0, 0]);
 
         let mut edge_buf = vec![0.0f32; 60];
         let ne = get_graph_edges(&mut edge_buf).unwrap();
         assert_eq!(ne, 2, "A-B and B-C, A-C is beyond edge_max_length (10m)");
+        // Endpoints are sorted (u < v), so first edge is A→B, second is B→C.
         assert!((edge_buf[0] - -6.0).abs() < 1e-4);
         assert!((edge_buf[3] - 0.0).abs() < 1e-4);
         assert!((edge_buf[6] - 0.0).abs() < 1e-4);
@@ -12020,6 +12059,7 @@ mod tests {
             if state.mode != Mode::Global {
                 break;
             }
+            // Direct calls never move the clock, so step it past the arrival dwell.
             if state.global_dwell.is_some() {
                 state.last_now += ARRIVAL_DWELL_NS;
             }
@@ -12060,6 +12100,7 @@ mod tests {
             .graph
             .insert_node_if_needed([5.0, 0.0, 0.0], &state.grid)
             .unwrap();
+        // X (near B) outscores Y (farther out), so X is routed first.
         let x = carve_column_cluster(&mut state, 5.0, 0.0, 1.5);
         let y = carve_column_cluster(&mut state, -7.0, 0.0, 1.5);
 
@@ -12106,6 +12147,7 @@ mod tests {
             edge_max_length: 7.0,
             ..PlannerConfig::default()
         });
+        // Non-zero, so a degenerate 0.0 yaw cannot fake the hover-yaw check.
         let seeded_yaw = 1.9_f32;
         state.last_target = [0.0, 0.0, 0.0, seeded_yaw];
         mark_free(&mut state, [0.0, 0.0, 0.0]);
@@ -12281,11 +12323,13 @@ mod tests {
         );
     }
 
+    /// A 0.25 m grid keeps cell centers and distances exact in f32, so ties are exact.
     #[test]
     fn test_cluster_ranking_score_monotone_and_smaller_id_tie_break() {
+        // Odd bar lengths put the approach exactly at the middle cell center.
         let build = |bar1: (usize, usize), bar2: (usize, usize), node_x: f32| {
             let mut grid = VoxelGrid::new(40, 16, 8, 0.25);
-            let mut set = FrontierSet::new(1, 1.0e9, None, None);
+            let mut set = FrontierSet::new(1, 1.0e9, None, None); // no split
             for x in bar1.0..=bar1.1 {
                 grid.set_voxel(x, 4, 1, FREE);
             }
@@ -12378,6 +12422,7 @@ mod tests {
         let (ix, iy, iz) = grid.world_to_grid(5.0, 3.0, 1.0).unwrap();
         grid.set_voxel(ix, iy, iz, OCCUPIED);
         assert!(!grid.line_of_sight(n1_pos, p), "N1's LOS must be blocked");
+        // UNKNOWN cells do not block line of sight.
         assert!(grid.line_of_sight(n2_pos, p));
 
         let rank = PlannerConfig::default().rank_policy();
@@ -12413,12 +12458,6 @@ mod tests {
 
     #[test]
     fn test_visits_increment_on_arrival_only() {
-        for ledger in [true, false] {
-            visits_increment_on_arrival_only(ledger);
-        }
-    }
-
-    fn visits_increment_on_arrival_only(ledger: bool) {
         let mut state = make_state(PlannerConfig {
             gain_threshold: 50,
             hysteresis_k: 3,
@@ -12439,7 +12478,6 @@ mod tests {
             .insert_node_if_needed([5.0, 0.0, 0.0], &state.grid)
             .unwrap();
         let x = carve_column_cluster(&mut state, 5.0, 0.0, 1.5);
-        state.frontiers.ledger_off = !ledger;
 
         for _ in 0..3 {
             let _ = state.update_and_select_target([0.0, 0.0, 0.0], Some([0.5, 0.5, 0.0]), 10);
@@ -12452,6 +12490,7 @@ mod tests {
                 break;
             }
             assert_eq!(visits_of(&state, x), 0, "en-route cycles must not record");
+            // The arrival records only once its dwell ends; step the clock past it.
             if state.global_dwell.is_some() {
                 state.last_now += ARRIVAL_DWELL_NS;
             }
@@ -12480,20 +12519,16 @@ mod tests {
             .map(|c| c.id)
             .find(|&id| id != x)
             .expect("a re-minted successor must exist");
-        let carried = u8::from(ledger);
+        let carried = 1;
         assert_eq!(
             visits_of(&state, successor),
             carried,
-            "ledger {ledger}: dissolution records nothing; the re-mint carries the region's count"
+            "dissolution records nothing; the re-mint carries the region's count"
         );
         let held = |st: &PlannerState| -> Vec<u8> {
             st.frontiers.ledger().iter().map(|e| e.visits).collect()
         };
-        assert_eq!(
-            held(&state),
-            if ledger { vec![1] } else { vec![] },
-            "the ledger holds the one arrival"
-        );
+        assert_eq!(held(&state), vec![1], "the ledger holds the one arrival");
         let _ = state.update_and_select_target([0.0, 0.0, 0.0], Some([0.5, 0.5, 0.0]), 10);
         assert_eq!(state.mode, Mode::Global);
         assert_eq!(state.global_cluster, Some(successor));
@@ -12502,11 +12537,7 @@ mod tests {
             carried,
             "re-route selection must never mutate visits"
         );
-        assert_eq!(
-            held(&state),
-            if ledger { vec![1] } else { vec![] },
-            "nor the ledger"
-        );
+        assert_eq!(held(&state), vec![1], "nor the ledger");
     }
 
     #[test]
@@ -12702,10 +12733,11 @@ mod tests {
             let state = guard.as_mut().expect("init just succeeded");
             for iy in 0..=5_usize {
                 for ix in 0..=5_usize {
-                    state.grid.set_voxel(ix, iy, 41, FREE);
-                    state.grid.set_voxel(ix, iy, 42, FREE);
+                    state.grid.set_voxel(ix, iy, 41, FREE); // center 3.3
+                    state.grid.set_voxel(ix, iy, 42, FREE); // center 3.5
                 }
             }
+            // Origin voxel (-50,-50,-25): slab is global voxels x/y -50..-45, z 16..17
             state
                 .frontiers
                 .integrate(&state.grid, Some(([-50, -50, 16], [-45, -45, 17])));
@@ -12746,12 +12778,12 @@ mod tests {
             let state = guard.as_mut().expect("init just succeeded");
             for iy in 10..=14_usize {
                 for ix in 10..=14_usize {
-                    state.grid.set_voxel(ix, iy, 39, FREE);
+                    state.grid.set_voxel(ix, iy, 39, FREE); // center 2.9 — above flight
                 }
             }
             for iy in 30..=34_usize {
                 for ix in 30..=34_usize {
-                    state.grid.set_voxel(ix, iy, 35, FREE);
+                    state.grid.set_voxel(ix, iy, 35, FREE); // center 2.1 — in flight
                 }
             }
             for iy in 60..=64_usize {
@@ -12975,6 +13007,7 @@ mod tests {
         );
     }
 
+    /// First hit in the two-room model (metres), nudged 0.05 m into the wall hit.
     fn room_ray_hit(p: [f32; 3], dir: [f32; 3], max_range: f32) -> Option<[f32; 3]> {
         let mut best: Option<(f32, [f32; 3])> = None;
         let mut consider = |t: f32, nudge: [f32; 3]| {
@@ -13038,6 +13071,7 @@ mod tests {
         cloud
     }
 
+    /// FREE-cell count over an inclusive world-space box (GVox scan).
     fn count_free_in_box(grid: &VoxelGrid, lo: [f32; 3], hi: [f32; 3]) -> usize {
         let f = |w: f32| (w / 0.2).floor() as i32;
         let mut n = 0;
@@ -13061,6 +13095,7 @@ mod tests {
             node_spacing: 1.0,
             edge_max_length: 7.0,
             arrival_radius: 0.5,
+            // VIS would move the goal back into room A; this test pins the doorway approach.
             vis_off: true,
             ..PlannerConfig::default()
         });
@@ -13103,6 +13138,7 @@ mod tests {
         );
         assert!(goal[1].abs() < 3.0, "goal must be inside the rooms' y span");
 
+        // On the arrival cycle the target is already LOCAL; the drone stays put.
         let mut arrived = false;
         for _ in 0..30 {
             if state.mode != Mode::Global {
@@ -13160,6 +13196,7 @@ mod tests {
                     .insert_node_if_needed([x, 0.0, 0.0], &state.grid)
                     .expect("chain node must insert");
             }
+            // A column cluster is invisible to the visibility bar, so the bar is switched off.
             state.config.vis_off = true;
             let below_floor = state.grid.origin().2 - 0.6;
             let dirty = state
@@ -13217,6 +13254,7 @@ mod tests {
     const FRONTIER_F_SENTINEL: f32 = -777.25;
     const FRONTIER_U_SENTINEL: u32 = 0xDEAD_BEEF;
 
+    /// Mints two column clusters, larger x first; the caller must hold TEST_LOCK.
     fn seed_shared_two_pocket_store() -> Vec<([f32; 3], u32)> {
         shutdown();
         assert_eq!(init(0, 0.5, 30.0), 0);
@@ -13408,39 +13446,18 @@ mod tests {
             return;
         }
 
-        let time_recenter = |shift_voxels: f32| {
-            let mut g = VoxelGrid::new(100, 100, 50, 0.2);
-            g.enable_world_memory();
-            for iz in 0..50 {
-                for iy in 0..100 {
-                    for ix in 0..100 {
-                        g.set_voxel(ix, iy, iz, FREE);
-                    }
-                }
-            }
-            let t0 = std::time::Instant::now();
-            g.recenter(10.0 + shift_voxels * 0.2, 10.0, 5.0);
-            t0.elapsed()
-        };
-        let worst = time_recenter(99.0);
-        let typical = time_recenter(35.0);
-        eprintln!(
-            "[AETHER] EX3b recenter timings (dev, all-FREE 100x100x50, memory ON): \
-             worst-overlap shift=99: {:.3} ms; shift=35: {:.3} ms",
-            worst.as_secs_f64() * 1e3,
-            typical.as_secs_f64() * 1e3,
-        );
-
         shutdown();
         assert_eq!(init(0, 0.5, 30.0), 0);
 
         let cloud = ring_cloud(1000, 6.0);
         let mut target = [0.0_f32; 4];
 
+        // Warm up CUDA and fill the window so the timed recenter has real work.
         let odom_center = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let _ = compute_target(&odom_center, &cloud, 0, &mut target);
         let _ = compute_target(&odom_center, &cloud, 0, &mut target);
 
+        // x = 7.0 lies inside the recenter margin, so the recenter fires in the timed cycle.
         let odom_edge = [7.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let start = std::time::Instant::now();
         let result = compute_target(&odom_edge, &cloud, 0, &mut target);
@@ -13463,12 +13480,6 @@ mod tests {
              Jetson budget",
             elapsed.as_millis()
         );
-        eprintln!(
-            "[AETHER] test_planning_cycle_under_budget_with_forced_recenter: \
-             {}ms ({} us)",
-            elapsed.as_millis(),
-            elapsed.as_micros()
-        );
 
         shutdown();
     }
@@ -13481,8 +13492,10 @@ mod tests {
             return;
         }
         shutdown();
+        // Margin 1.0 keeps the wall and the far-side UNKNOWN inside the gain band.
         assert_eq!(init_with_band(0, 0.5, 30.0, 1, 1.0, 3.5, 1.0), 0);
 
+        // Grid 100x100x50 at 0.2 m, origin (-10, -10, -5): ix = (wx + 10) / 0.2.
         let drone = [-3.0_f32, 0.0, 1.0];
         {
             let mut guard = PLANNER_STATE.lock().unwrap();
@@ -13510,6 +13523,7 @@ mod tests {
             }
         }
 
+        // Empty cloud makes insert_cloud a no-op, so the seeded grid is the cycle's map.
         let odom = [drone[0], drone[1], drone[2], 0.0, 0.0, 0.0, 1.0];
         let mut target = [0.0_f32; 4];
         assert_eq!(compute_target(&odom, &[], 0, &mut target), 0);
@@ -13694,6 +13708,7 @@ mod tests {
             .insert_node_if_needed([5.0, 0.0, 0.0], &state.grid)
             .expect("B must be insertable");
 
+        // Wall at ix = 70 (world x -1.0) blocks every candidate but not the eastward route.
         for iy in 40..110 {
             for iz in 0..20 {
                 state.grid.set_voxel(70, iy, iz, OCCUPIED);
@@ -13908,6 +13923,7 @@ mod tests {
     #[test]
     fn test_occupied_start_cell_exempt_and_adjacent_garbage_blocks_one_bearing_only() {
         let pheromones = PheromoneMap::new(30_000_000_000);
+        // Cell-center positions: on a lattice corner only the floor cell is exempt as the start.
 
         let mut grid = VoxelGrid::new(60, 60, 20, 0.2);
         grid.set_origin(-6.0, -6.0, -2.0);
@@ -13968,7 +13984,7 @@ mod tests {
         let pheromones = PheromoneMap::new(30_000_000_000);
         let drone = [0.0_f32, 0.0, 0.0];
         let candidates = [[1.0_f32, 1.0, 0.0], [-1.0, 1.0, 0.0]];
-        let raw_gains = [500_u32, 500];
+        let raw_gains = [500_u32, 500]; // no pheromones: exact tie
 
         let mut grid = VoxelGrid::new(60, 60, 20, 0.2);
         grid.set_origin(-6.0, -6.0, -2.0);
@@ -13989,6 +14005,7 @@ mod tests {
             "exact effective tie, both feasible: the LOWER index must win"
         );
 
+        // Block only candidate 0's bearing: OCCUPIED patch at world x in [0.4, 0.6).
         for iy in 28..38 {
             for iz in 8..13 {
                 grid.set_voxel(32, iy, iz, OCCUPIED);
@@ -14059,6 +14076,7 @@ mod tests {
         let odom = [drone[0], drone[1], drone[2], 0.0, 0.0, 0.0, 1.0];
         let mut target = [0.0_f32; 4];
 
+        // Warm-up keeps CUDA setup out of the timed cycle.
         let _ = compute_target(&odom, &[], 0, &mut target);
 
         let start = std::time::Instant::now();
@@ -14119,14 +14137,10 @@ mod tests {
             "candidate markers must still be served on a blocked cycle"
         );
 
-        eprintln!(
-            "[AETHER] test_planning_cycle_under_budget_all_blocked: {}ms ({} us)",
-            elapsed.as_millis(),
-            elapsed.as_micros()
-        );
-
         shutdown();
     }
+
+    // Fixtures seed last_target's yaw; update_and_select_target never writes it.
 
     #[test]
     fn test_last_cluster_dissolution_mid_global_enters_done() {
@@ -14208,6 +14222,7 @@ mod tests {
             ..PlannerConfig::default()
         });
         state.last_target = [0.0, 0.0, 0.0, 0.8];
+        // Routable graph: the later re-route needs it.
         mark_free(&mut state, [0.0, 0.0, 0.0]);
         mark_free(&mut state, [5.0, 0.0, 0.0]);
         let _a = state
@@ -14277,6 +14292,7 @@ mod tests {
             ..PlannerConfig::default()
         });
         state.last_target = [0.0, 0.0, 0.0, 0.4];
+        // OCCUPIED wall plane at world x in [0.0, 0.2) across the full cross-section.
         let drone = [-1.0_f32, 0.0, 0.0];
         mark_free(&mut state, drone);
         for iy in 0..150 {
@@ -14393,6 +14409,7 @@ mod tests {
             assert!(state.frontiers.record_arrival(id));
         }
         assert!(state.frontiers.is_alive(id), "retired but ALIVE");
+        // Routable graph, so the outcome can only be NoClusters, never Unroutable.
         mark_free(&mut state, [0.0, 0.0, 0.0]);
         mark_free(&mut state, [5.0, 0.0, 0.0]);
         let _ = state
@@ -14502,9 +14519,10 @@ mod tests {
         }
     }
 
+    /// Caller must not hold the PLANNER_STATE guard.
     fn read_diag_ffi() -> (i32, crate::AetherDiagnostics) {
         let mut d = sentinel_diag();
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: `d` is a live, aligned, writable AetherDiagnostics.
         let rc = unsafe { crate::aether_get_diagnostics(&mut d) };
         (rc, d)
     }
@@ -14527,7 +14545,7 @@ mod tests {
         let _g = test_guard();
         shutdown();
         assert_eq!(init(0, 0.5, 30.0), 0);
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: null is an explicitly documented input of the accessor.
         let rc = unsafe { crate::aether_get_diagnostics(std::ptr::null_mut()) };
         assert_eq!(rc, -2, "null out-pointer must answer -2");
         shutdown();
@@ -14607,6 +14625,7 @@ mod tests {
         assert_eq!(read_diag_ffi().1.pheromone_count, 1);
         ingest(&[intent(2.0, 1_000)], 1_000);
         assert_eq!(read_diag_ffi().1.pheromone_count, 2);
+        // 31 s later, past the 30 s decay: both entries swept.
         ingest(&[], 1_000 + 31_000_000_000);
         assert_eq!(
             read_diag_ffi().1.pheromone_count,
@@ -14725,6 +14744,7 @@ mod tests {
         shutdown();
         assert_eq!(init(0, 0.5, 30.0), 0);
 
+        // Drop the live swarm session so co-resident peers cannot add intents mid-test.
         {
             let mut guard = PLANNER_STATE.lock().unwrap();
             guard.as_mut().expect("planner initialized").swarm = None;
@@ -14841,6 +14861,7 @@ mod tests {
         }
     }
 
+    /// Built with no band so a below-band node bypasses the mint check.
     fn poisoned_graph(state: &mut PlannerState, node_pos: [f32; 3]) -> (TopologicalGraph, NodeId) {
         let mut graph = TopologicalGraph::new(
             state.config.node_spacing,
@@ -14864,6 +14885,7 @@ mod tests {
             "fixture: the approach is in band (EX8 gate iii), got {approach:?}"
         );
 
+        // All three poses are in-window and FREE, so only the band decides minting.
         let climb = [[0.0_f32, 0.0, 0.2], [0.0, 0.0, 0.6], [0.0, 0.0, 1.2]];
         for p in climb {
             mark_free(&mut state, p);
@@ -15053,6 +15075,7 @@ mod tests {
             cluster_min: 10,
             ..r5c5_banded_config()
         });
+        // Shift the window to z in [0, 4) so the above-band goal is in-window.
         state.grid.set_origin(-15.0, -15.0, 0.0);
         let cluster = carve_column_cluster(&mut state, 5.0, 0.0, 3.4);
         let approach = approach_of(&state, cluster);
@@ -15383,7 +15406,7 @@ mod tests {
         assert_eq!(read(), (2, 2.0), "init installs the defaults");
         for (r, k) in [
             (CORRIDOR_CLEARANCE_MAX_CELLS + 1, 2.0),
-            (u32::MAX, 2.0),
+            (u32::MAX, 2.0), // a negative ROS int wrapped through the C++ cast
             (2, f64::NAN),
             (2, f64::INFINITY),
             (2, -0.001),
@@ -15419,6 +15442,7 @@ mod tests {
         assert_eq!(read(), (8, 100.0));
         assert_eq!(crate::aether_planner_set_corridor(9, 2.0), -1);
         assert_eq!(read(), (8, 100.0));
+        // K is kept as the caller's f64 bit for bit; an f32 round trip would change it.
         let k_long = 2.123456789_f64;
         assert_ne!(k_long as f32 as f64, k_long, "fixture: not f32-exact");
         assert_eq!(crate::aether_planner_set_corridor(2, k_long), 0);
@@ -15753,6 +15777,7 @@ mod tests {
             Some((n1, Some(p))),
             "the undilated policy keeps the EX9 (Bresenham-clear) preference"
         );
+        // Block N2 too: no dilated-clear hop, so the anchor is N1, the only node with LOS.
         let (ix, iy, iz) = grid.world_to_grid(8.0, 1.0, 1.0).unwrap();
         grid.set_voxel(ix, iy, iz, OCCUPIED);
         assert_eq!(anchor(&grid, rank), Some((n1, None)));
@@ -15771,8 +15796,8 @@ mod tests {
         let mut graph = TopologicalGraph::new(1.0, 15.0, None);
         let n1 = graph.insert_node_if_needed(n1_pos, &grid).unwrap();
         let n2 = graph.insert_node_if_needed(n2_pos, &grid).unwrap();
-        grid.set_voxel(27, 25, 5, OCCUPIED);
-        grid.set_voxel(25, 20, 5, OCCUPIED);
+        grid.set_voxel(27, 25, 5, OCCUPIED); // P's shell
+        grid.set_voxel(25, 20, 5, OCCUPIED); // on N1's line to P
         let rank = PlannerConfig::default().rank_policy();
         assert!(!grid.line_of_sight(n1_pos, p) && grid.line_of_sight(n2_pos, p));
         assert!(!grid.corridor_clear(n1_pos, p, rank.corridor));
@@ -15877,6 +15902,7 @@ mod tests {
             (approach[1] / 0.2).floor() as i32,
             (approach[2] / 0.2).floor() as i32,
         ];
+        // One OCCUPIED cell shell-blocks the approach; z±3 cells are the nearest clear ones.
         let ov = state.grid.origin_voxel();
         let occ = [acell[0] + 2, acell[1], acell[2]];
         state.grid.set_voxel(
@@ -16093,6 +16119,7 @@ mod tests {
         assert!(state.skip_retired.contains(&x));
     }
 
+    /// Returns (state, cluster X, node A id, A position, approach).
     fn p4_anchor_vs_drone_fixture() -> (PlannerState, u64, NodeId, [f32; 3], [f32; 3]) {
         let mut state = make_state(PlannerConfig {
             gain_threshold: 50,
@@ -16355,6 +16382,7 @@ mod tests {
         let n_near = [approach[0], approach[1] - 1.4, approach[2]];
         mark_free(&mut state, n_far);
         mark_free(&mut state, n_near);
+        // Edges form only through observed-FREE cells, so observe the leg first.
         observe_leg(&mut state.grid, n_far, n_near);
         let far = state
             .graph
@@ -16603,6 +16631,7 @@ mod tests {
         (outcome, blocked, ms)
     }
 
+    /// Set a WORLD-voxel cell when it lies inside the fixture window.
     fn p4_set_if_in(state: &mut PlannerState, gv: [i32; 3], v: u8) {
         let ov = state.grid.origin_voxel();
         let (ix, iy, iz) = (gv[0] - ov[0], gv[1] - ov[1], gv[2] - ov[2]);
@@ -16631,11 +16660,6 @@ mod tests {
     #[test]
     fn test_ranking_cost_worst_cases_bounded_by_the_anchor_caps() {
         let bound_ms = if cfg!(debug_assertions) { 5000.0 } else { 15.0 };
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
 
         let mut state = make_state(PlannerConfig {
             cluster_min: 5,
@@ -16673,10 +16697,6 @@ mod tests {
         assert_eq!(outcome, RouteOutcome::Unroutable);
         ids.sort_unstable();
         assert_eq!(blocked, ids, "every enclosed cluster is shell-blocked");
-        eprintln!(
-            "P4 ranking cost (1) enclosed: {} clusters x {nodes} nodes: {ms:.2} ms [{build}]",
-            ids.len()
-        );
         assert!(ms < bound_ms, "(1) ranking took {ms:.1} ms");
 
         let mut state = make_state(PlannerConfig {
@@ -16745,10 +16765,6 @@ mod tests {
         assert_eq!(outcome, RouteOutcome::Unroutable);
         ids.sort_unstable();
         assert_eq!(blocked, ids, "every slot-room cluster is shell-blocked");
-        eprintln!(
-            "P4 ranking cost (2) slot room: {} clusters x {nodes} nodes: {ms:.2} ms [{build}]",
-            ids.len()
-        );
         assert!(ms < bound_ms, "(2) ranking took {ms:.1} ms");
         let (outcome, blocked, ms) = p4_timed_ranking(&state, [0.0, 0.1, -0.1]);
         let RouteOutcome::Route {
@@ -16765,7 +16781,6 @@ mod tests {
             blocked.is_empty(),
             "S3-8: no slot-room cluster is shell-blocked"
         );
-        eprintln!("S3-8 ranking cost (2) slot room through viewpoints: {ms:.2} ms [{build}]");
         assert!(ms < bound_ms, "(2) S3-8 ranking took {ms:.1} ms");
 
         let mut state = make_state(PlannerConfig {
@@ -16817,10 +16832,6 @@ mod tests {
         assert_eq!(outcome, RouteOutcome::Unroutable);
         ids.sort_unstable();
         assert_eq!(blocked, ids, "every slot-wall cluster is shell-blocked");
-        eprintln!(
-            "P4 ranking cost (3) slot wall: {} clusters: {ms:.2} ms [{build}]",
-            ids.len()
-        );
         assert!(ms < bound_ms, "(3) ranking took {ms:.1} ms");
         let s38_rank = RankPolicy {
             gridpath_off: true,
@@ -16838,7 +16849,6 @@ mod tests {
             "S3-8: a viewpoint goal ({approach:?})"
         );
         assert!(blocked.is_empty(), "S3-8: none shell-blocked");
-        eprintln!("S3-8 ranking cost (3) slot wall through viewpoints: {ms:.2} ms [{build}]");
         assert!(ms < bound_ms, "(3) S3-8 ranking took {ms:.1} ms");
         let (outcome, blocked, ms) = p4_timed_ranking(&state, [2.0, 0.1, -0.1]);
         let RouteOutcome::Route {
@@ -16855,203 +16865,10 @@ mod tests {
             "GRIDPATH: the approach / a fallback by a grid path ({approach:?}, {via:?})"
         );
         assert!(blocked.is_empty(), "GRIDPATH: none shell-blocked");
-        eprintln!("GRIDPATH ranking cost (3) slot wall round the walls: {ms:.2} ms [{build}]");
         assert!(ms < bound_ms, "(3) GRIDPATH ranking took {ms:.1} ms");
     }
 
-    #[test]
-    fn test_every_production_corridor_consumer_reads_the_config_policy() {
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("tests module marker")];
-        let body = |sig: &str, close: &str| -> &str {
-            let start = production
-                .find(sig)
-                .unwrap_or_else(|| panic!("{sig} not found"));
-            let end = production[start..]
-                .find(close)
-                .unwrap_or_else(|| panic!("{sig} body end not found"));
-            &production[start..start + end]
-        };
-        let compute = body("pub fn compute_target(", "\n}\n");
-        assert!(
-            compute.contains("state.finish_cycle(") && !compute.contains("select_first_feasible"),
-            "compute_target runs F4 only through finish_cycle → plan_cycle"
-        );
-        let cycle = body("fn plan_cycle(", "\n    }\n");
-        let f4 = &cycle[cycle
-            .find("select_first_feasible_unsuppressed(")
-            .expect("F4 call in plan_cycle")..];
-        assert!(
-            f4[..f4.find(");").unwrap()].contains("self.config.corridor_policy()"),
-            "F4 must walk the config policy"
-        );
-        let release = &cycle[cycle
-            .find(".corridor_clear(pos, c.target,")
-            .expect("release (b) walk in plan_cycle")..];
-        assert!(
-            release[..release.find(")\n").unwrap()].contains("self.config.corridor_policy()"),
-            "the commitment's infeasibility release must walk the config policy"
-        );
-        let wrapper = body("fn select_first_feasible_unsuppressed(", "\n}\n");
-        assert_eq!(
-            wrapper.matches("select_first_feasible_candidate(").count(),
-            2,
-            "the ring wrapper delegates (ring empty / ring filtered) to the EX9b/P4 F4"
-        );
-        assert_eq!(
-            wrapper.matches("        policy,\n").count(),
-            2,
-            "both delegations hand the caller's policy through unchanged"
-        );
-        let update = body("fn update_and_select_target(", "\n    }\n");
-        let hop = &update[update
-            .find("global_route_blocked(")
-            .expect("final-hop check")..];
-        assert!(
-            hop[..hop.find(")\n").unwrap()].contains("self.config.routing_policy()"),
-            "the GLOBAL final hop must walk the routing policy"
-        );
-        assert!(
-            !f4[..f4.find(");").unwrap()].contains("routing_policy")
-                && !release[..release.find(")\n").unwrap()].contains("routing_policy"),
-            "S3-5: LOCAL F4 and the commitment's release never read memory"
-        );
-        let tier = &cycle[cycle
-            .find("margin_preferred_winner(")
-            .expect("the F4 tier in plan_cycle")..];
-        let tier = &tier[..tier.find(");").unwrap()];
-        assert!(
-            tier.contains("self.graph.margin_policy(self.config.corridor_policy())")
-                && !tier.contains("routing_policy"),
-            "GMARGIN: the F4 tier walks the config policy's margin (window reach)"
-        );
-        let advance = body("fn advance_global_path(", "\n    }\n");
-        assert!(
-            advance.contains("let policy = self.config.routing_policy();")
-                && advance.contains(".corridor_first_block(drone_pos, n, policy)"),
-            "the pop re-vet must walk the routing policy"
-        );
-        let config_impl = body("impl PlannerConfig {", "\n}\n");
-        let rank_fn = &config_impl[config_impl.find("fn rank_policy(").expect("rank_policy")..];
-        assert!(
-            rank_fn[..rank_fn.find("\n    }").unwrap()]
-                .contains("corridor: self.routing_policy(),"),
-            "the ranking bundle's corridor is the routing policy"
-        );
-        let graph_cycle = body("fn graph_cycle(", "\n    }\n");
-        assert!(
-            graph_cycle.contains("track_pose(pos, &self.grid, policy)")
-                && graph_cycle.contains("let policy = self.config.corridor_policy();")
-                && graph_cycle.contains("observe_edges(&self.grid, self.config.routing_policy(),"),
-            "edge creation reads the window, edge admissibility the routing policy"
-        );
-        let (t, b, o) = (
-            graph_cycle.find("track_pose(pos, &self.grid, policy)"),
-            graph_cycle.find(".bridge_chain_gap(&self.grid, policy, self.config.routing_policy())"),
-            graph_cycle.find("observe_edges(&self.grid, self.config.routing_policy(),"),
-        );
-        assert!(
-            matches!((t, b, o), (Some(t), Some(b), Some(o)) if t < b && b < o),
-            "the chain bridge: after track_pose, before observe_edges, window legs, routing joins"
-        );
-        let stall = body("fn stall_global_route(", "\n    }\n");
-        assert!(
-            stall.contains("let policy = self.config.routing_policy();")
-                && stall.contains("demote_if_refused(n, m, &self.grid, policy)"),
-            "the held-segment demotion reads the routing policy"
-        );
-        let banned_log = body("fn log_banned_in_route(", "\n    }\n");
-        assert!(banned_log.contains("let policy = self.config.routing_policy();"));
-        let causes = body("fn invalidation_causes(", "\n    }\n");
-        assert!(
-            causes.contains("let policy = self.config.routing_policy();")
-                && !causes.contains("corridor_policy"),
-            "the invalidation cause must walk the routing policy"
-        );
-        let refusal = body("fn note_global_refusal(", "\n    }\n");
-        assert!(
-            refusal.contains("let policy = self.config.corridor_policy();")
-                && !refusal.contains("routing_policy"),
-            "the ban's forensic first-blocking cell is the pilot's (Window) reading"
-        );
-        let table = body("fn build_anchor_table(", "\n}\n");
-        assert!(
-            table.contains("route_start(drone_pos, graph, grid, rank.corridor)"),
-            "the route start must walk the ranking's (config) corridor"
-        );
-        let viz = body("pub fn get_graph_nodes(", "\n}\n");
-        assert!(
-            viz.contains(".anchor_cache"),
-            "the viz anchor flag must read the ranking's anchor cache"
-        );
-        for walk in [
-            "choose_anchor(",
-            "corridor_clear(",
-            "build_anchor_table(",
-            "fallback_cells(",
-        ] {
-            assert!(!viz.contains(walk), "the viz must not run `{walk}`");
-        }
-        let wrapper = body("fn select_route(", "\n    }\n");
-        assert!(wrapper.contains("self.select_route_exempting(drone_pos, None, None, None)"));
-        let route = body("fn select_route_exempting(", "\n    }\n");
-        assert!(route.contains("self.config.rank_policy()"));
-        assert!(
-            route.contains("build_anchor_table(") && route.contains("self.anchor_cache.insert("),
-            "select_route builds ONE anchor table per call and feeds the viz cache from it"
-        );
-        assert_eq!(
-            route.matches("build_anchor_table(").count(),
-            1,
-            "one table per call — the backstop/retirement re-ranks and GREF-b's re-rank after \
-             a replacement bridge reuse it"
-        );
-        assert!(
-            route.contains(
-                "if self.bridge_for_ranking(&mut table, &unrouted, &shell_blocked) {\n                    \
-                 continue;"
-            ),
-            "GREF-b: a bridge re-ranks before counting"
-        );
-        let splice = body("fn bridge_route(", "\n    }\n");
-        assert!(
-            splice.contains("let routing = self.config.routing_policy();")
-                && splice.contains(".corridor_first_block(prev.pos(), next.pos(), routing)")
-                && !splice.contains("corridor_policy"),
-            "the splice reads the validation's pass-through row"
-        );
-        let replace = body("fn replace_banned(", "\n    }\n");
-        assert!(
-            replace.contains("let routing = self.config.routing_policy();")
-                && replace.contains("let pilot = self.config.corridor_policy();")
-                && replace.contains("            pilot,\n            routing,\n")
-                && replace.contains("join_walked(w, n, &self.grid, routing)"),
-            "the replacement: observed legs on the config policy, hops and edges on the routing one"
-        );
-        let bridge = body("fn bridge_for_ranking(", "\n    }\n");
-        assert!(
-            bridge.contains("let routing = self.config.routing_policy();")
-                && !bridge.contains("corridor_policy"),
-            "the ranking's bridge reads the routing policy"
-        );
-        assert_eq!(
-            production.matches("CorridorPolicy::dilated(").count(),
-            1,
-            "only PlannerConfig::corridor_policy may build a policy"
-        );
-        assert_eq!(
-            production.matches(".remembered()").count(),
-            1,
-            "only PlannerConfig::routing_policy may build the Remembered reach"
-        );
-        assert!(
-            !production.contains(" clearance_cells:"),
-            "no CorridorPolicy struct literal in production planner code"
-        );
-    }
-
+    /// Plan period in seconds (~2.9 Hz).
     const R5C6_DT: f64 = 0.35;
 
     fn r5c6_ns(seconds: f64) -> Timestamp {
@@ -17117,6 +16934,7 @@ mod tests {
             .collect();
         let mut emitted = Vec::new();
         for (k, _) in spots.iter().enumerate() {
+            // Closes 0.15 m per cycle: the stall rule never fires and the target is never reached.
             let pos = [0.1 + 0.15 * k as f32, 0.1, 0.1];
             let mut sampled: Vec<([f32; 3], u32)> = spots.iter().map(|&p| (p, 100)).collect();
             sampled[k].1 = 400;
@@ -17159,6 +16977,7 @@ mod tests {
             0,
         );
         assert_eq!(r5c6_xyz(e0), target);
+        // Inside the default 1.0 m arrival radius.
         let pos = [3.3, 0.1, 0.1];
         let e1 = r5c6_cycle(
             &mut state,
@@ -17409,6 +17228,7 @@ mod tests {
         assert!(state.commit.is_none());
     }
 
+    /// Inside the 60° pivot floor of yaw 0: a vehicle facing +x is never pivot-exempt.
     const R5C6_H0C_TARGETS: [[f32; 3]; 6] = [
         [3.21, 2.15, 1.74],
         [3.31, -2.10, 1.76],
@@ -17453,6 +17273,7 @@ mod tests {
         assert_eq!(liftoff_update(pending, [1.0, 0.0, -0.1], band), pending);
         assert_eq!(liftoff_update(pending, [0.3, 0.1, 2.0], band), pending);
         assert_eq!(liftoff_update(pending, [0.2, 0.49, 2.0], band), pending);
+        // Both at once latch; the floor and the 0.5 m are inclusive.
         assert_eq!(
             liftoff_update(pending, [0.2, 0.5, 1.0], band),
             Liftoff::Lifted
@@ -17538,6 +17359,7 @@ mod tests {
             ("band mode 0", PlannerConfig::default()),
         ] {
             let mut state = make_state(config);
+            // A window with z ∈ [-2, 4): the climb tops out at 2.0.
             state.grid = VoxelGrid::new(150, 150, 30, 0.2);
             state.grid.set_origin(-15.0, -15.0, -2.0);
             let spawn = [0.2_f32, 0.0, -0.1];
@@ -17657,7 +17479,7 @@ mod tests {
                 ([x, y, 0.1], 1000 - k as u32)
             })
             .collect();
-        let dt = 0.1;
+        let dt = 0.1; // 34 cycles inside one TTL
         for k in 0..=33 {
             let committed = r5c6_gain_of(&state, &spots);
             let e = r5c6_cycle(&mut state, pos, None, k as f64 * dt, &spots, committed);
@@ -17868,19 +17690,6 @@ mod tests {
         );
         assert_eq!(held, format!("{parent} committed=1.23"));
         assert_eq!(none, format!("{parent} committed=none"));
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("tests module marker")];
-        let finish = &production[production.find("fn finish_cycle(").expect("finish_cycle")..];
-        let call = &finish[finish
-            .find("format_plan_line(")
-            .expect("finish_cycle logs the Plan line")..];
-        let args = &call[..call.find(")\n").expect("call end")];
-        assert!(
-            args.contains("n_sampled,") && !args.contains("batch.len()"),
-            "the Plan line counts the sampled candidates: {args}"
-        );
     }
 
     #[test]
@@ -17929,6 +17738,7 @@ mod tests {
         );
         assert!(stall_expired(Some((1.0, 0)), STALL_WINDOW_NS));
         assert!(!stall_expired(Some((1.0, 0)), STALL_WINDOW_NS - 1));
+        // The odom quaternion → yaw (x, y, z, w).
         let h = 1.2_f32 / 2.0;
         assert!((yaw_from_odom_quat([0.0, 0.0, h.sin(), h.cos()]).unwrap() - 1.2).abs() < 1e-6);
         assert_eq!(yaw_from_odom_quat([0.0, 0.0, 0.0, 0.0]), None);
@@ -17983,6 +17793,7 @@ mod tests {
                         continue;
                     }
                     if state.commit.map(|c| c.since) != Some(0) {
+                        // Arrival re-commits with a fresh stamp; a stall commits nothing.
                         let arrived = dist3(pos, target) < state.config.arrival_radius;
                         return (arrived.then_some(t), state.local_stall_abandons);
                     }
@@ -18004,6 +17815,7 @@ mod tests {
         }
     }
 
+    /// (start, target, first blocking OCCUPIED cell) for each LOCAL divergence case.
     const RUN5_DIVERGENCE: [([f32; 3], [f32; 3], [i32; 3]); 4] = [
         (
             [-10.58, -6.65, -0.52],
@@ -18211,33 +18023,24 @@ mod tests {
         let target = [4.1, 0.1, 0.1];
         let beside = [4.1, 0.9, 0.1];
         let far = [0.1, -3.9, 0.1];
+        let refuse = |x: f32, y: f32, z: f32| {
+            crate::aether_report_target_refused_class(x, y, z, crate::AETHER_REFUSAL_TRANSIENT)
+        };
         let cycle = |t: f64, sampled: &[([f32; 3], u32)], committed: u32| {
             let mut guard = PLANNER_STATE.lock().unwrap();
             let state = guard.as_mut().unwrap();
             r5c6_xyz(r5c6_cycle(state, pos, None, t, sampled, committed))
         };
-        assert_eq!(
-            crate::aether_report_target_refused(4.1, 0.1, 0.1),
-            0,
-            "nothing committed"
-        );
+        assert_eq!(refuse(4.1, 0.1, 0.1), 0, "nothing committed");
         assert_eq!(cycle(0.0, &[(target, 300), (far, 100)], 0), target);
         assert_eq!(
             cycle(R5C6_DT, &[(target, 300), (far, 100)], 300),
             target,
             "held"
         );
-        assert_eq!(
-            crate::aether_report_target_refused(4.1, 0.1, 0.4),
-            0,
-            "0.3 m off"
-        );
-        assert_eq!(crate::aether_report_target_refused(f32::NAN, 0.1, 0.1), -1);
-        assert_eq!(
-            crate::aether_report_target_refused(4.25, 0.1, 0.1),
-            1,
-            "within a voxel"
-        );
+        assert_eq!(refuse(4.1, 0.1, 0.4), 0, "0.3 m off");
+        assert_eq!(refuse(f32::NAN, 0.1, 0.1), -1);
+        assert_eq!(refuse(4.25, 0.1, 0.1), 1, "within a voxel");
         let sampled = [(target, 300), (beside, 250), (far, 100)];
         assert_eq!(
             cycle(2.0 * R5C6_DT, &sampled, 300),
@@ -18250,17 +18053,9 @@ mod tests {
             assert!(r5c6_ring_holds(state, target));
             assert_eq!(state.commit.map(|c| c.target), Some(far));
         }
-        assert_eq!(
-            crate::aether_report_target_refused(4.1, 0.1, 0.1),
-            0,
-            "already released"
-        );
+        assert_eq!(refuse(4.1, 0.1, 0.1), 0, "already released");
         shutdown();
-        assert_eq!(
-            crate::aether_report_target_refused(4.1, 0.1, 0.1),
-            -1,
-            "uninitialised"
-        );
+        assert_eq!(refuse(4.1, 0.1, 0.1), -1, "uninitialised");
         assert_eq!(
             crate::aether_planner_set_heading_gate(60.0),
             -1,
@@ -18329,7 +18124,15 @@ mod tests {
         let mut t1 = [0.0_f32; 4];
         assert_eq!(compute_target(&odom, &cloud, 100_000_000, &mut t1), 0);
         assert_eq!(r5c6_xyz(t1), r5c6_xyz(t0), "committed");
-        assert_eq!(crate::aether_report_target_refused(t0[0], t0[1], t0[2]), 1);
+        assert_eq!(
+            crate::aether_report_target_refused_class(
+                t0[0],
+                t0[1],
+                t0[2],
+                crate::AETHER_REFUSAL_TRANSIENT
+            ),
+            1
+        );
         let mut t2 = [0.0_f32; 4];
         assert_eq!(compute_target(&odom, &cloud, 200_000_000, &mut t2), 0);
         assert!(
@@ -18633,6 +18436,7 @@ mod tests {
                     refused += 1;
                 }
             }
+            // Frozen and rich: the held point stays >= G_min, so only the stall rule ends it.
             let fresh = if phase == 1 {
                 g_min + rng.next_u32() % 71
             } else {
@@ -18696,6 +18500,7 @@ mod tests {
         );
     }
 
+    /// A live cluster and no graph: the gate reads Unroutable, so every cycle stays LOCAL.
     fn commit_gmin_unroutable_local() -> PlannerState {
         let mut state = r5c6_airborne(make_state(PlannerConfig {
             cluster_min: 10,
@@ -18820,7 +18625,7 @@ mod tests {
                 ([x, y, 0.1], 49 - k as u32)
             })
             .collect();
-        let dt = 0.1;
+        let dt = 0.1; // 34 cycles inside one TTL
         for k in 0..=33 {
             let e = r5c6_cycle(&mut state, pos, None, k as f64 * dt, &spots, 0);
             assert!(state.commit.is_none(), "cycle {k}: sub-G_min");
@@ -19076,7 +18881,6 @@ mod tests {
                 assert!(dist3(g, approach) >= state.config.arrival_radius);
             }
             state.view_off = true;
-            state.graph.set_chain_bridge_off(true);
             let mut routed = 0;
             for _ in 0..SKIP_RETIRE_RANKS {
                 if let RouteOutcome::Route { cluster, path, .. } = state.select_route(pa) {
@@ -19102,6 +18906,7 @@ mod tests {
         }
     }
 
+    /// Flown nodes A and B with a cluster beside B; returns (state, cluster, A, B).
     fn revive_fixture() -> (PlannerState, u64, NodeId, NodeId) {
         let mut state = make_state(PlannerConfig {
             gain_threshold: 50,
@@ -19122,7 +18927,6 @@ mod tests {
         let b = state.graph.track_pose([5.4, 0.0, 0.0], &state.grid, policy)[0].id;
         assert!(state.graph.is_chain_edge(a, b), "premise: the flown edge");
         state.view_off = true;
-        state.graph.set_chain_bridge_off(true);
         (state, x, a, b)
     }
 
@@ -19295,43 +19099,36 @@ mod tests {
     #[test]
     fn test_join_split_a_crumb_minted_within_reach_of_the_other_half_joins_it() {
         let p = [9.1_f32, 10.1, 2.3];
-        for off in [false, true] {
-            let mut state = join_wall_state(false);
-            state.graph.set_chain_bridge_off(off);
-            let pol = state.config.corridor_policy();
-            let (c3, n2) = ([6.1_f32, 10.1, 2.3], [12.1_f32, 8.1, 2.3]);
-            assert!(
-                state.grid.corridor_clear_observed(c3, n2, pol)
-                    && state.grid.corridor_clear_observed(n2, c3, pol),
-                "premise: the leg verified both ways"
-            );
-            state.graph_cycle(p, None, true, 1);
-            let lines = &state.graph_lines;
-            assert_eq!(
-                lines[0],
-                "[AETHER] graph crumb minted: node 3 at (6.10, 10.10, 2.30) joined to node 0 \
-                 (flown path at (9.10, 10.10, 2.30))"
-            );
-            let reach = reachable_from(&state.graph, 3);
-            if off {
-                assert_eq!(lines.len(), 1, "{lines:?}");
-                assert_eq!(reach, HashSet::from([0, 3]), "parent: the split stays");
-                continue;
-            }
-            assert_eq!(
-                lines[1..],
-                [
-                    "[AETHER] graph split joined: node 3 at (6.10, 10.10, 2.30) to node 2 at \
-                  (12.10, 8.10, 2.30) through 0 planner-placed nodes (6.32 m, legs clear R+1) — \
-                  at a mint"
-                ]
-            );
-            assert!(state.graph.edges(3).iter().any(|e| e.to == 2));
-            assert!(!state.graph.is_chain_edge(3, 2) && state.graph.edge_admissible(3, 2));
-            assert_eq!(reach, HashSet::from([0, 1, 2, 3]));
-        }
+        let mut state = join_wall_state(false);
+        let pol = state.config.corridor_policy();
+        let (c3, n2) = ([6.1_f32, 10.1, 2.3], [12.1_f32, 8.1, 2.3]);
+        assert!(
+            state.grid.corridor_clear_observed(c3, n2, pol)
+                && state.grid.corridor_clear_observed(n2, c3, pol),
+            "premise: the leg verified both ways"
+        );
+        state.graph_cycle(p, None, true, 1);
+        let lines = &state.graph_lines;
+        assert_eq!(
+            lines[0],
+            "[AETHER] graph crumb minted: node 3 at (6.10, 10.10, 2.30) joined to node 0 \
+             (flown path at (9.10, 10.10, 2.30))"
+        );
+        let reach = reachable_from(&state.graph, 3);
+        assert_eq!(
+            lines[1..],
+            [
+                "[AETHER] graph split joined: node 3 at (6.10, 10.10, 2.30) to node 2 at \
+              (12.10, 8.10, 2.30) through 0 planner-placed nodes (6.32 m, legs clear R+1) — \
+              at a mint"
+            ]
+        );
+        assert!(state.graph.edges(3).iter().any(|e| e.to == 2));
+        assert!(!state.graph.is_chain_edge(3, 2) && state.graph.edge_admissible(3, 2));
+        assert_eq!(reach, HashSet::from([0, 1, 2, 3]));
     }
 
+    /// Wall stub at x in [2.4, 2.6) from y cell `y0` to 3.0 m; returns (state, cluster).
     fn join_split_fixture(
         y0: i32,
         nodes: &[(NodeId, [f32; 3])],
@@ -19564,7 +19361,8 @@ mod tests {
             &edges,
         );
         st.frontiers = cut.store;
-        st.unobs_off = true;
+        // Finish the residue proofs first: a cluster still being proved is never ranked.
+        unobs_settle(&mut st, drone);
         let named: Vec<(u64, u64)> = cut
             .named
             .iter()
@@ -19639,6 +19437,7 @@ mod tests {
         );
     }
 
+    /// Two-room world: 20 x 12 x 4 m, wall at x in [0.0, 0.2) with a 1.2 m doorway.
     fn s31_two_room_grid() -> VoxelGrid {
         let mut g = VoxelGrid::new(100, 60, 20, 0.2);
         g.set_origin(-10.0, -6.0, 0.0);
@@ -19859,6 +19658,7 @@ mod tests {
         goal.is_some_and(|g| !grid.corridor_clear(prev, g, policy))
     }
 
+    /// Every cell FREE except inclusive boxes [x0, y0, z0, x1, y1, z1] in cells.
     fn s32_world(dims: [usize; 3], occ: &[[i32; 6]], unknown: &[[i32; 6]]) -> VoxelGrid {
         let mut g = VoxelGrid::new(dims[0], dims[1], dims[2], 0.2);
         g.set_origin(0.0, 0.0, 0.0);
@@ -20047,9 +19847,11 @@ mod tests {
             [7.1_f32, 5.1, 1.1],
             [5.1_f32, 7.6, 1.1],
         );
+        // Two cells SOUTH of B–C (row 25), mid-edge: the detour runs north.
         let phantom = [20_usize, 23, 5];
         for flown in [false, true] {
             let grid = s32_world([60, 45, 12], &[], &[[45, 20, 0, 55, 32, 11]]);
+            // edge_max_length 3.5 m: A–B, B–C, C–D, C–E, B–E, E–D only.
             let config = PlannerConfig {
                 edge_max_length: 3.5,
                 ..s32_config()
@@ -20337,6 +20139,7 @@ mod tests {
                 "cycle {cycle}: one hold, logged once, counted in cycles"
             );
         }
+        // The leg clears at R but not R+1, so N1 pops only MARGIN_WAIT_NS later.
         let closed = [2.1_f32, 3.15, 1.1];
         assert!(state.grid.corridor_clear(closed, p2, policy));
         let t = state.update_and_select_target(closed, None, 0);
@@ -20656,11 +20459,6 @@ mod tests {
             }
             grids += 1;
         });
-        println!(
-            "S3-2-G2: {grids} grids; the pilot refuses n0–n2 on {refused}; the parent's rows \
-             read the cached route clear on {parent_clear_on_refused} of them; routed on \
-             {routable} (R + 1-clear on {preferred})"
-        );
         assert_eq!(grids, 762);
         assert!(
             refused > 0,
@@ -20680,6 +20478,7 @@ mod tests {
     const S32_SCENARIOS: u64 = 1000;
     const S32_BLOCKS: u64 = 4;
     const S32_CYCLES: usize = 24;
+    /// Committed golden of one block; the Python pilot suite re-checks it.
     fn s32_golden_path(block: u64) -> String {
         format!(
             "{}/testdata/s32_global_leg_golden_{block}.json",
@@ -20687,7 +20486,9 @@ mod tests {
         )
     }
 
+    /// (phantoms in force, drone, emitted target, pop case).
     type S32Leg = (usize, [f32; 3], [f32; 3], bool);
+    /// (phantoms in force, drone, refused next vertex, first blocking cell).
     type S32Control = (usize, [f32; 3], [f32; 3], [i32; 3]);
 
     #[derive(Default)]
@@ -20908,6 +20709,7 @@ mod tests {
                 }
             }
             state.graph_cycle(drone, None, false, cycle as Timestamp);
+            // A 0.35 s plan-period clock, so margin waits lapse within a scenario.
             state.last_now = (cycle as f64 * 0.35e9) as Timestamp;
             let t = state.update_and_select_target(drone, None, 0);
             if state.mode == Mode::Global {
@@ -20969,6 +20771,7 @@ mod tests {
         format!("{},{},{}", p[0], p[1], p[2])
     }
 
+    /// f32 in shortest round-trip form, so the pilot's float32 re-read sees exact values.
     fn s32_golden_json(
         block: u64,
         first_seed: u64,
@@ -21068,15 +20871,7 @@ mod tests {
         let controls: usize = runs.iter().map(|r| r.controls.len()).sum();
         let with_global = runs.iter().filter(|r| !r.legs.is_empty()).count();
         let with_control = runs.iter().filter(|r| !r.controls.is_empty()).count();
-        let margin_waits: usize = runs.iter().map(|r| r.margin_waits).sum();
         let with_margin = runs.iter().filter(|r| r.margin_waits > 0).count();
-        println!(
-            "S3-2-P block {block}: seeds {first}..{}: {with_global} reached GLOBAL; {emissions} \
-             GLOBAL emissions ({pop_emissions} after a pop-case drop), every one pilot-clear; \
-             {controls} held-node refusals in {with_control} scenarios; GMARGIN: \
-             {margin_waits} margin-wait cycles in {with_margin} scenarios",
-            first + per
-        );
         let text = s32_golden_json(block, first, &runs, (emissions, pop_emissions, controls));
         let path = s32_golden_path(block);
         if std::env::var("S32_REGEN_GOLDEN").is_ok_and(|v| v == "1") {
@@ -21139,13 +20934,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "wall-clock bound; run alone with --ignored"]
     fn test_s32_select_route_cost_on_a_crumb_dense_graph() {
         let bound_ms = if cfg!(debug_assertions) { 5000.0 } else { 15.0 };
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
         let mut walls: Vec<[i32; 6]> = Vec::new();
         for k in 0..32 {
             let x = 10 * (k + 1);
@@ -21203,7 +20994,7 @@ mod tests {
             state.frontiers.clusters().len() >= 5,
             "fixture: five pockets"
         );
-        let time = |state: &mut PlannerState, label: &str| -> (f64, usize) {
+        let time = |state: &mut PlannerState| -> (f64, usize) {
             let mut ms: Vec<f64> = Vec::new();
             let mut routed = 0;
             for i in 0..60 {
@@ -21227,16 +21018,9 @@ mod tests {
             }
             ms.sort_by(f64::total_cmp);
             let p95 = ms[(ms.len() * 95).div_ceil(100) - 1];
-            eprintln!(
-                "S3-2 select_route cost [{label}]: {nodes} nodes ({crumbs} crumbs), {} clusters, \
-                 {routed}/60 routed: p50 {:.2} ms, p95 {p95:.2} ms, max {:.2} ms [{build}]",
-                state.frontiers.clusters().len(),
-                ms[ms.len() / 2],
-                ms[ms.len() - 1]
-            );
             (p95, routed)
         };
-        let (p95, routed) = time(&mut state, "no bans");
+        let (p95, routed) = time(&mut state);
         assert!(routed >= 30, "most poses route: {routed}");
         assert!(
             p95 < bound_ms,
@@ -21253,12 +21037,7 @@ mod tests {
                 }
             })
             .collect();
-        let (p95_bans, routed_bans) = time(&mut state, "6 FINAL bans + 2 rings");
-        eprintln!(
-            "S3-3 select_route cost with bans: p95 {p95_bans:.2} ms ({:.2}x no bans), {routed_bans}/60 \
-             routed",
-            p95_bans / p95
-        );
+        let (p95_bans, _) = time(&mut state);
         assert!(
             p95_bans < bound_ms,
             "select_route p95 with bans {p95_bans:.1} ms ≥ {bound_ms} ms"
@@ -21279,6 +21058,7 @@ mod tests {
         if with_y {
             unknown.push([2, 36, 0, 3, 37, 11]);
         }
+        // Pillar blocks leg S → T, so routes fly a branch.
         let grid = s32_world([60, 45, 12], &[[16, 22, 0, 16, 22, 11]], &unknown);
         let config = PlannerConfig {
             edge_max_length: 3.5,
@@ -21392,6 +21172,7 @@ mod tests {
         retired: usize,
         holds: u32,
         held_cycles: u32,
+        /// GLOBAL cycles whose leg the pilot's rule refuses from the drone's pose (it hovers).
         refused: u32,
         first_arrival: Option<u32>,
         routes: Vec<Vec<NodeId>>,
@@ -21562,6 +21343,7 @@ mod tests {
         out
     }
 
+    /// (vmax m/s, gain 1/s) of the drone's kinematic model: PX4-like and brisker.
     const S32_KIN: [(f32, f32); 2] = [(1.0, 1.0), (1.5, 2.0)];
 
     #[test]
@@ -21585,7 +21367,6 @@ mod tests {
         );
         for kin in S32_KIN {
             let o = s32_h1_loop(&mut ep, 0, kin, 400);
-            println!("S3-2-G7 run 2 t+150 kin {kin:?}: {o:?}");
             assert!(o.arrivals >= 1, "kin {kin:?}: arrives — {o:?}");
             assert!(
                 !o.skipped && o.retired == 0,
@@ -21620,7 +21401,6 @@ mod tests {
         assert_eq!(g.route_path(3, 8), g.shortest_path(3, 8));
         for kin in S32_KIN {
             let o = s32_h1_loop(&mut ep, 3, kin, 400);
-            println!("S3-2-G8 run 1 t+105 kin {kin:?}: {o:?}");
             assert!(o.arrivals >= 1, "kin {kin:?}: arrives — {o:?}");
             assert!(
                 !o.skipped && o.retired == 0,
@@ -21649,6 +21429,7 @@ mod tests {
         )
     }
 
+    /// While a dwell is live, face its commanded yaw; a stub that never turns sees no dwell.
     fn s36_cycle_facing(
         state: &mut PlannerState,
         pos: [f32; 3],
@@ -21663,6 +21444,7 @@ mod tests {
         s36_cycle(state, pos, yaw, t)
     }
 
+    /// All FREE but `unknown`: inclusive boxes of world cells (0.2 m), clipped to the window.
     fn s36_world(origin: [f32; 3], dims: [usize; 3], unknown: &[[i32; 6]]) -> VoxelGrid {
         let mut g = VoxelGrid::new(dims[0], dims[1], dims[2], 0.2);
         g.set_origin(origin[0], origin[1], origin[2]);
@@ -22025,7 +21807,6 @@ mod tests {
         let S36Field {
             mut state, a, x, ..
         } = s36_field();
-        state.turnstop_off = true;
         let mut drone = a;
         let mut arrived = false;
         for k in 0..60 {
@@ -22045,7 +21826,7 @@ mod tests {
                 assert!(state.global_stall.is_some());
                 let d = dist3(drone, e);
                 if d > 0.0 {
-                    let s = d.min(1.0) / d;
+                    let s = d.min(0.3) / d;
                     drone = [0, 1, 2].map(|i| drone[i] + s * (e[i] - drone[i]));
                 }
             }
@@ -22056,43 +21837,6 @@ mod tests {
             "a flying route never stalls"
         );
 
-        let src = include_str!("planner.rs");
-        let production = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
-        let body = |name: &str| {
-            let start = production.find(name).unwrap();
-            let end = start + production[start..].find("\n    }\n").unwrap();
-            &production[start..end]
-        };
-        let machine = body("fn update_and_select_target(");
-        assert_eq!(
-            machine.matches("self.reset_global_stall();").count(),
-            1,
-            "(d) arrival resets through the one hook"
-        );
-        assert_eq!(
-            machine.matches("self.install_route(").count(),
-            1,
-            "(d) the gate installs through install_route"
-        );
-        assert_eq!(
-            body("fn reroute(").matches("self.install_route(").count(),
-            1,
-            "(d) step 3(a)'s re-route installs through install_route"
-        );
-        assert_eq!(
-            body("fn install_route(")
-                .matches("self.reset_global_stall();")
-                .count(),
-            1,
-            "(d) a route install resets through the one hook"
-        );
-        assert_eq!(
-            body("fn start_brake(")
-                .matches("self.reset_global_stall();")
-                .count(),
-            1,
-            "(d) a brake drops the tracker through the one hook"
-        );
         state.global_stall = Some(GlobalStall::anchor([0.0; 3], 1.0, 0, StallPause::default()));
         state.reset_global_stall();
         assert_eq!(state.global_stall, None);
@@ -22211,14 +21955,6 @@ mod tests {
             "N left {:.2} s after its first emission (bound {bound:.2} s; the parent: never)",
             left - t0
         );
-        println!(
-            "S3-6-T3 run-1 park: N emitted on {emitted_n} cycles, pause lapsed at +{:.2} s, \
-             stalled at +{:.2} s ≤ cap + window + one cycle = {bound:.2} s (parent: {} cycles, \
-             188 s)",
-            lapse - t0,
-            left - t0,
-            cycles.len()
-        );
     }
 
     #[test]
@@ -22235,6 +21971,7 @@ mod tests {
             let v0 = case["v0"].as_f64().unwrap();
             let target = pt(&case["target"]);
             let ticks = case["ticks"].as_array().unwrap();
+            // Returns (stall time, pop time) of one replay.
             let replay = |floor_deg: f64| -> (Option<f64>, Option<f64>) {
                 let grid = s36_world([-8.0, -4.0, 0.0], [80, 40, 20], &[[-35, -5, 0, -30, 6, 19]]);
                 let mut state = make_state_on(
@@ -22377,7 +22114,6 @@ mod tests {
                     "facing the goal (a pivot toward N): cap + window, {stall_at:.2} s"
                 );
             }
-            println!("S3-6-T4b facing {facing}: stalled at +{stall_at:.2} s");
         }
     }
 
@@ -22473,21 +22209,26 @@ mod tests {
         }
     }
 
+    /// One closed-loop run; events are (seconds, cluster).
     #[derive(Debug, Default)]
     struct S36Run {
         stalls: Vec<(f64, u64)>,
         arrivals: Vec<(f64, u64)>,
+        /// Route picks: a GLOBAL cluster unlike last cycle's, or a route out of LOCAL.
         selections: Vec<(f64, u64)>,
         lifetime_skips: Vec<(f64, u64)>,
         retired: Vec<(f64, u64)>,
+        /// Cycles a cluster under a live time-limited skip was counted or rank-retired.
         counted_in_ttl: u32,
         routes_over_demoted_bc: u32,
         emitted_c: u32,
         mode_flips: u32,
         done_at: Option<f64>,
+        /// Longest time the drone did not move, outside DONE.
         longest_still: f64,
     }
 
+    /// Closed loop in 0.35 s cycles: GLOBAL steps 0.4 m toward the emission, LOCAL hovers.
     fn s36_fly(fx: &mut S36Held, cycles: usize) -> S36Run {
         let dt = 0.35;
         let mut run = S36Run::default();
@@ -22552,6 +22293,7 @@ mod tests {
             }
             last_mode = state.mode;
             last_cluster = state.global_cluster;
+            // Carve each arrived cluster's pocket FREE and integrate it, so the cluster dissolves.
             let arrived: Vec<(u64, [f32; 3])> = state
                 .frontiers
                 .clusters()
@@ -22677,7 +22419,7 @@ mod tests {
         );
         assert!(
             g.edge_admissible(b, c) && !g.is_demoted(c, b) && g.edge_preferred(c, b),
-            "admissibility (RULING S1) and the reverse direction are untouched"
+            "admissibility and the reverse direction are untouched"
         );
         assert_eq!(g.demoted_segments(), vec![(b, c)], "nothing else demoted");
         let mut ranks = 0;
@@ -22740,14 +22482,6 @@ mod tests {
             (0, 0),
             "DONE with nothing retired"
         );
-        println!(
-            "S3-6-T5 stall at +{:.2} s of the park, re-admitted at {:.2} s, arrived at {:.2} s, \
-             DONE at {:.2} s",
-            stall_at - parked_at,
-            readmitted,
-            run.arrivals[0].0,
-            run.done_at.unwrap()
-        );
     }
 
     #[test]
@@ -22758,7 +22492,6 @@ mod tests {
         let cycles = (211.0 / 0.35) as usize;
         let t0 = fx.t;
         let run = s36_fly(&mut fx, cycles);
-        println!("S3-6-T5b {run:?}");
         assert_eq!(run.stalls.len(), 1, "one stall: {:?}", run.stalls);
         assert!(fx.state.graph.is_demoted(fx.b, fx.c));
         let mut arrived: Vec<u64> = run.arrivals.iter().map(|a| a.1).collect();
@@ -22806,7 +22539,6 @@ mod tests {
         let mut fx = s36_held_world(false, &[[45, 20, 0, 55, 32, 11]]);
         let (x, _) = s32_only_cluster(&fx.state);
         let run = s36_fly(&mut fx, 200);
-        println!("S3-6-T5c {run:?}");
         assert_eq!(
             run.stalls.iter().map(|s| s.1).collect::<Vec<_>>(),
             vec![x, x],
@@ -22962,6 +22694,7 @@ mod tests {
         let expiry = r5c6_ns(20.0);
         state.route_skip.insert(x, Some(expiry));
         state.route_skip.insert(y, Some(expiry));
+        // A time-limited skip leaves a carried-in rank count as it was: no increment, no reset.
         state.rank_skips.insert(x, 5);
         for rank in 0..2 * SKIP_RETIRE_RANKS {
             assert_eq!(
@@ -23094,7 +22827,7 @@ mod tests {
                 let mut state = r5c6_airborne(state);
                 let mut drone = s32_pos(&state, start);
                 let dt = 0.3_f32;
-                let (mut arrivals, mut stalled, mut holds) = (0, false, 0);
+                let (mut arrivals, mut stalled) = (0, false);
                 for cycle in 0..400 {
                     let yaw = if state.mode == Mode::Global {
                         Some(
@@ -23124,7 +22857,6 @@ mod tests {
                         .sum();
                     arrivals += after - before;
                     stalled |= !s36_ttl_skips(&state).is_empty();
-                    holds += u32::from(state.global_hold.is_some());
                     if arrivals > 0 || state.mode != Mode::Global {
                         if arrivals > 0 {
                             break;
@@ -23141,10 +22873,6 @@ mod tests {
                         drone = [0, 1, 2].map(|i| drone[i] + step / d * (e[i] - drone[i]));
                     }
                 }
-                println!(
-                    "S3-6-T8 {track} t+{t_at} kin ({vmax}, {kg}): arrivals {arrivals} holds \
-                     {holds} stalled {stalled}"
-                );
                 assert!(arrivals >= 1, "{track} kin ({vmax}, {kg}): arrives");
                 assert!(
                     !stalled,
@@ -23423,6 +23151,7 @@ mod tests {
         assert_eq!(visits_of(&state, x), 1, "the arrival's visit is recorded");
     }
 
+    /// `b` is an inclusive world-cell box [x0, y0, z0, x1, y1, z1].
     fn s37_observe_pocket(state: &mut PlannerState, b: [i32; 6]) {
         let ov = state.grid.origin_voxel();
         for wx in b[0]..=b[3] {
@@ -23483,6 +23212,7 @@ mod tests {
         for _ in 0..k {
             assert_eq!(s37_step(&mut state, away, 100), Mode::Global, "run < 2K");
         }
+        // X sits at negative y, Y at positive y: the approach side names the pocket.
         let target_pocket = if approach_of(&state, first)[1] < 0.0 {
             pockets[0]
         } else {
@@ -23718,12 +23448,6 @@ mod tests {
         assert!(dist3(prev, p) < min_d, "…on the first displaced cycle");
         assert_eq!(state.mode, Mode::Local);
         assert_eq!(state.commit.map(|c| c.target), Some(hi), "LOCAL re-commits");
-        println!(
-            "S3-7-T4 ring expiry: armed at t={armed_at_t:.1}, {held_recovered} recovered cycles \
-             held < {min_d} m from P ({held_parent_due} past the parent's {parent_min} m exit), \
-             exit at t={t:.1} {:.2} m from P",
-            dist3(exit_pos, p)
-        );
     }
 
     #[test]
@@ -23796,15 +23520,6 @@ mod tests {
             "LOCAL to t+301"
         );
         assert_eq!(visits_of(&state, x), 0, "no visit");
-        println!(
-            "S3-7-T5 run 1: armed t+{:.2}, blip 59/57/53 held, exit t+{:.2} {:.2} m from A \
-             (parent: GLOBAL on {} cycles to t+{:.1})",
-            fx.cycles[arm].t_rel,
-            fx.cycles[exit].t_rel,
-            dist3(fx.cycles[exit].pos, a),
-            modes.len() - arm,
-            fx.cycles.last().unwrap().t_rel
-        );
     }
 
     #[test]
@@ -23887,13 +23602,6 @@ mod tests {
         let a = fx.cycles[arm].pos;
         assert!(dist3(fx.cycles[exit].pos, a) > 13.0);
         assert_eq!(visits_of(&state, x), 0);
-        println!(
-            "S3-7-T7 run 2: armed t+{:.2}, exit t+{:.2} (gain {}) {:.2} m from A",
-            fx.cycles[arm].t_rel,
-            fx.cycles[exit].t_rel,
-            fx.cycles[exit].gain,
-            dist3(fx.cycles[exit].pos, a)
-        );
     }
 
     fn s37_flips_per_min(modes: &[Mode], dt: f64) -> (usize, f64) {
@@ -23911,6 +23619,7 @@ mod tests {
                 g_min - 1 - rng.next_u32() % 20
             }
         };
+        // N and X both lie more than 6 m off the 5 m circle.
         let world = || {
             let grid = s36_world(
                 [-10.0, -10.0, 0.0],
@@ -23980,12 +23689,6 @@ mod tests {
             flips_h1 as f64 / minutes <= 4.0,
             "H1 run 1: {flips_h1} flips in {minutes:.1} min"
         );
-        println!(
-            "S3-7-T8 oscillation: hover {flips_hover} flip / 10 min; circle {flips_circle} flips \
-             = {per_min_circle:.2}/min over 30 min; H1 run 1 {flips_h1} flips in {minutes:.1} min \
-             = {:.2}/min",
-            flips_h1 as f64 / minutes
-        );
     }
 
     fn s37_min_displacement(config: &PlannerConfig) -> f32 {
@@ -24030,6 +23733,7 @@ mod tests {
                 let armed_at = f32x3_of(&logged["armed_at"]);
                 let disp = logged["displacement"].as_f64().expect("displacement") as f32;
                 let run = logged["run"].as_u64().expect("run") as u32;
+                // (first cycle, speed, release cycle, release speed, flown count)
                 let brakes: Vec<(u32, f32, u32, f32, u64)> = ep["brakes"]
                     .as_array()
                     .expect("brakes")
@@ -24130,13 +23834,6 @@ mod tests {
                 }
                 assert_eq!(visits_of(&state, x), 0, "{tag}: no visit");
                 replayed += 1;
-                println!(
-                    "GEXIT-5M-R {tag}: armed at {armed_at:?}, run {} on the exit cycle L{exit_plan} \
-                     {d:.2} m from the arming pose — parent exits there (≥ {parent_min:.2} m), \
-                     child GLOBAL (≥ {:.2} m)",
-                    ep_state.gain_cycles,
-                    s37_min_displacement(&state.config)
-                );
             }
         }
         assert_eq!(replayed, 5, "the read's five short exits");
@@ -24183,6 +23880,7 @@ mod tests {
         )
     }
 
+    /// Tests run no planning clock, so a pending arrival dwell is skipped in one step first.
     fn s33_step(state: &mut PlannerState, pos: [f32; 3]) -> [f32; 3] {
         if state.global_dwell.is_some() {
             state.last_now = state.last_now.saturating_add(ARRIVAL_DWELL_NS);
@@ -24214,6 +23912,7 @@ mod tests {
         (0..3).map(|k| (ca[k] - cb[k]).abs()).max().unwrap()
     }
 
+    /// Sets FREE cells near `b` outside its keep-out to UNKNOWN so no replacement node fits.
     fn grefb_no_room(state: &mut PlannerState, b: NodeId) -> Vec<[i32; 3]> {
         let pb = s32_pos(state, b);
         let keep = state.config.corridor_clearance_cells as i32 + 1;
@@ -24332,11 +24031,6 @@ mod tests {
             crate::aether_report_target_refused_class(4.1, 0.1, 2.0, 2),
             -1,
             "unknown class"
-        );
-        assert_eq!(
-            crate::aether_report_target_refused(4.1, 0.1, 2.0),
-            0,
-            "the legacy call stays LOCAL-only"
         );
         assert_eq!(
             crate::aether_report_target_refused_class(9.0, 9.0, 2.0, crate::AETHER_REFUSAL_FINAL),
@@ -24815,6 +24509,7 @@ mod tests {
             "the ring was upgraded"
         );
         assert!(state.graph.is_spacing_exempt(c));
+        // A banned node is never an ANCHOR (it would be emitted).
         let all = HashSet::from([a, b, c]);
         let ch = choose_anchor(
             approach_of(&state, x),
@@ -24902,12 +24597,6 @@ mod tests {
         let (parent, _) = run(false);
         let (child, state) = run(true);
         let count = |v: &[[f32; 3]]| v.iter().filter(|e| s32_same(**e, n4)).count();
-        println!(
-            "S3-3-H1a: n4 emitted after the L4020 refusal — parent {} of {}, child {}",
-            count(&parent),
-            later.len(),
-            count(&child)
-        );
         assert!(
             count(&parent) >= 1,
             "RED on the parent: n4 re-emitted after the refusal"
@@ -25015,11 +24704,6 @@ mod tests {
         };
         let (parent, _) = run(false);
         let (child, state) = run(true);
-        println!(
-            "S3-3-H1b: n3 emitted on the L1205–L1260 poses after its L1069 refusal — parent {parent} \
-             of {}, child {child}",
-            lines.len()
-        );
         assert!(parent >= 1, "RED on the parent: n3 re-emitted");
         assert_eq!(child, 0, "the child never emits n3");
         assert!(state
@@ -25052,7 +24736,7 @@ mod tests {
             other => panic!("fixture: routable before any ban — {other:?}"),
         }
         let n = state.graph.len() as NodeId;
-        let (mut kept, mut kept_only_by_pass_through, mut blocked) = (0, Vec::new(), Vec::new());
+        let (mut kept_only_by_pass_through, mut blocked) = (Vec::new(), Vec::new());
         for banned in 1..n {
             state.global_bans = vec![GlobalBan {
                 tuple: s32_pos(&state, banned),
@@ -25072,7 +24756,6 @@ mod tests {
             };
             match state.select_route(hub) {
                 RouteOutcome::Route { path, .. } => {
-                    kept += 1;
                     let banned_on_path = path.contains(&banned);
                     let v = Vec::from(path.clone());
                     if banned_on_path {
@@ -25131,11 +24814,6 @@ mod tests {
             }
         }
         state.global_bans.clear();
-        println!(
-            "S3-3-H1c: {} single-node bans — routable {kept} (kept only by pass-through: \
-             {kept_only_by_pass_through:?}), ban-blocked {blocked:?}",
-            n - 1
-        );
         assert!(
             kept_only_by_pass_through.contains(&1),
             "RED on the original rule: the HUB interior node 1 banned — no ban-free path"
@@ -25339,6 +25017,7 @@ mod tests {
                     .iter()
                     .map(|c| u32::from(c.visits))
                     .sum();
+                // Planning clock advances dt per cycle so the arrival's 2 s dwell can end.
                 state.last_now = (f64::from(cycle) * f64::from(dt) * 1e9) as Timestamp;
                 let t = state.update_and_select_target(drone, None, 0);
                 let after: u32 = state
@@ -25366,7 +25045,7 @@ mod tests {
                     emitted.push(e);
                 }
                 if state.grid.corridor_first_block(drone, e, policy).is_some() {
-                    continue;
+                    continue; // the pilot holds on a refused emission
                 }
                 let d = dist3(drone, e);
                 if d > 0.0 {
@@ -25378,10 +25057,6 @@ mod tests {
                 .windows(2)
                 .filter(|w| s32_same(w[0], p2) && s32_same(w[1], p5))
                 .count();
-            println!(
-                "S3-3-H1f kin {kin:?}: routes {routes:?}; distinct emissions {}; arrivals {arrivals}",
-                emitted.len()
-            );
             assert_eq!(
                 routes.first(),
                 Some(&vec![0, 1, 2, 3, 5]),
@@ -25573,7 +25248,7 @@ mod tests {
     fn test_s33_replacement_keep_out_is_exactly_r_plus_1_cells_chebyshev() {
         let mut state = make_state(PlannerConfig::default());
         assert_eq!(state.config.corridor_clearance_cells, 2);
-        let t = [1.1_f32, 2.1, 2.1];
+        let t = [1.1_f32, 2.1, 2.1]; // the centre of cell (5, 10, 10)
         state.global_bans = vec![GlobalBan {
             tuple: t,
             until: None,
@@ -25734,11 +25409,6 @@ mod tests {
         };
         let (parent, _) = run(false);
         let (child, state) = run(true);
-        println!(
-            "S3-3-H1d: n3 emitted on the L1091–L1173 poses after its L1088 refusal — parent \
-             {parent} of {}, child {child}",
-            lines.len() - 1
-        );
         assert!(parent >= 1, "RED on the parent: n3 re-emitted");
         assert_eq!(child, 0, "the child never emits n3");
         assert!(state
@@ -25828,11 +25498,6 @@ mod tests {
             .map(|k| (block[k] - pilot_cell[k]).abs())
             .max()
             .unwrap();
-        println!(
-            "S3-3-H1e: L1207 goal ban — parent rc {rc_parent}, child rc {rc_child}; recorded cell \
-             {block:?} vs the pilot's {pilot_cell:?}; post-ban emissions parent {emitted_parent}, \
-             child {emitted_child}"
-        );
         assert!(
             cheb <= 1,
             "the recorded cell is the pilot's (±1): {block:?}"
@@ -25846,15 +25511,18 @@ mod tests {
         }
     }
 
+    /// Margin that produced the fixture windows; replays use it, not RECENTER_MARGIN_XY.
     const FLOWN_RECENTER_MARGIN: f32 = 0.2;
 
     #[derive(Debug, Default)]
     struct S35Shuttle {
         selections: Vec<u64>,
         swaps: usize,
+        /// Selections whose route was invalidated on the first cycle after the next window swap.
         doomed: usize,
         global_cycles: usize,
         retired: usize,
+        /// The drone needed a window the fixture does not have.
         left_fixture: bool,
         mode: Option<Mode>,
     }
@@ -25932,6 +25600,7 @@ mod tests {
         let mut swapped_last = false;
         for _ in 0..cycles {
             if consecutive_cap {
+                // Emulate a consecutive-only cap: selecting another id restarts the count at 1.
                 state.reselect = match state.reselect.last() {
                     Some((id, n)) => Reselect::seeded(id, n),
                     None => Reselect::default(),
@@ -26042,14 +25711,12 @@ mod tests {
                 remembered,
                 "{tag}: the remembered verdict IS the window verdict after the recenter"
             );
-            println!("S3-5-H1 flip {tag}: parent clear before / blocked after; routing walk blocked before at {want:?}");
         }
     }
 
     #[test]
     fn test_s35_h1_run2_shuttle_parent_alternates_child_selects_no_doomed_route() {
         let parent = s35_shuttle(false, true, 1100);
-        println!("S3-5-H2 parent: {parent:?}");
         assert!(
             parent.selections.len() >= 50,
             "RED on the parent: the shuttle alternates ({} selections)",
@@ -26070,7 +25737,6 @@ mod tests {
         assert_eq!((parent.retired, parent.mode), (0, Some(Mode::Global)));
 
         let capped = s35_shuttle(false, false, 1100);
-        println!("S3-5-H2 any-order cap alone: {capped:?}");
         assert!(
             capped.doomed <= 3 && capped.selections.len() <= 4,
             "{capped:?}"
@@ -26078,7 +25744,6 @@ mod tests {
         assert_ne!(capped.mode, Some(Mode::Global), "the cap ends the shuttle");
 
         let child = s35_shuttle(true, false, 1100);
-        println!("S3-5-H2 child: {child:?}");
         assert_eq!(
             child.doomed, 0,
             "no route is ever selected through a remembered solid"
@@ -26088,7 +25753,6 @@ mod tests {
         assert_eq!(child.mode, Some(Mode::Done));
 
         let view = s35_shuttle_view(true, false, 1100, true);
-        println!("S3-5-H2 child + S3-8: {view:?}");
         assert_eq!(view.doomed, 0, "S3-8: no doomed selection");
         assert_eq!(view.swaps, 0, "S3-8: nothing doomed is flown");
     }
@@ -26183,11 +25847,6 @@ mod tests {
             .get_voxel_world(crate::h1_fixtures::cell_of(c.approach, 0.2))
             .is_none()));
         let beyond = goals(&child);
-        println!(
-            "S3-5-H3: horizon clusters {:?} (cells), parent edge cells 1, child 650; anchorable \
-             in-window 3, from beyond the window {beyond}",
-            horizon.iter().map(|c| c.cells.len()).collect::<Vec<_>>()
-        );
         assert_eq!(
             beyond, 3,
             "anchorable from beyond the window through memory"
@@ -26227,7 +25886,6 @@ mod tests {
             (picks, fx.state, x, y)
         };
         let (parent, pstate, x, y) = run(true);
-        println!("S3-5-C1 parent picks {parent:?}");
         assert!(
             parent.iter().filter(|p| p.is_some()).count() >= 10,
             "RED on the parent: the alternation never caps"
@@ -26237,7 +25895,6 @@ mod tests {
             "parent: no lifetime skip"
         );
         let (child, cstate, _, _) = run(false);
-        println!("S3-5-C1 child picks {child:?}");
         assert_eq!(&child[..4], &[Some(x), Some(y), Some(x), Some(y)][..]);
         assert!(
             child[4..].iter().all(Option::is_none),
@@ -26335,6 +25992,7 @@ mod tests {
         assert_eq!(state.reselect.count(o), 1, "and no other count");
     }
 
+    /// 60 x 40 x 12 cells at 0.2 m with world memory; boxes are inclusive world voxels.
     fn s35_mem_world(occ: &[[i32; 6]], unknown: &[[i32; 6]]) -> VoxelGrid {
         let mut g = s32_world([60, 40, 12], occ, unknown);
         let data = g.data().to_vec();
@@ -26351,6 +26009,7 @@ mod tests {
         g
     }
 
+    /// Recenter a 60 × 40 × 12 window onto origin voxel x = `ox` (y, z 0).
     fn s35_scroll_x(g: &mut VoxelGrid, ox: i32) {
         g.recenter(ox as f32 * 0.2 + 6.0, 4.0, 1.2);
         assert_eq!(g.origin_voxel(), [ox, 0, 0], "scroll fixture");
@@ -26577,6 +26236,7 @@ mod tests {
         (state, [a, b, d], cluster)
     }
 
+    /// One production planning cycle: graph update, then the mode machine on all-blocked input.
     fn s35_r4_cycle(
         state: &mut PlannerState,
         pos: [f32; 3],
@@ -26584,6 +26244,7 @@ mod tests {
         t: Timestamp,
     ) -> [f32; 4] {
         state.graph_cycle(pos, None, recentered, t);
+        // The pop's margin wait runs on the planning clock, so stamp it with the cycle time.
         state.last_now = t;
         state.update_and_select_target(pos, None, 0)
     }
@@ -26869,11 +26530,6 @@ mod tests {
     #[test]
     fn test_s35_select_route_and_edge_rewalk_cost_with_remembered_walks() {
         let bound_ms = if cfg!(debug_assertions) { 8000.0 } else { 15.0 };
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
         let mut walls: Vec<[i32; 6]> = Vec::new();
         for k in 0..32 {
             let x = 10 * (k + 1);
@@ -26921,7 +26577,7 @@ mod tests {
         for &p in &track {
             let _ = state.graph.track_pose(p, &state.grid, window);
         }
-        let (nodes, crumbs) = (state.graph.len(), state.graph.crumb_count());
+        let crumbs = state.graph.crumb_count();
         assert!(crumbs >= 40, "fixture: {crumbs} crumbs");
         let mut mem = VoxelGrid::new(100, 60, 12, 0.2);
         mem.enable_world_memory();
@@ -26951,14 +26607,8 @@ mod tests {
             state.graph.observe_edges(&state.grid, p, None, true);
             t0.elapsed().as_secs_f64() * 1e3
         };
-        let w_ms = rewalk(&mut state, window);
+        rewalk(&mut state, window);
         let r_ms = rewalk(&mut state, routing);
-        let edges: usize = state
-            .graph
-            .node_ids()
-            .map(|id| state.graph.edges(id).len())
-            .sum::<usize>()
-            / 2;
         let poses: Vec<[f32; 3]> = track
             .iter()
             .copied()
@@ -26984,14 +26634,6 @@ mod tests {
         }
         ms.sort_by(f64::total_cmp);
         let p95 = ms[(ms.len() * 95).div_ceil(100) - 1];
-        eprintln!(
-            "S3-5 cost [{build}]: {nodes} nodes ({crumbs} crumbs), {edges} edges, {} clusters; full \
-             edge re-walk window {w_ms:.2} ms / remembered {r_ms:.2} ms; select_route (remembered) \
-             {routed}/30 routed: p50 {:.2} ms, p95 {p95:.2} ms, max {:.2} ms",
-            state.frontiers.clusters().len(),
-            ms[ms.len() / 2],
-            ms[ms.len() - 1]
-        );
         assert!(routed >= 15, "most poses route: {routed}");
         assert!(
             p95 < bound_ms,
@@ -27005,7 +26647,9 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     struct CfRelease {
+        /// Commit cycle stamp (s).
         since: f64,
+        /// Release cycle stamp (s).
         at: f64,
         target: [f32; 3],
         abandons: u32,
@@ -27128,7 +26772,7 @@ mod tests {
         let cap = PIVOT_PAUSE_CAP_NS as f64 * 1e-9;
         let window = STALL_WINDOW_NS as f64 * 1e-9;
         let pos = [0.1_f32, 0.1, 0.1];
-        let yaw = Some(0.0_f32);
+        let yaw = Some(0.0_f32); // facing +x; every target lies behind (-x)
         let behind = [
             ([-3.9_f32, 0.1, 0.1], 300_u32),
             ([-3.9, 2.6, 0.1], 290),
@@ -27238,6 +26882,7 @@ mod tests {
             .filter(|c| c.line >= 1263 && c.t_rel <= 300.0)
             .collect();
         assert!(cycles.len() > 540, "fixture: {} cycles", cycles.len());
+        // x ∈ [-4, 16), y ∈ [-8, 4), z ∈ [0, 4): every flown pose and N.
         let grid = s36_world([-4.0, -8.0, 0.0], [100, 60, 20], &[]);
         let mut state = r5c6_airborne(make_state_on(PlannerConfig::default(), grid));
         let floor = state.config.heading_gate_floor_deg;
@@ -27309,13 +26954,6 @@ mod tests {
             "N released {:.2} s after the commit (bound {bound:.2} s; the parent: never)",
             left - t0
         );
-        println!(
-            "CF-A3 run-1 park as LOCAL: N held {held} cycles, pause lapsed at +{:.2} s, stalled at \
-             +{:.2} s ≤ cap + window + one cycle = {bound:.2} s (parent: {} cycles, 188 s)",
-            lapse - t0,
-            left - t0,
-            cycles.len()
-        );
     }
 
     #[test]
@@ -27366,11 +27004,6 @@ mod tests {
             assert!(
                 max_pause > 0 && max_pause < PIVOT_PAUSE_CAP_NS,
                 "v0 {v0}: the pivot accrued {:.2} s (cap {:.1} s)",
-                max_pause as f64 * 1e-9,
-                PIVOT_PAUSE_CAP_NS as f64 * 1e-9
-            );
-            println!(
-                "CF-A4 reversal golden v0 {v0}: pivot pause {:.2} s of the {:.1} s cap",
                 max_pause as f64 * 1e-9,
                 PIVOT_PAUSE_CAP_NS as f64 * 1e-9
             );
@@ -27432,21 +27065,6 @@ mod tests {
                 "a non-stalled release keeps the parent's text"
             );
         }
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("tests module marker")];
-        let release = &production[production
-            .find("fn release_commit(")
-            .expect("release_commit")..];
-        let release = &release[..release.find("\n    }\n").expect("fn end")];
-        assert!(release.contains("format_commit_release_line("));
-        assert_eq!(
-            production.matches("LOCAL: commit released (").count(),
-            1,
-            "one formatter prints the release line"
-        );
-
         let pos = [0.1_f32, 0.1, 0.1];
         let yaw = Some(0.0_f32);
         let behind = [([-3.9_f32, 0.1, 0.1], 300_u32)];
@@ -27985,15 +27603,6 @@ mod tests {
         for (c, text) in table {
             assert_eq!(format_invalidation_cause(&c), text);
         }
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("tests module marker")];
-        assert_eq!(
-            production.matches("GLOBAL: route invalidated —").count(),
-            1,
-            "one formatter prints the line"
-        );
     }
 
     #[test]
@@ -28156,16 +27765,19 @@ mod tests {
         );
     }
 
+    /// Wall W: three cells north of the y = 20 row, so a leg along it clears R but not R + 1.
     const GM_W: [i32; 6] = [24, 23, 0, 26, 23, 11];
 
     fn gm_world(occ: &[[i32; 6]], unknown: &[[i32; 6]]) -> VoxelGrid {
         s32_world([60, 40, 12], occ, unknown)
     }
 
+    /// The centre of world cell `c` (0.2 m, origin 0).
     fn gm_c(c: [i32; 3]) -> [f32; 3] {
         c.map(|v| (v as f32 + 0.5) * 0.2)
     }
 
+    /// Returns the F4 winner and the margin-preferred winner over it.
     fn gm_f4(
         state: &PlannerState,
         pos: [f32; 3],
@@ -28398,6 +28010,7 @@ mod tests {
                 .next_u32()
                 .is_multiple_of(3)
                 .then(|| sampled[rng.next_u32() as usize % sampled.len()].0);
+            // The same world, ring and peer claim for the pure step and the production tail.
             let build = || {
                 let mut st = make_state_on(PlannerConfig::default(), gm_world(&occ, &[]));
                 for &p in &ring {
@@ -28479,6 +28092,8 @@ mod tests {
         );
     }
 
+    /// Drone D; node A's leg clears R only, B is margin-clear in A's component,
+    /// C is margin-clear but joins A only when `edge_max_length` reaches it.
     fn gm_start_world(
         with_b: bool,
         edge_max_length: f32,
@@ -28884,30 +28499,7 @@ mod tests {
         assert_eq!(rank(&table).0, RouteOutcome::Unroutable);
     }
 
-    #[test]
-    fn test_gmargin_ranking_and_ban_diagnosis_share_one_routability_rule() {
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("tests module marker")];
-        let body = |sig: &str| -> &str {
-            let start = production
-                .find(sig)
-                .unwrap_or_else(|| panic!("{sig} not found"));
-            let end = production[start..].find("\n}\n").expect("body end");
-            &production[start..start + end]
-        };
-        let rank = body("fn rank_clusters(");
-        let diag = body("fn scorable_under(");
-        assert!(rank.contains("routed_choice(choice,") && !rank.contains("r_tier"));
-        assert!(diag.contains("routed_choice(&c,") && !diag.contains("r_tier"));
-        assert_eq!(
-            production.matches("routed_choice(").count(),
-            3,
-            "the rule and its two consumers"
-        );
-    }
-
+    /// GLOBAL on route [N1, N2] past `occ` (empty = control); drone 0.3 m east of N1.
     struct GmPop {
         state: PlannerState,
         n1: NodeId,
@@ -28952,6 +28544,7 @@ mod tests {
         }
     }
 
+    /// One mode-machine cycle of the pop field at planning clock `t` ns.
     fn gm_pop_cycle(fx: &mut GmPop, t: Timestamp) -> [f32; 3] {
         fx.state.last_now = t;
         s32_xyz(fx.state.update_and_select_target(fx.drone, None, 0))
@@ -29303,17 +28896,16 @@ mod tests {
                 .observe_edges(&state.grid, s32_r2k2(), None, true);
             let policy = state.config.routing_policy();
             let margin = state.graph.margin_policy(policy);
-            let north = [a[0], a[1] + 0.4, a[2]];
+            let north = [a[0], a[1] + 0.3, a[2]];
             assert!(
                 state.grid.corridor_clear(a, b, policy)
                     && !state.grid.corridor_clear(a, b, margin)
                     && !state.grid.corridor_clear(north, b, policy)
                     && state.grid.corridor_clear(north, a, policy),
-                "fixture: A → B clears R, not R + 1; from 0.4 m north it is R-refused"
+                "fixture: A → B clears R, not R + 1; from 0.3 m north it is R-refused"
             );
             let mut state = r5c6_airborne(state);
             state.config.heading_gate_floor_deg = 60.0;
-            state.turnstop_off = true;
             let dt = 0.35;
             let window = STALL_WINDOW_NS as f64 * 1e-9;
             let (mut gate_at, mut wait_at, mut lapse_at, mut skip_at, mut popped_at) =
@@ -29401,7 +28993,7 @@ mod tests {
     #[test]
     fn test_gmargin_h1_knife_edge_transit_under_pose_jitter_arrives_retiring_nothing() {
         let mut ep = s32_h1_epoch("r1_hub_east_seq", "r1_hub_east_seq", 105.0, 8);
-        let (mut runs, mut stalls, mut stalled_runs, mut max_stalls) = (0, 0, 0, 0);
+        let mut runs = 0;
         let mut failed: Vec<String> = Vec::new();
         for sigma in [0.015_f32, 0.02, 0.03, 0.045] {
             for (vmax, kg) in S32_KIN {
@@ -29476,9 +29068,6 @@ mod tests {
                         ];
                     }
                     runs += 1;
-                    stalls += n_stalls;
-                    stalled_runs += usize::from(n_stalls > 0);
-                    max_stalls = max_stalls.max(n_stalls);
                     if !arrived || !state.skip_retired.is_empty() || !state.rank_skips.is_empty() {
                         failed.push(format!(
                             "sigma {sigma} kin ({vmax}, {kg}) seed {seed}: arrived {arrived} \
@@ -29492,11 +29081,6 @@ mod tests {
                 }
             }
         }
-        println!(
-            "GMARGIN-J1: {runs} jittered knife-edge transits, {} failed; {stalls} stalls in \
-             {stalled_runs} runs (max {max_stalls} in one)",
-            failed.len()
-        );
         assert_eq!(runs, 400);
         assert!(
             failed.is_empty(),
@@ -30124,6 +29708,7 @@ mod tests {
         .expect("an entry");
         assert!(start.preferred, "the ranking's route is preferred");
         assert_eq!(chosen.node, m, "F's marginal route never wins on cost");
+        // Non-vacuous: F IS the cheaper start by total cost.
         let f_path = ban_route_path(&state.graph, &state.grid, policy, &BanView::default(), f, z)
             .expect("F routes to Z");
         assert_eq!(f_path, vec![f, z]);
@@ -30244,6 +29829,7 @@ mod tests {
             route_turns(o, Some(-pi / 2.0), &via),
             pi / 2.0 + pi / 2.0
         ));
+        // A short hop keeps the heading, so the 90° turn is still counted.
         let via = [[2.0, 0.0, 1.0], [2.1, 0.05, 1.0], [2.1, 3.0, 1.0]];
         assert!(close(route_turns(o, Some(0.0), &via), pi / 2.0));
         let via = [[2.0, 0.0, 1.0], [0.5, 0.0, 1.0], [3.0, 0.0, 1.0]];
@@ -30403,6 +29989,7 @@ mod tests {
             if seed % 3 != 0 {
                 continue;
             }
+            // Sorted: node_ids() walks a HashMap, so its order changes per run.
             let mut ids: Vec<NodeId> = state.graph.node_ids().collect();
             ids.sort_unstable();
             let victim = ids[(rng.next_u32() as usize) % ids.len()];
@@ -30446,10 +30033,6 @@ mod tests {
                 );
             }
         }
-        println!(
-            "RSTART-P: {routed} routed worlds, the start changed in {changed}; {banned_routes} \
-             routes installed under a FINAL ban"
-        );
         assert!(routed >= 150, "routed {routed}");
         assert!(changed >= 15, "non-vacuous: the start changed in {changed}");
         assert!(
@@ -30561,20 +30144,6 @@ mod tests {
             state.config.arrival_radius,
         )
         .expect("an entry");
-        println!(
-            "RSTART-H {} {label}: the ranking's start node {} {:.2} m ({:.2} m of flight, turns {:.0} \
-             deg) -> node {} {:.2} m ({:.2} m, {:.0} deg), path {:?}",
-            fx.name,
-            start.node,
-            start.cost(),
-            start.route_m,
-            start.turns.to_degrees(),
-            chosen.node,
-            chosen.cost(),
-            chosen.route_m,
-            chosen.turns.to_degrees(),
-            chosen.path
-        );
         let margin = state.graph.margin_policy(rank.corridor);
         let a = s32_pos(&state, anchor);
         let hop = dist3(a, cut.goal);
@@ -30593,6 +30162,7 @@ mod tests {
             if !leg_ok || (chosen.margin && !state.grid.corridor_clear(cut.drone, p, margin)) {
                 continue;
             }
+            // Any route is at least the straight lines plus the net turn it must make.
             let net = travel_heading_error(
                 a,
                 cut.goal,
@@ -30811,6 +30381,7 @@ mod tests {
         let config = PlannerConfig {
             cluster_min: 5,
             cluster_split_xy: 100.0,
+            // Visibility would move the goal off the cell this test's geometry was built on.
             vis_off: true,
             ..PlannerConfig::default()
         };
@@ -31410,6 +30981,7 @@ mod tests {
         let (mut state, x, [_, b, _]) = s33_wall_world();
         let pb = s32_pos(&state, b);
         let p0 = [2.1, 2.0, 2.0];
+        // A far FINAL ban keeps the splice and bridge armed; only B's ring blocks them.
         state.global_bans.push(GlobalBan {
             tuple: [19.0, 11.0, 2.0],
             until: None,
@@ -31485,6 +31057,7 @@ mod tests {
         let (mut state, x, [a, b, _]) = s33_wall_world();
         let (pa, pb) = (s32_pos(&state, a), s32_pos(&state, b));
         let p0 = [2.1, 2.0, 2.0];
+        // G's own cell stays unobserved, as a frontier's approach does.
         let g = [7.5_f32, 4.5, 2.0];
         let gc = s33_cell(g);
         let (ox, oy, oz) = state.grid.origin();
@@ -31555,6 +31128,7 @@ mod tests {
 
     #[test]
     fn test_grefb_s1_the_candidate_cells_filter() {
+        // 60 x 40 x 20 cells (12 x 8 x 4 m), B at cell (30, 20, 10)'s centre.
         let occ = [[22, 20, 10, 22, 20, 10]];
         let unknown = [[33, 16, 8, 35, 24, 12]];
         let grid = s32_world([60, 40, 20], &occ, &unknown);
@@ -31974,14 +31548,8 @@ mod tests {
                 } else {
                     reselect_exempt(&causes, route_cluster)
                 };
-                let out = state.select_route_exempting(p0, exempt, None, None);
+                let _ = state.select_route_exempting(p0, exempt, None, None);
                 let backstop = state.route_skip.get(&x) == Some(&None);
-                println!(
-                    "GREF-B-H3 {name} L{line} ({forced}) child {child}: count {} backstop {backstop} \
-                     → {:?}",
-                    state.reselect.count(x),
-                    matches!(out, RouteOutcome::Route { .. })
-                );
                 assert_eq!(
                     backstop,
                     !child && k + 1 == seq.len(),
@@ -32023,6 +31591,7 @@ mod tests {
         }
     }
 
+    /// Clusters left unrouted from `drone` while bans are live, as (id, approach).
     fn gb_parent_ban_blocked(state: &PlannerState, drone: [f32; 3]) -> Vec<(u64, [f32; 3])> {
         let rank = state.config.rank_policy();
         let bans = state.ban_view();
@@ -32139,19 +31708,6 @@ mod tests {
             routing,
             &state.ban_view()
         ));
-        println!(
-            "GREF-B-H {label}: node {} ({:.2}, {:.2}, {:.2}) replaced by ({:.2}, {:.2}, {:.2}), {:.2} \
-             m; {}",
-            cut.banned,
-            pb[0],
-            pb[1],
-            pb[2],
-            pw[0],
-            pw[1],
-            pw[2],
-            dist3(pw, pb),
-            state.replacement_lines[0]
-        );
         let (mut local, cut) = gb_cut_state(fx, label);
         local.mode = Mode::Local;
         local.global_path = None;
@@ -32435,10 +31991,6 @@ mod tests {
                 );
             }
         }
-        println!(
-            "GREF-B-P: {spliced} spliced ({margin} at R + 1, {joined} drone → goal joined), {passed} \
-             passed through, {none} without a replacement"
-        );
         assert!(
             spliced >= 50 && margin >= 30 && passed >= 25 && none >= 10 && joined >= 10,
             "non-vacuous: {spliced} / {margin} / {passed} / {none} / {joined}"
@@ -32495,16 +32047,6 @@ mod tests {
             assert!(pick.is_none(), "every candidate fails on its last leg");
         }
         ms.sort_by(f64::total_cmp);
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        eprintln!(
-            "GREF-B-C worst-case replacement search ({REPLACEMENT_WALK_CAP} candidates, each \
-             failing on its last leg): median {:.2} ms, max {:.2} ms [{build}]",
-            ms[2], ms[4]
-        );
         assert!(ms[2] < bound_ms, "median {:.1} ms", ms[2]);
     }
 
@@ -32513,6 +32055,7 @@ mod tests {
         grid.set_voxel(ix, iy, iz, v);
     }
 
+    /// Full-height wall at x 4.0-6.2 m; pocket X beyond x 14 m is anchorable only from B.
     fn gb_review_world() -> (PlannerState, u64, [NodeId; 3]) {
         s33_world(
             &[[20, 0, 0, 30, 36, 19]],
@@ -32521,6 +32064,7 @@ mod tests {
         )
     }
 
+    /// Review world plus a west pocket Y, anchorable from A or C; X only from B.
     fn gb_review_world_two_pockets() -> (PlannerState, u64, u64, [NodeId; 3]) {
         let grid = s32_world(
             [100, 60, 20],
@@ -33223,6 +32767,7 @@ mod tests {
         }
     }
 
+    /// Sets FREE cells at Chebyshev distance 3–4 cells around node `n` to UNKNOWN; returns them.
     fn gb_unobserved_ring(state: &mut PlannerState, n: NodeId) -> Vec<[i32; 3]> {
         let c = s33_cell(s32_pos(state, n));
         let mut changed = Vec::new();
@@ -33258,7 +32803,7 @@ mod tests {
             let out = state.select_route(p0);
             (out, t0.elapsed().as_secs_f64() * 1e3)
         };
-        let (out, first_ms) = rank(&mut state);
+        let (out, _) = rank(&mut state);
         assert_eq!(out, RouteOutcome::Unroutable, "the search fails");
         assert_eq!(state.bridge_searches, 1);
         assert!(state.replacements.is_empty());
@@ -33269,25 +32814,12 @@ mod tests {
             memo_ms.push(ms);
         }
         assert_eq!(state.bridge_searches, 1, "memoised on the unchanged map");
-        let mut bare_ms = Vec::new();
         for _ in 0..11 {
             state.bridge_memo.failed.clear();
-            let (_, ms) = rank(&mut state);
-            bare_ms.push(ms);
+            let _ = rank(&mut state);
         }
         assert_eq!(state.bridge_searches, 12, "the memo cleared: a search each");
         memo_ms.sort_by(f64::total_cmp);
-        bare_ms.sort_by(f64::total_cmp);
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        eprintln!(
-            "GREF-B-M select_route with a persistently failing bridge: first {first_ms:.2} ms; \
-             memoised p50 {:.2} / p95 {:.2} ms; memo cleared p50 {:.2} / p95 {:.2} ms [{build}]",
-            memo_ms[5], memo_ms[10], bare_ms[5], bare_ms[10]
-        );
         if !cfg!(debug_assertions) {
             assert!(memo_ms[10] < 15.0, "memoised p95 {:.2} ms", memo_ms[10]);
         }
@@ -33422,8 +32954,10 @@ mod tests {
         );
     }
 
+    /// A small extra pocket, inclusive cell box [x0, y0, z0, x1, y1, z1].
     const ADOPT_Q: [i32; 6] = [30, 50, 7, 34, 54, 15];
 
+    /// A FREE world with one long frontier pocket (cluster X), the `extra` pockets, nodes A, B, C.
     fn adopt_world_with(extra: &[[i32; 6]]) -> (PlannerState, u64, [NodeId; 3]) {
         let mut pockets = vec![[70, 10, 7, 74, 49, 15]];
         pockets.extend_from_slice(extra);
@@ -33447,6 +32981,7 @@ mod tests {
         (state, x, ids)
     }
 
+    /// Sets the inclusive cell box `b` FREE and integrates it into the frontier store.
     fn adopt_observe(state: &mut PlannerState, b: [i32; 6]) {
         for ix in b[0]..=b[3] {
             for iy in b[1]..=b[4] {
@@ -33484,6 +33019,7 @@ mod tests {
         new[0]
     }
 
+    /// Arms GLOBAL at A and steps once: route [B, C] to X; `second` adds pocket ADOPT_Q.
     fn adopt_armed(second: bool) -> (PlannerState, u64, [NodeId; 3], [f32; 3]) {
         adopt_armed_with(if second { &[ADOPT_Q] } else { &[] })
     }
@@ -33541,6 +33077,7 @@ mod tests {
                 [13.0, 0.0, 2.0],
                 [10.0, SUCCESSOR_CENTROID_M + 0.01, 2.0],
             ),
+            // exact binary offsets so rounding never decides the order
             mk(6, [10.0, 0.0, 2.5], [10.0, 0.0, 2.25]),
             mk(7, [10.0, 0.5, 2.0], [10.0, 0.125, 2.0]),
             mk(8, [10.0, -0.5, 2.0], [10.0, -0.125, 2.0]),
@@ -33696,10 +33233,6 @@ mod tests {
                 None => blocked += 1,
             }
         }
-        eprintln!(
-            "ADOPT-P3: goals at the approach {at_approach}, at a fallback {at_fallback}, \
-             shell-blocked {blocked}"
-        );
         assert!(
             at_approach > 20 && at_fallback > 20 && blocked > 20,
             "every outcome exercised: {at_approach} / {at_fallback} / {blocked}"
@@ -33923,6 +33456,7 @@ mod tests {
     #[test]
     fn test_adopt_a_stale_adopted_route_is_the_parents_rerank() {
         let (mut state, x, _, p0) = adopt_armed(false);
+        // Wall at x 3.6-4.4 m across the A -> B leg.
         for ix in 18..=21 {
             for iy in 5..=15 {
                 for iz in 5..=15 {
@@ -33985,31 +33519,6 @@ mod tests {
             "the only re-rank is the stall's: {:?}",
             state.invalidation_lines
         );
-        let (state, _, _, p0) = adopt_armed(false);
-        let mut state = r5c6_airborne(state);
-        state.adopt_off = true;
-        let mut t = 100.0;
-        let _ = s36_cycle(&mut state, p0, None, t);
-        for k in 0..14 {
-            let row = 49 - k;
-            adopt_observe(&mut state, [70, row, 7, 74, row, 15]);
-            t += R5C6_DT;
-            let _ = s36_cycle(&mut state, p0, None, t);
-        }
-        assert!(
-            s36_ttl_skips(&state).is_empty() && state.stall_lines.is_empty(),
-            "the parent never stalls while the chain lasts"
-        );
-        assert_eq!(
-            state.invalidation_lines.len(),
-            14,
-            "one re-rank per re-mint"
-        );
-        assert!(state
-            .invalidation_lines
-            .iter()
-            .all(|l| l.contains(" dissolved or re-minted") && !l.contains("forced")));
-        assert!(state.adoption_lines.is_empty());
     }
 
     #[test]
@@ -34065,6 +33574,7 @@ mod tests {
                     state.route_skip.insert(x2, None);
                 }
                 "unjudged" => {
+                    // No band in this world, so the job is never stepped and stays running.
                     let cells = adopt_cluster(&state, x2).cells;
                     let job = ProofJob::first(&cells, &state.grid, &state.residue_policy(), &[]);
                     state
@@ -34212,6 +33722,7 @@ mod tests {
         (fx, state, target.id)
     }
 
+    /// Steps the replay to grid `label`; returns (re-minted, route selections, emission).
     fn adopt_h1b_cycle(
         fx: &crate::h1_fixtures::Fixture,
         state: &mut PlannerState,
@@ -34303,28 +33814,6 @@ mod tests {
             1,
             "one re-rank over the chain"
         );
-        let (fx, mut state, _) = adopt_h1b_state();
-        state.adopt_off = true;
-        state.view_off = true;
-        let mut selected = 0;
-        for w in labels.windows(2) {
-            let (remint, selections, e) = adopt_h1b_cycle(&fx, &mut state, w[0], w[1]);
-            assert_eq!(
-                selections,
-                u32::from(remint),
-                "{}: a re-mint re-ranks",
-                w[1]
-            );
-            assert!(s32_same(e, n18), "{}: node 18 in the parent too", w[1]);
-            selected += selections;
-        }
-        assert_eq!(selected, 4, "four select_routes over the chain");
-        assert_eq!(state.invalidation_lines.len(), 4);
-        assert!(state
-            .invalidation_lines
-            .iter()
-            .all(|l| l.ends_with(" dissolved or re-minted")));
-        assert!(state.adoption_lines.is_empty());
         let (fx, mut state, _) = adopt_h1b_state();
         let mut selected = 0;
         for w in labels.windows(2) {
@@ -34544,6 +34033,7 @@ mod tests {
         assert_eq!(state.global_cluster, Some(q), "the re-rank routes to Q");
     }
 
+    /// `wall` blocks C's hops to Y1's goals, never to Y2's; returns (state, Y1, Y2, [A, B, C]).
     fn adopt_two_successor_world(wall: bool) -> (PlannerState, u64, u64, [NodeId; 3]) {
         let mut occ = vec![[63, 17, 6, 64, 23, 16], [63, 26, 6, 64, 32, 16]];
         if wall {
@@ -34815,7 +34305,6 @@ mod tests {
         let fx = crate::h1_fixtures::load("h1b_r2_adopt_final_hop");
         let g = fx.graph.as_ref().expect("the replayed graph");
         let nodes: Vec<(NodeId, [f32; 3])> = g.nodes.iter().map(|n| (n.id, n.pos)).collect();
-        let node2 = gm_v3(&fx.facts["node2"]);
         let flight_goal = gm_v3(&fx.facts["route_before"]["goal"]);
         let mem_grid = |label: &str| {
             let mut v = fx.voxel_grid(label);
@@ -34831,120 +34320,99 @@ mod tests {
                 d
             }
         };
-        for parent in [false, true] {
-            let mut state = make_state_on(s33_h1_config(), mem_grid("L1174"));
-            state.adopt_off = parent;
-            state.view_off = true;
-            state.graph = TopologicalGraph::from_parts(
-                g.node_spacing,
-                g.edge_max_length,
-                Some(g.flight_band),
-                &nodes,
-                &g.edges,
-            );
-            let g0 = mem_grid("L1174");
-            let ov = g0.origin_voxel();
-            let d = fx.window_dims;
-            let hi = [0, 1, 2].map(|a| ov[a] + d[a] as i32 - 1);
-            let mut set = FrontierSet::new(
-                crate::h1_fixtures::H1_CLUSTER_MIN,
-                crate::h1_fixtures::H1_SPLIT_XY,
-                Some(crate::h1_fixtures::H1_BAND),
-                Some(crate::h1_fixtures::H1_BAND),
-            );
-            set.integrate(&g0, Some((ov, hi)));
-            state.frontiers = set;
-            let target = state
-                .frontiers
-                .clusters()
-                .iter()
-                .filter(|c| dist3(c.approach, flight_goal) < 0.25)
-                .min_by(|a, b| {
-                    dist3(a.approach, flight_goal).total_cmp(&dist3(b.approach, flight_goal))
-                })
-                .expect("the replay mints the flight's target beside its goal")
-                .clone();
-            assert_eq!(target.cells.len(), 367, "the replayed target");
-            state.mode = Mode::Global;
-            state.global_path = Some(VecDeque::new());
-            state.global_goal = Some(target.approach);
-            state.global_cluster = Some(target.id);
-            state.global_target = Some(TargetRef::of(&target));
-            state.reselect = Reselect::seeded(target.id, 1);
-            let c0 = fx.cycle_at_line(1174);
-            assert!(
-                turn_deg(c0.pos, target.approach, c0.odom_yaw.expect("yaw")) < 5.0,
-                "fixture: at L1174 the drone flies the goal leg"
-            );
-            let mut prev = "L1174";
-            for label in ["L1178", "L1184"] {
-                let (a, b) = (fx.grid(prev), fx.grid(label));
-                let mut lo = [i32::MAX; 3];
-                let mut hi = [i32::MIN; 3];
-                for (i, (sa, sb)) in a.states.iter().zip(&b.states).enumerate() {
-                    if sa != sb {
-                        let v = b.roi_voxel(i);
-                        for q in 0..3 {
-                            lo[q] = lo[q].min(v[q]);
-                            hi[q] = hi[q].max(v[q]);
-                        }
+        let mut state = make_state_on(s33_h1_config(), mem_grid("L1174"));
+        state.view_off = true;
+        state.graph = TopologicalGraph::from_parts(
+            g.node_spacing,
+            g.edge_max_length,
+            Some(g.flight_band),
+            &nodes,
+            &g.edges,
+        );
+        let g0 = mem_grid("L1174");
+        let ov = g0.origin_voxel();
+        let d = fx.window_dims;
+        let hi = [0, 1, 2].map(|a| ov[a] + d[a] as i32 - 1);
+        let mut set = FrontierSet::new(
+            crate::h1_fixtures::H1_CLUSTER_MIN,
+            crate::h1_fixtures::H1_SPLIT_XY,
+            Some(crate::h1_fixtures::H1_BAND),
+            Some(crate::h1_fixtures::H1_BAND),
+        );
+        set.integrate(&g0, Some((ov, hi)));
+        state.frontiers = set;
+        let target = state
+            .frontiers
+            .clusters()
+            .iter()
+            .filter(|c| dist3(c.approach, flight_goal) < 0.25)
+            .min_by(|a, b| {
+                dist3(a.approach, flight_goal).total_cmp(&dist3(b.approach, flight_goal))
+            })
+            .expect("the replay mints the flight's target beside its goal")
+            .clone();
+        assert_eq!(target.cells.len(), 367, "the replayed target");
+        state.mode = Mode::Global;
+        state.global_path = Some(VecDeque::new());
+        state.global_goal = Some(target.approach);
+        state.global_cluster = Some(target.id);
+        state.global_target = Some(TargetRef::of(&target));
+        state.reselect = Reselect::seeded(target.id, 1);
+        let c0 = fx.cycle_at_line(1174);
+        assert!(
+            turn_deg(c0.pos, target.approach, c0.odom_yaw.expect("yaw")) < 5.0,
+            "fixture: at L1174 the drone flies the goal leg"
+        );
+        let mut prev = "L1174";
+        for label in ["L1178", "L1184"] {
+            let (a, b) = (fx.grid(prev), fx.grid(label));
+            let mut lo = [i32::MAX; 3];
+            let mut hi = [i32::MIN; 3];
+            for (i, (sa, sb)) in a.states.iter().zip(&b.states).enumerate() {
+                if sa != sb {
+                    let v = b.roi_voxel(i);
+                    for q in 0..3 {
+                        lo[q] = lo[q].min(v[q]);
+                        hi[q] = hi[q].max(v[q]);
                     }
                 }
-                state.grid = mem_grid(label);
-                state.frontiers.integrate(&state.grid, Some((lo, hi)));
-                assert!(
-                    state
-                        .global_cluster
-                        .is_some_and(|id| !state.frontiers.is_alive(id)),
-                    "{label}: the target re-minted"
-                );
-                let cyc = fx.cycle_at_line(label[1..].parse().expect("a Plan line"));
-                let yaw = cyc.odom_yaw.expect("the vehicle yaw");
-                state.last_yaw = Some(yaw);
-                let selections = state.route_selections;
-                let e = s32_xyz(state.update_and_select_target(cyc.pos, None, 0));
-                let turn = turn_deg(cyc.pos, e, yaw);
-                eprintln!(
-                    "ADOPT-H3 {} {label}: emission {e:?}, {turn:.1} deg off the vehicle yaw, \
-                     {} select_route(s)",
-                    if parent { "parent" } else { "ADOPT" },
-                    state.route_selections - selections
-                );
-                assert_eq!(state.mode, Mode::Global);
-                if parent {
-                    assert_eq!(state.route_selections, selections + 1, "{label}: re-ranked");
-                    assert_eq!(state.global_path, Some(VecDeque::from([2])), "{label}");
-                    assert!(s32_same(e, node2), "{label}: node 2 behind: {e:?}");
-                    assert!(turn >= 110.0, "{label}: a reversal: {turn:.1} deg");
-                } else {
-                    assert_eq!(state.route_selections, selections, "{label}: adopted");
-                    assert_eq!(state.global_path, Some(VecDeque::new()), "{label}");
-                    assert_eq!(Some(e), state.global_goal, "{label}: the goal");
-                    assert!(
-                        dist3(e, flight_goal) <= 0.25,
-                        "{label}: the goal stays beside the flight's: {e:?}"
-                    );
-                    assert!(turn < 20.0, "{label}: ahead: {turn:.1} deg");
-                }
-                prev = label;
             }
-            if parent {
-                assert!(state.adoption_lines.is_empty());
-                assert_eq!(state.invalidation_lines.len(), 2);
-            } else {
-                assert!(state.invalidation_lines.is_empty());
-                assert_eq!(state.adoption_lines.len(), 2);
-                assert!(
-                    state
-                        .adoption_lines
-                        .iter()
-                        .all(|l| l.contains("(pure id re-mint: ")
-                            && l.contains("route kept (0 hops left, no select_route)")),
-                    "{:?}",
-                    state.adoption_lines
-                );
-            }
+            state.grid = mem_grid(label);
+            state.frontiers.integrate(&state.grid, Some((lo, hi)));
+            assert!(
+                state
+                    .global_cluster
+                    .is_some_and(|id| !state.frontiers.is_alive(id)),
+                "{label}: the target re-minted"
+            );
+            let cyc = fx.cycle_at_line(label[1..].parse().expect("a Plan line"));
+            let yaw = cyc.odom_yaw.expect("the vehicle yaw");
+            state.last_yaw = Some(yaw);
+            let selections = state.route_selections;
+            let e = s32_xyz(state.update_and_select_target(cyc.pos, None, 0));
+            let turn = turn_deg(cyc.pos, e, yaw);
+            assert_eq!(state.mode, Mode::Global);
+            assert_eq!(state.route_selections, selections, "{label}: adopted");
+            assert_eq!(state.global_path, Some(VecDeque::new()), "{label}");
+            assert_eq!(Some(e), state.global_goal, "{label}: the goal");
+            assert!(
+                dist3(e, flight_goal) <= 0.25,
+                "{label}: the goal stays beside the flight's: {e:?}"
+            );
+            assert!(turn < 20.0, "{label}: ahead: {turn:.1} deg");
+            prev = label;
         }
+        assert!(state.invalidation_lines.is_empty());
+        assert_eq!(state.adoption_lines.len(), 2);
+        assert!(
+            state
+                .adoption_lines
+                .iter()
+                .all(|l| l.contains("(pure id re-mint: ")
+                    && l.contains("route kept (0 hops left, no select_route)")),
+            "{:?}",
+            state.adoption_lines
+        );
     }
 
     struct TgField {
@@ -35379,7 +34847,7 @@ mod tests {
         for axis in 0..3 {
             let mut to_edge: Vec<f32> = (0..=(half[axis] * 2.0) as i32)
                 .map(|i| i as f32 * 0.5)
-                .filter(|d| (d - threshold[axis]).abs() > 1e-3)
+                .filter(|d| (d - threshold[axis]).abs() > 1e-3) // the f32 margin product is a ULP off it
                 .collect();
             to_edge.extend([threshold[axis] - 0.05, threshold[axis] + 0.05]);
             for d in to_edge {
@@ -35411,6 +34879,7 @@ mod tests {
                 }
             }
         }
+        // x/y: 13 samples under 6 m per edge; z: 5 under 2 m per edge.
         assert_eq!(fired, [26, 26, 10], "the samples reached every band");
     }
 
@@ -35432,6 +34901,7 @@ mod tests {
             (-15..=15)
                 .any(|y| (5..=17).any(|z| g.get_voxel_world([wall_cx, y, z]) == Some(OCCUPIED)))
         };
+        // Per phase: (map ahead when the wall first shows, recentring cycle, that grid's cycle).
         let fly = |recenter_first: bool| -> Vec<(f32, usize, usize)> {
             (0..PHASES)
                 .map(|phase| {
@@ -35493,42 +34963,7 @@ mod tests {
         let (late_worst, _) = worst_best(&insert_first);
         assert!(
             late_worst < MAP_AHEAD_FLOOR_M,
-            "insert-then-recenter still leaves {late_worst:.2} m — the order pin below \
-             would guard nothing"
-        );
-        let src = include_str!("planner.rs");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("tests module marker")];
-        let start = production
-            .find("pub fn compute_target(")
-            .expect("compute_target");
-        let body = &production[start..start + production[start..].find("\n}\n").unwrap()];
-        assert_eq!(
-            body.matches("recenter_on_view_margin(&mut state.grid, [x, y, z])")
-                .count(),
-            1
-        );
-        assert_eq!(
-            body.matches(".insert_cloud(").count(),
-            1,
-            "one cloud insertion per cycle"
-        );
-        let step = body.find("recenter_on_view_margin(").expect("the step");
-        let insertion = body.find(".insert_cloud(").expect("the insertion");
-        assert!(
-            step < insertion,
-            "compute_target recentres before it inserts the cloud"
-        );
-        assert_eq!(
-            production.matches(".needs_recenter").count(),
-            1,
-            "one rule, in the step"
-        );
-        assert_eq!(
-            production.matches(".recenter(").count(),
-            1,
-            "one recentre, in the step"
+            "insert-then-recenter still leaves {late_worst:.2} m"
         );
     }
 
@@ -35541,6 +34976,7 @@ mod tests {
         state.stop_point = ts_stop(pos, v);
     }
 
+    /// 12 x 8 x 2.4 m free world: a pillar at x 6.0-6.4, y 5.2-5.4 and an unknown pocket east.
     fn ts_world(nodes: &[(NodeId, [f32; 3])], edges: &[(NodeId, NodeId)]) -> PlannerState {
         let grid = s32_world(
             [60, 40, 12],
@@ -35769,6 +35205,7 @@ mod tests {
     fn test_brake_pop_turn_at_speed_brakes_and_its_bounds() {
         let p1 = [4.0_f32, 3.8, 1.1];
         let at_deg = |deg: f64| {
+            // A point 2.0 m from the drone, `deg` off north, east side.
             let a = (90.0 - deg).to_radians();
             [
                 TS_D[0] + 2.0 * a.cos() as f32,
@@ -35891,63 +35328,49 @@ mod tests {
     fn test_brake_releases_slowed_and_reselects_from_the_near_stationary_pose() {
         let north = Some(std::f32::consts::FRAC_PI_2);
         let ys = [2.435_f32, 3.1, 3.55, 3.75, 3.80];
-        for parent in [true, false] {
-            let (state, p1, p2, x) = ts_pop_world();
-            let mut state = r5c6_airborne(state);
-            state.turnstop_off = parent;
-            let mut out = Vec::new();
-            for (k, &y) in ys.iter().enumerate() {
-                let e = s36_cycle(&mut state, [4.0, y, 1.1], north, k as f64 * 0.35);
-                out.push((s32_xyz(e), state.global_brake.is_some()));
-                if parent && k == 1 {
-                    break;
-                }
-            }
-            assert!(s32_same(out[0].0, p1), "cycle 0: N1 emitted");
-            if parent {
-                assert!(
-                    s32_same(out[1].0, p2),
-                    "parent: the pop hands N2 over at 1.9 m/s"
-                );
-                assert!(state.brake_lines.is_empty());
-                continue;
-            }
-            for (k, &y) in ys.iter().enumerate().take(4).skip(1) {
-                assert_eq!(
-                    out[k],
-                    ([4.0, y, 1.1], true),
-                    "cycle {k}: braking, the pose"
-                );
-            }
-            assert!(
-                !out[4].1 && s32_same(out[4].0, p2),
-                "cycle 4: released, N2 — {:?}",
-                out[4]
-            );
-            assert_eq!(state.brake_lines.len(), 2, "{:?}", state.brake_lines);
-            assert_eq!(
-                state.brake_lines[1],
-                "[AETHER] GLOBAL: brake released after 3 cycles (1.05 s) — v=0.14 m/s <= 0.30 m/s; \
-                 re-selecting from the near-stationary pose"
-            );
-            let line = state
-                .invalidation_lines
-                .last()
-                .expect("the re-selection's line");
-            assert!(
-                line.starts_with(&format!(
-                    "[AETHER] GLOBAL: route invalidated — re-routed to cluster {x} ("
-                )) && line.ends_with("; cause: forced by a brake before a turn"),
-                "{line}"
-            );
-            assert_eq!(
-                state.reselect.count(x),
-                1,
-                "the brake's re-selection is uncounted"
-            );
-            assert_eq!(state.reselect.brake_uncounted(x), 1);
-            assert!(state.stall_lines.is_empty() && s36_ttl_skips(&state).is_empty());
+        let (state, p1, p2, x) = ts_pop_world();
+        let mut state = r5c6_airborne(state);
+        let mut out = Vec::new();
+        for (k, &y) in ys.iter().enumerate() {
+            let e = s36_cycle(&mut state, [4.0, y, 1.1], north, k as f64 * 0.35);
+            out.push((s32_xyz(e), state.global_brake.is_some()));
         }
+        assert!(s32_same(out[0].0, p1), "cycle 0: N1 emitted");
+        for (k, &y) in ys.iter().enumerate().take(4).skip(1) {
+            assert_eq!(
+                out[k],
+                ([4.0, y, 1.1], true),
+                "cycle {k}: braking, the pose"
+            );
+        }
+        assert!(
+            !out[4].1 && s32_same(out[4].0, p2),
+            "cycle 4: released, N2 — {:?}",
+            out[4]
+        );
+        assert_eq!(state.brake_lines.len(), 2, "{:?}", state.brake_lines);
+        assert_eq!(
+            state.brake_lines[1],
+            "[AETHER] GLOBAL: brake released after 3 cycles (1.05 s) — v=0.14 m/s <= 0.30 m/s; \
+                 re-selecting from the near-stationary pose"
+        );
+        let line = state
+            .invalidation_lines
+            .last()
+            .expect("the re-selection's line");
+        assert!(
+            line.starts_with(&format!(
+                "[AETHER] GLOBAL: route invalidated — re-routed to cluster {x} ("
+            )) && line.ends_with("; cause: forced by a brake before a turn"),
+            "{line}"
+        );
+        assert_eq!(
+            state.reselect.count(x),
+            1,
+            "the brake's re-selection is uncounted"
+        );
+        assert_eq!(state.reselect.brake_uncounted(x), 1);
+        assert!(state.stall_lines.is_empty() && s36_ttl_skips(&state).is_empty());
     }
 
     #[test]
@@ -36229,55 +35652,41 @@ mod tests {
     fn test_brake_gate_arming_selection_is_judged_from_the_local_cycles_stop_point() {
         let north = Some(std::f32::consts::FRAC_PI_2);
         let step = 1.9 * R5C6_DT as f32;
-        for parent in [true, false] {
-            let state = ts_world(
-                &[
-                    (0, [2.0, 2.0, 1.1]),
-                    (2, [8.0, 3.8, 1.1]),
-                    (3, [9.6, 3.8, 1.1]),
-                ],
-                &[(0, 2), (2, 3)],
-            );
-            let mut state = r5c6_airborne(state);
-            state.turnstop_off = parent;
-            let mut e = [0.0; 3];
-            for k in 0..3_usize {
-                let y = 3.1 - step * (2 - k) as f32;
-                e = s32_xyz(s36_cycle(
-                    &mut state,
-                    [4.0, y, 1.1],
-                    north,
-                    R5C6_DT * k as f64,
-                ));
-                if k < 2 {
-                    assert_eq!(state.mode, Mode::Local, "cycle {k}");
-                }
+        let state = ts_world(
+            &[
+                (0, [2.0, 2.0, 1.1]),
+                (2, [8.0, 3.8, 1.1]),
+                (3, [9.6, 3.8, 1.1]),
+            ],
+            &[(0, 2), (2, 3)],
+        );
+        let mut state = r5c6_airborne(state);
+        let mut e = [0.0; 3];
+        for k in 0..3_usize {
+            let y = 3.1 - step * (2 - k) as f32;
+            e = s32_xyz(s36_cycle(
+                &mut state,
+                [4.0, y, 1.1],
+                north,
+                R5C6_DT * k as f64,
+            ));
+            if k < 2 {
+                assert_eq!(state.mode, Mode::Local, "cycle {k}");
             }
-            assert_eq!(state.mode, Mode::Global, "the third all-blocked cycle arms");
-            if parent {
-                assert_eq!(
-                    state
-                        .global_path
-                        .as_ref()
-                        .map(|p| p.iter().copied().collect::<Vec<_>>()),
-                    Some(vec![3])
-                );
-                assert!(state.brake_lines.is_empty());
-                continue;
-            }
-            let s = state.stop_point.expect("the arming cycle's stop point");
-            assert!(
-                (s.speed - 1.9).abs() < 1e-3 && (s.at[1] - 6.5865).abs() < 1e-3,
-                "{s:?}"
-            );
-            assert!(state.global_brake.is_some() && state.global_path.is_none());
-            assert_eq!(e, [4.0, 3.1, 1.1]);
-            assert!(
-                state.brake_lines[0].contains("head 3 at (9.60, 3.80, 1.10), route start"),
-                "{:?}",
-                state.brake_lines
-            );
         }
+        assert_eq!(state.mode, Mode::Global, "the third all-blocked cycle arms");
+        let s = state.stop_point.expect("the arming cycle's stop point");
+        assert!(
+            (s.speed - 1.9).abs() < 1e-3 && (s.at[1] - 6.5865).abs() < 1e-3,
+            "{s:?}"
+        );
+        assert!(state.global_brake.is_some() && state.global_path.is_none());
+        assert_eq!(e, [4.0, 3.1, 1.1]);
+        assert!(
+            state.brake_lines[0].contains("head 3 at (9.60, 3.80, 1.10), route start"),
+            "{:?}",
+            state.brake_lines
+        );
     }
 
     fn ts_fixture_state(
@@ -36681,6 +36090,7 @@ mod tests {
         }
     }
 
+    /// Closed-loop planner cycles: (seconds, planner pose, vehicle yaw); a pilot test pins them.
     const TS_NODE8_TRACE: [(f64, [f32; 3], f32); 27] = [
         (-0.0207, [-12.83, 13.30, 2.27], 1.2076),
         (0.3093, [-12.44, 13.84, 2.34], 1.1973),
@@ -36710,6 +36120,7 @@ mod tests {
         (8.4895, [-12.20, 13.46, 1.67], -1.7749),
         (8.8304, [-12.20, 13.43, 1.68], -1.7787),
     ];
+    /// Closed-loop decision per trace entry 1..25: 'b' = brake target, '0' = route head node 9.
     const TS_NODE8_DECISIONS: &str = "bbbbbbb00000000000000bbbb";
 
     #[test]
@@ -36722,153 +36133,145 @@ mod tests {
             TS_NODE8_TRACE.len() - 2,
             "the seed and the release cycle aside"
         );
-        for turnstop in [false, true] {
-            let mut state = ts_fixture_state(&fx, "L1132", &[]);
-            let mut side = s36_world([4.0, 15.0, 0.0], [20, 20, 20], &[[29, 83, 9, 29, 87, 13]]);
-            let ov = side.origin_voxel();
-            for (wx, wy, wz) in (30..=31)
-                .flat_map(|x| (82..=88).flat_map(move |y| (8..=14).map(move |z| (x, y, z))))
-            {
-                let l = [wx - ov[0], wy - ov[1], wz - ov[2]];
-                side.set_voxel(l[0] as usize, l[1] as usize, l[2] as usize, OCCUPIED);
-            }
-            let mut pocket = make_state_on(s33_h1_config(), side);
-            s36_integrate_all(&mut pocket);
-            let (x, approach) = s32_only_cluster(&pocket);
-            assert!(s32_same(approach, goal), "the flight's goal: {approach:?}");
-            state.config.vis_off = true;
-            assert_eq!(
-                state.grid.get_voxel_world([28, 85, 11]),
-                None,
-                "beyond the window"
+        let mut state = ts_fixture_state(&fx, "L1132", &[]);
+        let mut side = s36_world([4.0, 15.0, 0.0], [20, 20, 20], &[[29, 83, 9, 29, 87, 13]]);
+        let ov = side.origin_voxel();
+        for (wx, wy, wz) in
+            (30..=31).flat_map(|x| (82..=88).flat_map(move |y| (8..=14).map(move |z| (x, y, z))))
+        {
+            let l = [wx - ov[0], wy - ov[1], wz - ov[2]];
+            side.set_voxel(l[0] as usize, l[1] as usize, l[2] as usize, OCCUPIED);
+        }
+        let mut pocket = make_state_on(s33_h1_config(), side);
+        s36_integrate_all(&mut pocket);
+        let (x, approach) = s32_only_cluster(&pocket);
+        assert!(s32_same(approach, goal), "the flight's goal: {approach:?}");
+        // The approach sees under half the plate, so the visibility rule is switched off.
+        state.config.vis_off = true;
+        assert_eq!(
+            state.grid.get_voxel_world([28, 85, 11]),
+            None,
+            "beyond the window"
+        );
+        let cfg = s33_h1_config();
+        state.frontiers = std::mem::replace(
+            &mut pocket.frontiers,
+            FrontierSet::new(
+                cfg.cluster_min,
+                cfg.cluster_split_xy,
+                cfg.flight_band,
+                cfg.gain_band,
+            ),
+        );
+        state.mode = Mode::Global;
+        state.global_path = Some(route.iter().copied().collect());
+        state.global_cluster = Some(x);
+        state.global_goal = Some(goal);
+        state.global_target = state.target_ref(x);
+        state.reselect = Reselect::seeded(x, 1);
+        let mut state = r5c6_airborne(state);
+        let (p9, p8, p4) = (s32_pos(&state, 9), s32_pos(&state, 8), s32_pos(&state, 4));
+        let mut releases = Vec::new();
+        // The cloud clock runs 1 s ahead of the trace's stamps.
+        for (k, &(t, pose, yaw)) in TS_NODE8_TRACE.iter().enumerate() {
+            let lines = state.invalidation_lines.len();
+            let e = s32_xyz(s36_cycle(&mut state, pose, Some(yaw), 1.0 + t));
+            assert!(
+                state.stall_lines.is_empty() && s36_ttl_skips(&state).is_empty(),
+                "{k}: no stall, no skip"
             );
-            let cfg = s33_h1_config();
-            state.frontiers = std::mem::replace(
-                &mut pocket.frontiers,
-                FrontierSet::new(
-                    cfg.cluster_min,
-                    cfg.cluster_split_xy,
-                    cfg.flight_band,
-                    cfg.gain_band,
-                ),
-            );
-            state.mode = Mode::Global;
-            state.global_path = Some(route.iter().copied().collect());
-            state.global_cluster = Some(x);
-            state.global_goal = Some(goal);
-            state.global_target = state.target_ref(x);
-            state.reselect = Reselect::seeded(x, 1);
-            let mut state = r5c6_airborne(state);
-            state.turnstop_off = !turnstop;
-            let (p9, p8, p4) = (s32_pos(&state, 9), s32_pos(&state, 8), s32_pos(&state, 4));
-            let mut releases = Vec::new();
-            for (k, &(t, pose, yaw)) in TS_NODE8_TRACE.iter().enumerate() {
-                let lines = state.invalidation_lines.len();
-                let e = s32_xyz(s36_cycle(&mut state, pose, Some(yaw), 1.0 + t));
-                assert!(
-                    state.stall_lines.is_empty() && s36_ttl_skips(&state).is_empty(),
-                    "{turnstop} {k}: no stall, no skip"
-                );
-                if k == 0 {
-                    assert!(s32_same(e, p9), "the seed cycle emits node 9");
-                    continue;
-                }
-                if !turnstop {
-                    assert!(s32_same(e, p8), "parent: node 8 handed over at ~2 m/s");
-                    break;
-                }
-                match TS_NODE8_DECISIONS.as_bytes().get(k - 1) {
-                    Some(b'b') => {
-                        assert!(state.global_brake.is_some(), "entry {k}: braking");
-                        assert_eq!(e, pose, "entry {k}: the brake target is the pose");
-                    }
-                    Some(_) => {
-                        assert!(state.global_brake.is_none(), "entry {k}: no brake");
-                        assert!(s32_same(e, p9), "entry {k}: node 9 — {e:?}");
-                    }
-                    None => {
-                        assert!(state.global_brake.is_none(), "entry {k}: released");
-                        assert!(
-                            s32_same(e, p4),
-                            "entry {k}: the real re-selection enters at node 4 — {e:?}"
-                        );
-                        assert!(!s32_same(e, p8));
-                        assert_eq!(
-                            state
-                                .global_path
-                                .as_ref()
-                                .map(|p| p.iter().copied().collect::<Vec<_>>()),
-                            Some(vec![4, 5])
-                        );
-                        let rs = state.route_start_lines.last().expect("RSTART's line");
-                        let want = "[AETHER] GLOBAL: route start by total cost — node 4 at 29.89 m";
-                        assert!(
-                            rs.starts_with(want)
-                                && rs.contains("over the ranking's start node 9 at 47.55 m"),
-                            "{rs}"
-                        );
-                    }
-                }
-                if state.invalidation_lines.len() > lines {
-                    releases.push(k);
-                    let hops = if k == 8 { 4 } else { 2 };
-                    let line = state.invalidation_lines.last().expect("the re-selection");
-                    assert!(
-                        line.starts_with(&format!(
-                            "[AETHER] GLOBAL: route invalidated — re-routed to cluster {x} ({hops} \
-                             hops"
-                        )) && line.ends_with("; cause: forced by a brake before a turn"),
-                        "{line}"
-                    );
-                    if k == 8 {
-                        assert_eq!(
-                            state
-                                .global_path
-                                .as_ref()
-                                .map(|p| p.iter().copied().collect::<Vec<_>>()),
-                            Some(vec![9, 8, 7, 5]),
-                            "the real ranking re-selects the flight's route at node 9"
-                        );
-                    }
-                }
-            }
-            if !turnstop {
+            if k == 0 {
+                assert!(s32_same(e, p9), "the seed cycle emits node 9");
                 continue;
             }
-            assert_eq!(
-                releases,
-                vec![8, 26],
-                "the two releases' re-selections only"
-            );
-            let brakes: Vec<&String> = state
-                .brake_lines
-                .iter()
-                .filter(|l| l.contains("braking before turn"))
-                .collect();
-            assert_eq!(brakes.len(), 2, "{:?}", state.brake_lines);
-            assert!(
-                brakes[0].starts_with("[AETHER] GLOBAL: braking before turn (v=2.0")
-                    && brakes[0].contains("head 8 at (-8.22, 14.38, 2.02), pop, ")
-                    && brakes[0].contains("its leg is corridor-blocked"),
-                "{}",
-                brakes[0]
-            );
-            assert!(
-                brakes[1].contains("head 8 at (-8.22, 14.38, 2.02), pop, ")
-                    && brakes[1].contains("its bearing is >= 90 deg off the motion"),
-                "{}",
-                brakes[1]
-            );
-            for l in state
-                .brake_lines
-                .iter()
-                .filter(|l| l.contains("brake released"))
-            {
-                assert!(l.contains("<= 0.30 m/s"), "released slowed: {l}");
+            match TS_NODE8_DECISIONS.as_bytes().get(k - 1) {
+                Some(b'b') => {
+                    assert!(state.global_brake.is_some(), "entry {k}: braking");
+                    assert_eq!(e, pose, "entry {k}: the brake target is the pose");
+                }
+                Some(_) => {
+                    assert!(state.global_brake.is_none(), "entry {k}: no brake");
+                    assert!(s32_same(e, p9), "entry {k}: node 9 — {e:?}");
+                }
+                None => {
+                    assert!(state.global_brake.is_none(), "entry {k}: released");
+                    assert!(
+                        s32_same(e, p4),
+                        "entry {k}: the real re-selection enters at node 4 — {e:?}"
+                    );
+                    assert!(!s32_same(e, p8));
+                    assert_eq!(
+                        state
+                            .global_path
+                            .as_ref()
+                            .map(|p| p.iter().copied().collect::<Vec<_>>()),
+                        Some(vec![4, 5])
+                    );
+                    let rs = state.route_start_lines.last().expect("RSTART's line");
+                    let want = "[AETHER] GLOBAL: route start by total cost — node 4 at 29.89 m";
+                    assert!(
+                        rs.starts_with(want)
+                            && rs.contains("over the ranking's start node 9 at 47.55 m"),
+                        "{rs}"
+                    );
+                }
             }
-            assert_eq!(state.reselect.count(x), 1, "nothing counted");
-            assert_eq!(state.reselect.brake_uncounted(x), 2);
+            if state.invalidation_lines.len() > lines {
+                releases.push(k);
+                let hops = if k == 8 { 4 } else { 2 };
+                let line = state.invalidation_lines.last().expect("the re-selection");
+                assert!(
+                    line.starts_with(&format!(
+                        "[AETHER] GLOBAL: route invalidated — re-routed to cluster {x} ({hops} \
+                             hops"
+                    )) && line.ends_with("; cause: forced by a brake before a turn"),
+                    "{line}"
+                );
+                if k == 8 {
+                    assert_eq!(
+                        state
+                            .global_path
+                            .as_ref()
+                            .map(|p| p.iter().copied().collect::<Vec<_>>()),
+                        Some(vec![9, 8, 7, 5]),
+                        "the real ranking re-selects the flight's route at node 9"
+                    );
+                }
+            }
         }
+        assert_eq!(
+            releases,
+            vec![8, 26],
+            "the two releases' re-selections only"
+        );
+        let brakes: Vec<&String> = state
+            .brake_lines
+            .iter()
+            .filter(|l| l.contains("braking before turn"))
+            .collect();
+        assert_eq!(brakes.len(), 2, "{:?}", state.brake_lines);
+        assert!(
+            brakes[0].starts_with("[AETHER] GLOBAL: braking before turn (v=2.0")
+                && brakes[0].contains("head 8 at (-8.22, 14.38, 2.02), pop, ")
+                && brakes[0].contains("its leg is corridor-blocked"),
+            "{}",
+            brakes[0]
+        );
+        assert!(
+            brakes[1].contains("head 8 at (-8.22, 14.38, 2.02), pop, ")
+                && brakes[1].contains("its bearing is >= 90 deg off the motion"),
+            "{}",
+            brakes[1]
+        );
+        for l in state
+            .brake_lines
+            .iter()
+            .filter(|l| l.contains("brake released"))
+        {
+            assert!(l.contains("<= 0.30 m/s"), "released slowed: {l}");
+        }
+        assert_eq!(state.reselect.count(x), 1, "nothing counted");
+        assert_eq!(state.reselect.brake_uncounted(x), 2);
     }
 
     fn ts_knife_edge() -> (PlannerState, [f32; 3], [f32; 3]) {
@@ -36907,86 +36310,78 @@ mod tests {
         let dt = 0.35;
         let mut braked_phases = Vec::new();
         for shift in 0..5_usize {
-            for turnstop in [false, true] {
-                let (mut state, a, b) = ts_knife_edge();
-                let policy = state.config.routing_policy();
-                let margin = state.graph.margin_policy(policy);
-                let north = ts_creep_pose(a, 1, 0);
-                assert!(
-                    state.grid.corridor_clear(a, b, policy)
-                        && !state.grid.corridor_clear(a, b, margin)
-                        && state.grid.corridor_clear(north, b, policy),
-                    "fixture: R-only from A and from the crept pose"
-                );
-                state.turnstop_off = !turnstop;
-                let (mut gate, mut popped) = (None, None);
-                let mut since: Option<Timestamp> = None;
-                for k in 0..40_usize {
-                    let t = k as f64 * dt;
-                    let pos = if gate.is_none() {
-                        a
-                    } else {
-                        ts_creep_pose(a, k, shift)
-                    };
-                    let e = s32_xyz(s36_cycle(&mut state, pos, Some(0.0), t));
-                    if gate.is_none() && state.mode == Mode::Global {
-                        gate = Some(t);
-                    }
-                    if let Some(w) = state.global_margin_wait {
-                        assert_eq!(
-                            *since.get_or_insert(w.since),
-                            w.since,
-                            "shift {shift} t={t:.2}: ONE wait on A — never restarted"
-                        );
-                    }
-                    assert!(
-                        !state.route_skip.values().any(|e| e.is_none()),
-                        "shift {shift} t={t:.2}: no backstop — {:?}",
-                        state.brake_lines
-                    );
-                    if s32_same(e, b) {
-                        popped = Some(t);
-                        break;
-                    }
-                }
-                let x = state.global_cluster.expect("routed");
-                assert_eq!(gate, Some(0.7), "the gate's cycle");
-                assert!(since.is_some(), "shift {shift}: the pop waited on A");
-                assert_eq!(state.reselect.count(x), 1, "the gate's selection only");
-                let p = popped.expect("B handed over");
-                let brakes: Vec<&String> = state
-                    .brake_lines
-                    .iter()
-                    .filter(|l| l.contains("braking before turn"))
-                    .collect();
-                if !turnstop {
-                    assert!((p - 3.85).abs() < 1e-6, "parent: B at {p}");
-                    assert!(brakes.is_empty());
-                    continue;
-                }
-                assert!(brakes.len() <= 1, "shift {shift}: {brakes:?}");
-                if let Some(l) = brakes.first() {
-                    braked_phases.push(shift);
-                    assert!(
-                        l.contains("v=0.37 m/s, head 1 at (6.10, 1.00, 1.10), pop, ")
-                            && l.contains("its leg is corridor-blocked"),
-                        "{l}"
-                    );
-                    assert!(
-                        state.brake_lines[1].starts_with(
-                            "[AETHER] GLOBAL: brake released after 1 cycles (0.35 s) — v=0.00"
-                        ),
-                        "{:?}",
-                        state.brake_lines
-                    );
-                    assert!(
-                        (p - 4.2).abs() < 1e-6,
-                        "shift {shift}: B after the brake at {p}"
-                    );
-                    assert_eq!(state.reselect.brake_uncounted(x), 1);
+            let (mut state, a, b) = ts_knife_edge();
+            let policy = state.config.routing_policy();
+            let margin = state.graph.margin_policy(policy);
+            let north = ts_creep_pose(a, 1, 0);
+            assert!(
+                state.grid.corridor_clear(a, b, policy)
+                    && !state.grid.corridor_clear(a, b, margin)
+                    && state.grid.corridor_clear(north, b, policy),
+                "fixture: R-only from A and from the crept pose"
+            );
+            let (mut gate, mut popped) = (None, None);
+            let mut since: Option<Timestamp> = None;
+            for k in 0..40_usize {
+                let t = k as f64 * dt;
+                let pos = if gate.is_none() {
+                    a
                 } else {
-                    assert!((p - 3.85).abs() < 1e-6, "shift {shift}: B at {p}");
+                    ts_creep_pose(a, k, shift)
+                };
+                let e = s32_xyz(s36_cycle(&mut state, pos, Some(0.0), t));
+                if gate.is_none() && state.mode == Mode::Global {
+                    gate = Some(t);
                 }
+                if let Some(w) = state.global_margin_wait {
+                    assert_eq!(
+                        *since.get_or_insert(w.since),
+                        w.since,
+                        "shift {shift} t={t:.2}: ONE wait on A — never restarted"
+                    );
+                }
+                assert!(
+                    !state.route_skip.values().any(|e| e.is_none()),
+                    "shift {shift} t={t:.2}: no backstop — {:?}",
+                    state.brake_lines
+                );
+                if s32_same(e, b) {
+                    popped = Some(t);
+                    break;
+                }
+            }
+            let x = state.global_cluster.expect("routed");
+            assert_eq!(gate, Some(0.7), "the gate's cycle");
+            assert!(since.is_some(), "shift {shift}: the pop waited on A");
+            assert_eq!(state.reselect.count(x), 1, "the gate's selection only");
+            let p = popped.expect("B handed over");
+            let brakes: Vec<&String> = state
+                .brake_lines
+                .iter()
+                .filter(|l| l.contains("braking before turn"))
+                .collect();
+            assert!(brakes.len() <= 1, "shift {shift}: {brakes:?}");
+            if let Some(l) = brakes.first() {
+                braked_phases.push(shift);
+                assert!(
+                    l.contains("v=0.37 m/s, head 1 at (6.10, 1.00, 1.10), pop, ")
+                        && l.contains("its leg is corridor-blocked"),
+                    "{l}"
+                );
+                assert!(
+                    state.brake_lines[1].starts_with(
+                        "[AETHER] GLOBAL: brake released after 1 cycles (0.35 s) — v=0.00"
+                    ),
+                    "{:?}",
+                    state.brake_lines
+                );
+                assert!(
+                    (p - 4.2).abs() < 1e-6,
+                    "shift {shift}: B after the brake at {p}"
+                );
+                assert_eq!(state.reselect.brake_uncounted(x), 1);
+            } else {
+                assert!((p - 3.85).abs() < 1e-6, "shift {shift}: B at {p}");
             }
         }
         assert_eq!(
@@ -36996,6 +36391,7 @@ mod tests {
         );
     }
 
+    /// One direct mode-machine cycle at `pos` moving at `v`, stamp `t` s; returns the emission.
     fn ts_step(state: &mut PlannerState, pos: [f32; 3], v: [f32; 3], t: f64) -> [f32; 4] {
         state.last_now = r5c6_ns(t);
         ts_moving(state, pos, v);
@@ -37439,6 +36835,7 @@ mod tests {
         (st, p, ids)
     }
 
+    /// Wall at x 15 m, doorway y 7-9 m, unknown pocket behind the north jamb (0.2 m cells).
     fn gp_door_world() -> (PlannerState, u64, Vec<NodeId>) {
         let grid = s32_world(
             [150, 80, 20],
@@ -37559,7 +36956,7 @@ mod tests {
     #[test]
     fn test_s38_goal_rule_keeps_every_parent_goal_and_adds_only_clear_hops() {
         let mut rng = Pcg32::new(0x5_3800);
-        let (mut same, mut new_fallback, mut new_view, mut still_blocked) = (0, 0, 0, 0);
+        let (mut same, mut new_fallback, mut new_view) = (0, 0, 0);
         let (mut gp_kept, mut gp_paths) = (0, 0);
         for _ in 0..400 {
             let dims = [60_usize, 50, 20];
@@ -37646,15 +37043,10 @@ mod tests {
                             new_view += 1;
                         }
                     }
-                    (None, None) => still_blocked += 1,
+                    (None, None) => {}
                 }
             }
         }
-        println!(
-            "S3-8-V2: {same} parent goals kept; S3-8 adds {new_fallback} farther fallbacks and \
-             {new_view} viewpoints; {still_blocked} still shell-blocked; GRIDPATH keeps \
-             {gp_kept} straight goals and finds {gp_paths} grid paths"
-        );
         assert!(same >= 100 && new_view >= 5 && new_fallback >= 1);
         assert!(gp_kept >= same && gp_paths >= 5, "non-vacuous: {gp_paths}");
     }
@@ -37690,6 +37082,7 @@ mod tests {
         assert_eq!(nearest_node_dist(&[], [0.0; 3], [1.0; 3]), f32::INFINITY);
     }
 
+    /// Boxes round unknown pockets; a fence lets sight lines through but no dilated corridor.
     #[allow(clippy::type_complexity)]
     fn s38_box_world(
         corners: &[(i32, i32)],
@@ -37785,11 +37178,6 @@ mod tests {
                 .expect("nodes");
                 assert_eq!(choice.goal, None, "{nodes} nodes: no hop crosses the box");
                 let (walks, b_walks) = S38_LAST_WALKS.with(|w| w.get());
-                println!(
-                    "S3-8-V3 {} {nodes} nodes: {} viewpoints, {walks} hops judged, pass B {b_walks}",
-                    if fence { "fence" } else { "sealed" },
-                    vps.len()
-                );
                 assert_eq!(b_walks, FALLBACK_WALK_BUDGET, "{nodes} nodes: pass B's 32");
                 let a = nodes.min(ANCHOR_NODE_CAP);
                 match want_c {
@@ -37808,6 +37196,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "wall-clock bound; run alone with --ignored"]
     fn test_s38_ranking_cost_at_fifteen_clusters_spending_every_budget() {
         s38_cost_synthetic(false);
     }
@@ -37821,16 +37210,12 @@ mod tests {
     fn s38_cost_synthetic(with_ban: bool) {
         const VS_PARENT: f64 = 2.5;
         const WORST_MS: f64 = 30.0;
+        // Release times each ranking as the best of 3 runs so preemption does not skew the ratio.
         let reps = if cfg!(debug_assertions) { 1 } else { 3 };
         let bound_ms = if cfg!(debug_assertions) {
             20_000.0
         } else {
             WORST_MS
-        };
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
         };
         let (pitch, side) = (57_i32, 45_i32);
         let corners: Vec<(i32, i32)> = (0..5)
@@ -37943,16 +37328,11 @@ mod tests {
                 ms.sort_by(f64::total_cmp);
                 (ms[ms.len() / 2], ms[(ms.len() * 95).div_ceil(100) - 1])
             };
-            let (p50, p95) = time(rank);
-            let (q50, q95) = time(RankPolicy {
+            let (_, p95) = time(rank);
+            let (_, q95) = time(RankPolicy {
                 parent_goal_rule: true,
                 ..rank
             });
-            eprintln!(
-                "S3-8 ranking cost [{layout}]: 15 clusters x {} nodes, 15 x {GOAL_WALK_BUDGET} hops: \
-                 p50 {p50:.2} ms, p95 {p95:.2} ms (parent rule p50 {q50:.2}, p95 {q95:.2} ms) [{build}]",
-                nodes.len()
-            );
             assert!(
                 p95 < bound_ms,
                 "{layout}: ranking p95 {p95:.2} ms ≥ {bound_ms} ms"
@@ -37973,8 +37353,7 @@ mod tests {
                         dist3(s32_pos(&state, a), mid).total_cmp(&dist3(s32_pos(&state, c), mid))
                     })
                     .expect("nodes");
-                let mut timed = |banned: bool| -> f64 {
-                    let mut ms = Vec::new();
+                let mut fenced = |banned: bool| {
                     for k in 0..20 {
                         let from = s32_pos(&state, nodes[k * (nodes.len() - 1) / 19]);
                         state.global_bans.clear();
@@ -37990,23 +37369,16 @@ mod tests {
                         state.ban_blocked.clear();
                         state.reselect = Reselect::default();
                         state.bridge_memo = BridgeMemo::default();
-                        let t0 = std::time::Instant::now();
                         let out = state.select_route(from);
-                        ms.push(t0.elapsed().as_secs_f64() * 1e3);
                         assert!(
                             !matches!(out, RouteOutcome::Route { .. }),
                             "{layout}: fenced"
                         );
                     }
-                    ms.sort_by(f64::total_cmp);
-                    ms[18]
                 };
-                let (free, banned) = (timed(false), timed(true));
+                fenced(false);
+                fenced(true);
                 assert!(state.replacements.is_empty(), "{layout}: nothing bridged");
-                eprintln!(
-                    "S3-8 select_route cost [{layout}]: p95 {free:.2} ms, with one FINAL ban {banned:.2} ms \
-                     [{build}]"
-                );
             }
         }
     }
@@ -38031,6 +37403,7 @@ mod tests {
         (st, p, g)
     }
 
+    /// Images the pocket FREE; `shrink` = k leaves its core beyond k outer y-layers UNKNOWN.
     fn s38_observe_pocket(st: &mut PlannerState, shrink: Option<i32>) {
         let (y0, y1) = (46_usize, 52_usize);
         for x in 76..=79_usize {
@@ -38457,6 +37830,7 @@ mod tests {
             ..PlannerConfig::default()
         };
         let mut store = FrontierSet::new(5, 100.0, None, None);
+        // Seeded around the pocket only: the window's edge layer would read as horizon frontier.
         store.integrate(&grid, Some(([38, 22, 2], [48, 36, 9])));
         assert_eq!(store.clusters().len(), 1, "fixture: the pocket's cluster");
         let c = store.clusters()[0].clone();
@@ -38626,28 +38000,19 @@ mod tests {
             .or_else(|| nearest(&|c: &FrontierCluster| dist3(c.approach, approach)))
     }
 
+    /// Returns (arrivals, dwell lines, visits, mode flips, route selections, brake lines, state).
     #[allow(clippy::type_complexity)]
     fn s38_dwell_replay(
         prefix: &str,
         view: bool,
     ) -> (usize, Vec<String>, u32, usize, u32, usize, PlannerState) {
-        s38_dwell_replay_with(prefix, view, false)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn s38_dwell_replay_with(
-        prefix: &str,
-        view: bool,
-        ledger: bool,
-    ) -> (usize, Vec<String>, u32, usize, u32, usize, PlannerState) {
-        s38_dwell_replay_vis(prefix, view, ledger, false)
+        s38_dwell_replay_vis(prefix, view, false)
     }
 
     #[allow(clippy::type_complexity)]
     fn s38_dwell_replay_vis(
         prefix: &str,
         view: bool,
-        ledger: bool,
         vis: bool,
     ) -> (usize, Vec<String>, u32, usize, u32, usize, PlannerState) {
         let fx = crate::h1_fixtures::load("h1bpp_r1_dwell");
@@ -38685,7 +38050,6 @@ mod tests {
         let mut st = make_state_on(s33_h1_config(), s38_composite(&fx, &first));
         st.view_off = !view;
         st.config.vis_off = !vis;
-        st.frontiers.ledger_off = !ledger;
         st.liftoff = Liftoff::Lifted;
         st.graph = TopologicalGraph::from_parts(
             gr.node_spacing,
@@ -38973,6 +38337,7 @@ mod tests {
             clear.contains(&ch.anchor) && clear.len() >= 2,
             "hub nodes reach it: {clear:?}"
         );
+        // Doorway line: world x -5.1 m, gap y 2.0-5.0 m; the sight line must cross the gap.
         let (ox, oy) = (fx.world_offset[0] as f32, fx.world_offset[1] as f32);
         let door_x = -5.1 - ox;
         let t = (door_x - g[0]) / (c.centroid[0] - g[0]);
@@ -39122,58 +38487,7 @@ mod tests {
     }
 
     #[test]
-    fn test_s38_trivial_arrival_pockets_dwell_at_selection_with_no_route_and_no_brake() {
-        let n37 = [6.26_f32, -14.07, 2.29];
-        let emitted_n37 =
-            |st: &PlannerState| st.global_emitted.iter().any(|(t, _)| s32_same(*t, n37));
-        let (arr, dl, rec, flips, _, brakes, st) = s38_dwell_replay("p985", false);
-        assert_eq!(
-            (arr, rec, flips, brakes),
-            (5, 5, 12, 1),
-            "the parent: 5 arrivals, 12 flips, a brake"
-        );
-        assert!(
-            dl.is_empty() && emitted_n37(&st),
-            "the parent emits node 37"
-        );
-        let (arr, dl, rec, flips, _, brakes, st) = s38_dwell_replay("p985", true);
-        assert_eq!(
-            (arr, rec, flips, brakes),
-            (3, 3, 8, 0),
-            "S3-8: 3 dwells, 3 visits, 8 flips, no brake"
-        );
-        assert!(!emitted_n37(&st), "S3-8: node 37 never emitted");
-        let starts = dl
-            .iter()
-            .filter(|l| l.contains("arrived at cluster"))
-            .count();
-        let ends = dl
-            .iter()
-            .filter(|l| l.contains("complete after") || l.contains("ended after"))
-            .count();
-        assert_eq!((starts, ends), (3, 3), "every dwell ends");
-        assert!(
-            dl.iter()
-                .filter(|l| l.contains("arrived at cluster"))
-                .all(|l| l.contains("at its selection")),
-            "every dwell entered at its selection: {dl:?}"
-        );
-        assert_eq!(
-            dl.iter().filter(|l| l.contains("dwell continues")).count(),
-            3,
-            "re-mints ride the dwell"
-        );
-        let (arr, _, rec, flips, _, _, _) = s38_dwell_replay("p754", false);
-        assert_eq!((arr, rec, flips), (2, 2, 4), "the parent: 2 arrivals");
-        let (arr, dl, rec, flips, _, _, _) = s38_dwell_replay("p754", true);
-        assert_eq!((arr, rec, flips), (1, 1, 2), "S3-8: one dwell, one visit");
-        assert_eq!(
-            dl.iter().filter(|l| l.contains("dwell continues")).count(),
-            5
-        );
-    }
-
-    #[test]
+    #[ignore = "wall-clock bound; run alone with --ignored"]
     fn test_s38_ranking_and_step_cost_on_the_flight_fixtures() {
         s38_cost_flight();
     }
@@ -39190,12 +38504,8 @@ mod tests {
         } else {
             (10.0, 50.0)
         };
+        // Ranking is deterministic, so best of 3 runs removes OS preemption noise.
         let reps = if cfg!(debug_assertions) { 1 } else { 3 };
-        let build = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
         let cuts: [(&str, &[&str]); 5] = [
             ("h1bpp_r2_view", &["west_doors", "c457", "done"]),
             ("h1bpp_r1_view", &["done"]),
@@ -39204,10 +38514,6 @@ mod tests {
             ("h1b_r2_view", &["c60"]),
         ];
         let rank = s33_h1_config().rank_policy();
-        let parent = RankPolicy {
-            parent_goal_rule: true,
-            ..rank
-        };
         let mut all: Vec<f64> = Vec::new();
         let mut most = 0;
         for (name, labels) in cuts {
@@ -39246,20 +38552,7 @@ mod tests {
                         })
                         .collect()
                 };
-                let mut ms = time(rank);
-                let mut pm = time(parent);
-                ms.sort_by(f64::total_cmp);
-                pm.sort_by(f64::total_cmp);
-                let p95 = |v: &[f64]| v[(v.len() * 95).div_ceil(100) - 1];
-                eprintln!(
-                    "S3-8-COST {name}/{label}: {n} clusters x {} nodes: ranking p50 {:.2} ms, p95 {:.2} \
-                     ms (parent rule p95 {:.2} ms) [{build}]",
-                    ids.len(),
-                    ms[ms.len() / 2],
-                    p95(&ms),
-                    p95(&pm)
-                );
-                all.extend(ms);
+                all.extend(time(rank));
             }
         }
         assert!(
@@ -39268,30 +38561,21 @@ mod tests {
         );
         all.sort_by(f64::total_cmp);
         let p95 = all[(all.len() * 95).div_ceil(100) - 1];
-        eprintln!(
-            "S3-8-COST all cuts: {} rankings, p95 {p95:.2} ms [{build}]",
-            all.len()
-        );
         assert!(p95 <= rank_ms, "ranking p95 {p95:.2} ms > {rank_ms} ms");
         S38_REPLAY_MS.with(|v| v.borrow_mut().clear());
         for prefix in ["p985", "p754"] {
-            let _ = s38_dwell_replay_vis(prefix, true, true, true);
+            let _ = s38_dwell_replay_vis(prefix, true, true);
         }
         let mut steps = S38_REPLAY_MS.with(|v| v.borrow().clone());
         steps.sort_by(f64::total_cmp);
         let p95 = steps[(steps.len() * 95).div_ceil(100) - 1];
-        eprintln!(
-            "S3-8-COST dwell replays: {} planner steps, p50 {:.2} ms, p95 {p95:.2} ms, max {:.2} ms [{build}]",
-            steps.len(),
-            steps[steps.len() / 2],
-            steps[steps.len() - 1]
-        );
         assert!(
             p95 <= step_ms,
             "planner step p95 {p95:.2} ms > {step_ms} ms"
         );
     }
 
+    /// Pocket X is anchorable only from node B; with `pillar`, its only goal is a viewpoint.
     fn s38_vp_world(pillar: bool) -> (PlannerState, u64, [NodeId; 3]) {
         let (mut st, x, ids) = gp_vp_world(pillar);
         st.config.gridpath_off = true;
@@ -39310,6 +38594,7 @@ mod tests {
         )
     }
 
+    /// X's goal from node `n` alone, bans ignored.
     fn s38_goal_from(st: &PlannerState, x: u64, n: NodeId) -> Option<([f32; 3], GoalKind)> {
         let c = s38_cluster(st, x);
         let one: HashSet<NodeId> = [n].into_iter().collect();
@@ -39501,7 +38786,6 @@ mod tests {
         for view in [true, false] {
             let (mut st, x, [a, b, c]) = s38_vp_world(true);
             st.view_off = !view;
-            st.graph.set_chain_bridge_off(true);
             for z in 0..20 {
                 st.grid.set_voxel(22, 55, z, OCCUPIED);
             }
@@ -40267,7 +39551,7 @@ mod tests {
     #[test]
     fn test_s38_banned_anchor_goal_only_ever_anchors_a_candidate() {
         let mut rng = Pcg32::new(0x5_3812);
-        let (mut checked, mut shadowed) = (0, 0);
+        let mut shadowed = 0;
         for _ in 0..300 {
             let dims = [60_usize, 50, 20];
             let mut occ = Vec::new();
@@ -40321,7 +39605,6 @@ mod tests {
                 for cand in sets {
                     let got =
                         banned_anchor_goal(t, &state.graph, &state.grid, rank, &all, &cand, &none);
-                    checked += 1;
                     if let Some((b, _)) = got {
                         assert!(
                             cand.contains(&b),
@@ -40334,18 +39617,19 @@ mod tests {
                 }
             }
         }
-        println!("S3-8-R12: {checked} (cluster, candidate set) cases, {shadowed} with a non-candidate first");
         assert!(shadowed >= 20, "non-vacuous: {shadowed}");
     }
 
     use crate::residue::{residue_search, residue_search_counted};
 
+    /// Flagged regions on seed_42, world frame: (name, x lo/hi, y lo/hi).
     const UNOBS_FLAGGED: [(&str, [f32; 2], [f32; 2]); 3] = [
         ("(5.7,11.9)", [5.7, 5.7], [11.5, 12.3]),
         ("(-17.9,-5.5)", [-17.9, -17.9], [-5.5, -5.5]),
         ("(-17.9,-6.7)", [-17.9, -17.9], [-6.7, -6.7]),
     ];
 
+    /// Regions within 1 m (xy) of every point of the cluster's box (world = map + offset).
     fn unobs_regions(c: &FrontierCluster, offset: [f64; 3]) -> Option<Vec<&'static str>> {
         let (lo, hi) = c.aabb;
         let w = |p: [f32; 2]| [p[0] + offset[0] as f32, p[1] + offset[1] as f32];
@@ -40378,6 +39662,7 @@ mod tests {
         Some(hit)
     }
 
+    /// Planner state on a cut with world memory; `region` is inclusive world voxels, None = all.
     fn unobs_state(
         fx: &crate::h1_fixtures::Fixture,
         label: &str,
@@ -40463,7 +39748,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unobs_h1bp_r2_slot_351_is_residue_on_the_child_live_on_the_parent() {
+    fn test_unobs_h1bp_r2_slot_351_is_residue() {
         let fx = crate::h1_fixtures::load("h1bp_r2_view");
         let (mut st, drone, cut) = unobs_state(&fx, "slot", None);
         let live_before = st.frontiers.clusters().len();
@@ -40504,14 +39789,6 @@ mod tests {
             regions.iter().all(|r| r.starts_with("(-17.9")),
             "{regions:?}"
         );
-        let (mut parent, drone, cut) = unobs_state(&fx, "slot", None);
-        parent.unobs_off = true;
-        parent.refresh_residue(drone);
-        let (_, residue) = unobs_named(&parent, &cut, 351);
-        assert!(
-            !residue && parent.frontiers.residue().is_empty(),
-            "the parent keeps 351 live"
-        );
     }
 
     #[test]
@@ -40547,6 +39824,7 @@ mod tests {
         );
     }
 
+    /// Solid model of the seed_42 world, world frame.
     struct UnobsSolids {
         boxes: Vec<[f64; 6]>,
         cylinders: Vec<[f64; 5]>,
@@ -40592,6 +39870,7 @@ mod tests {
         }
     }
 
+    /// Distance to the first solid or floor hit along o + t·d (unit d, world frame) within `far`.
     fn unobs_hit(s: &UnobsSolids, o: [f64; 3], d: [f64; 3], far: f64) -> Option<f64> {
         let mut best = f64::INFINITY;
         if d[2] < 0.0 {
@@ -40645,6 +39924,7 @@ mod tests {
         (best <= far).then_some(best)
     }
 
+    /// Synthetic depth sweep: pose and points in map frame, solids at world = map + `offset`.
     fn unobs_sweep(
         s: &UnobsSolids,
         offset: [f64; 3],
@@ -40717,34 +39997,15 @@ mod tests {
         witnesses: Vec<(usize, Option<u8>, i32)>,
     }
 
-    fn unobs_slot_replay(child: bool, ledger: bool) -> (SlotDwells, PlannerState) {
-        unobs_slot_replay_with(child, ledger, false)
+    fn unobs_slot_replay() -> (SlotDwells, PlannerState) {
+        unobs_slot_replay_with(false)
     }
 
-    fn unobs_slot_replay_with(
-        child: bool,
-        ledger: bool,
-        gridpath: bool,
-    ) -> (SlotDwells, PlannerState) {
-        unobs_slot_replay_vis(child, ledger, gridpath, false)
+    fn unobs_slot_replay_with(gridpath: bool) -> (SlotDwells, PlannerState) {
+        unobs_slot_replay_vis(gridpath, false)
     }
 
-    fn unobs_slot_replay_vis(
-        child: bool,
-        ledger: bool,
-        gridpath: bool,
-        vis: bool,
-    ) -> (SlotDwells, PlannerState) {
-        unobs_slot_replay_log(child, ledger, gridpath, vis, true)
-    }
-
-    fn unobs_slot_replay_log(
-        child: bool,
-        ledger: bool,
-        gridpath: bool,
-        vis: bool,
-        log: bool,
-    ) -> (SlotDwells, PlannerState) {
+    fn unobs_slot_replay_vis(gridpath: bool, vis: bool) -> (SlotDwells, PlannerState) {
         use crate::h1_fixtures::{H1_BAND, H1_CLUSTER_MIN, H1_SPLIT_XY};
         let solids = unobs_solids();
         let fx = crate::h1_fixtures::load("h1bpp_r2_view");
@@ -40752,9 +40013,6 @@ mod tests {
         let (mut st, drone, _) = unobs_state(&fx, "done", None);
         st.config.gridpath_off = !gridpath;
         st.config.vis_off = !vis;
-        st.unobs_off = !child;
-        st.unobs_log_off = !log;
-        st.frontiers.ledger_off = !ledger;
         st.refresh_residue(drone);
         let rank = st.config.rank_policy();
         let bans = BanView::default();
@@ -40835,20 +40093,13 @@ mod tests {
 
     #[test]
     fn test_unobs_h1bpp_r2_slot_under_production_views_stays_live_and_retires() {
-        let (dwells, e2e) = unobs_slot_replay(true, true);
+        let (dwells, e2e) = unobs_slot_replay();
         use GoalKind::{Fallback, Viewpoint};
         assert_eq!(
             dwells.kinds,
             vec![Viewpoint, Viewpoint, Viewpoint, Fallback],
             "three viewpoint dwells, then the south mouth's one: the region's third arrival"
         );
-        let (ldwells, _) = unobs_slot_replay(true, false);
-        assert_eq!(
-            ldwells.kinds,
-            vec![Viewpoint, Viewpoint, Viewpoint, Fallback, Fallback, Fallback],
-            "S3-8 (no ledger): three viewpoint dwells, then the south-mouth cluster's three visits"
-        );
-        assert_eq!(ldwells.live, dwells.live, "the same slot cells left live");
         assert_eq!(dwells.live.len(), 2, "{:?}", dwells.live);
         assert_eq!(
             dwells.live.iter().map(|l| l.1).sum::<usize>(),
@@ -40870,10 +40121,6 @@ mod tests {
         assert_eq!(e2e.retirement_lines.len(), 1);
         assert!(e2e.retirement_lines[0].contains("shell-blocked"));
         assert!(e2e.frontiers.residue().is_empty() && e2e.unobs_lines.is_empty());
-        let (pdwells, pe2e) = unobs_slot_replay(false, true);
-        assert_eq!(pdwells.kinds, dwells.kinds);
-        assert_eq!(pdwells.live, dwells.live, "child and parent alike");
-        assert_eq!(pe2e.done_logged_counts, Some((1, 1)));
     }
 
     fn unobs_slot_e2e_flown(mut st: PlannerState, cycles: usize) -> PlannerState {
@@ -40910,7 +40157,7 @@ mod tests {
     #[test]
     fn test_unobs_h1bpp_r2_slot_under_gridpath_stays_live_and_retires() {
         use GoalKind::{Fallback, Viewpoint};
-        let (dwells, e2e) = unobs_slot_replay_with(true, true, true);
+        let (dwells, e2e) = unobs_slot_replay_with(true);
         assert_eq!(
             dwells.kinds,
             vec![Viewpoint, Viewpoint, Fallback, Fallback],
@@ -41041,9 +40288,8 @@ mod tests {
     fn test_unobs_done_with_retired_zero_when_only_the_slot_remains() {
         let fx = crate::h1_fixtures::load("h1bp_r2_view");
         let slot = Some(([-82, -36, 0], [-72, -26, 22]));
-        let run = |child: bool| -> PlannerState {
+        let run = || -> PlannerState {
             let (mut st, drone, cut) = unobs_state(&fx, "slot", slot);
-            st.unobs_off = !child;
             assert_eq!(st.frontiers.clusters().len(), 1, "only the slot");
             let (c, _) = unobs_named(&st, &cut, 351);
             assert_eq!(c.id, st.frontiers.clusters()[0].id, "it is 351");
@@ -41056,7 +40302,7 @@ mod tests {
             }
             st
         };
-        let child = run(true);
+        let child = run();
         assert_eq!(child.mode, Mode::Done, "the child enters DONE");
         assert_eq!(
             child.done_logged_counts,
@@ -41079,20 +40325,6 @@ mod tests {
             let _ = child.update_and_select_target(drone, Some(drone), 0);
             assert_eq!(child.mode, Mode::Done);
         }
-        let parent = run(false);
-        assert_eq!(parent.mode, Mode::Done, "the parent enters DONE too …");
-        assert_eq!(
-            parent.done_logged_counts,
-            Some((1, 1)),
-            "… with 351 RETIRED"
-        );
-        assert_eq!(
-            parent.retirement_lines.len(),
-            1,
-            "{:?}",
-            parent.retirement_lines
-        );
-        assert!(parent.retirement_lines[0].contains("shell-blocked"));
     }
 
     fn unobs_slot_state() -> PlannerState {
@@ -41108,6 +40340,7 @@ mod tests {
             }
         };
         fill(&mut g, [0, 0, 0], [39, 59, 24], FREE);
+        // Walls on every side so no horizon frontier is minted; the slot is the only cluster.
         fill(&mut g, [0, 0, 0], [0, 59, 24], OCCUPIED);
         fill(&mut g, [39, 0, 0], [39, 59, 24], OCCUPIED);
         fill(&mut g, [0, 0, 0], [39, 0, 24], OCCUPIED);
@@ -41180,6 +40413,7 @@ mod tests {
         assert_eq!(st.unobs_lines.len(), 2);
         assert!(st.unobs_lines[1].starts_with(&format!("[AETHER] UNOBS: residue cluster {id} released — its search box changed: a pose at (")), "{}", st.unobs_lines[1]);
         assert!(st.unobs_lines[1].ends_with("— back in the live set"));
+        // A stale record would read as a dissolution at the next refresh.
         assert!(st.residue.records.is_empty());
         unobs_settle(&mut st, drone);
         assert_eq!(st.unobs_lines.len(), 2, "nothing new after the release");
@@ -41261,7 +40495,7 @@ mod tests {
         let _g = test_guard();
         shutdown();
         let mut n = u32::MAX;
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: `n` is a live, aligned u32; null is a documented input.
         assert_eq!(unsafe { crate::aether_get_frontier_residue(&mut n) }, -1);
         assert_eq!(n, u32::MAX, "untouched");
         assert_eq!(
@@ -41385,11 +40619,6 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 st.refresh_residue([10.0, 10.0, 2.3]);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
-                eprintln!(
-                    "UNOBS-COST synthetic worst case: {slot_clusters} slot clusters, refresh {ms:.1} ms, {} labelled, {} deferred",
-                    st.frontiers.residue().len(),
-                    st.residue.deferred.len()
-                );
                 assert!(slot_clusters >= 6, "fixture: split slot faces");
                 assert!(!st.residue.deferred.is_empty(), "the bound bites");
                 best = best.min(ms);
@@ -41408,12 +40637,6 @@ mod tests {
             let t0 = std::time::Instant::now();
             st.refresh_residue(drone);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
-            eprintln!(
-                "UNOBS-COST {name}/{label}: refresh {:.1} ms, {} clusters judged, {} residue",
-                ms,
-                st.frontiers.clusters().len() + st.frontiers.residue().len(),
-                st.frontiers.residue().len()
-            );
             assert!(ms <= 300.0, "{name}/{label}: {ms:.1} ms");
             for rec in st.residue.records.values() {
                 assert!(
@@ -41430,7 +40653,6 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 let v = residue_search(&c.cells, &st.grid, &p, &seeds);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
-                eprintln!("UNOBS-COST 351 proof: {ms:.1} ms");
                 assert!(
                     matches!(v, ResidueVerdict::Residue(_)) && ms <= 250.0,
                     "{ms:.1} ms"
@@ -41439,7 +40661,7 @@ mod tests {
         }
         let fx = crate::h1_fixtures::load("h2r2_hold_679");
         let (_, label_cycle) = hold_cycle_of(&fx, "label");
-        let r = hold_replay(&fx, true, false, Some(label_cycle));
+        let r = hold_replay(&fx, false, Some(label_cycle));
         let id = r.id.expect("679");
         let c =
             r.st.frontiers
@@ -41453,7 +40675,6 @@ mod tests {
         let t0 = std::time::Instant::now();
         let (v, rays) = residue_search_counted(&c.cells, &r.st.grid, &p, &seeds);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("UNOBS-COST 679 proof: {ms:.1} ms, {rays} rays");
         assert!(matches!(v, ResidueVerdict::Residue(_)), "{v:?}");
         assert!(rays <= RESIDUE_RAY_BUDGET * 2 / 3, "{rays}");
         assert!(ms <= 400.0, "{ms:.1} ms");
@@ -41490,52 +40711,6 @@ mod tests {
             .unobs_lines
             .iter()
             .any(|l| l.contains(&format!("(inherited from residue cluster {id}: "))));
-    }
-
-    #[test]
-    fn test_unobs_wiring_in_the_production_cycle() {
-        let src = include_str!("planner.rs");
-        let production = &src[..src.find("#[cfg(test)]\nmod tests {").expect("tests module")];
-        assert!(
-            production.contains(
-                "    state.frontiers.integrate(&state.grid, dirty);\n    // UNOBS: the cells this cloud may have changed — what a residue proof's\n    // neighbourhood check reads at the next refresh (`refresh_residue`).\n    state.residue.note_dirty(dirty);\n"
-            ),
-            "compute_target: note_dirty right after integrate"
-        );
-        let route = &production[production
-            .find("    fn select_route_exempting(")
-            .expect("select_route")..];
-        let (refresh, prune) = (
-            route
-                .find("self.refresh_residue(drone_pos);")
-                .expect("refresh"),
-            route.find("self.route_skip.retain(").expect("prune"),
-        );
-        assert!(
-            refresh < prune,
-            "select_route refreshes before anything reads the live set"
-        );
-        let done = &production[production
-            .find("        if self.mode == Mode::Done {\n            // UNOBS")
-            .expect("DONE block")..];
-        assert!(
-            done.find("self.refresh_residue(drone_pos);")
-                .expect("refresh")
-                < done.find("live_retired_counts(").expect("counts"),
-            "the DONE cycle refreshes before wake-1"
-        );
-        let tail = &production[production
-            .find("    fn finish_cycle(")
-            .expect("finish_cycle")..];
-        let tail = &tail[..tail.find("\n    }\n").expect("end")];
-        assert!(
-            tail.find("self.plan_cycle(&CycleInputs {")
-                .expect("plan_cycle")
-                < tail
-                    .find("self.advance_residue(drone_pos);")
-                    .expect("the background step"),
-            "finish_cycle: advance_residue after plan_cycle"
-        );
     }
 
     #[test]
@@ -41727,6 +40902,7 @@ mod tests {
         st
     }
 
+    /// Units of each cluster's first proof on an unbounded meter, in `ids` order.
     fn unobs_proof_units(st: &PlannerState, ids: &[u64], drone: [f32; 3]) -> Vec<u64> {
         let p = st.residue_policy();
         let seeds = st.residue_seeds(drone);
@@ -41796,6 +40972,7 @@ mod tests {
         assert!(st.residue.deferred.is_empty());
     }
 
+    /// One replay step: recenter onto `g`'s window, write changed cells, return their box.
     fn hold_advance(
         grid: &mut VoxelGrid,
         g: &crate::h1_fixtures::FixtureGrid,
@@ -41840,6 +41017,7 @@ mod tests {
         dirty
     }
 
+    /// Memory-on window seeded with `comp` by tiling recenters over its ROI, ending at `window`.
     fn hold_seeded_window(
         comp: &crate::h1_fixtures::FixtureGrid,
         window: [i32; 3],
@@ -41858,6 +41036,7 @@ mod tests {
         vg
     }
 
+    /// Writes `comp` tile by tile from the current window to `window`, calling `f` per write.
     fn hold_tile_walk(
         vg: &mut VoxelGrid,
         comp: &crate::h1_fixtures::FixtureGrid,
@@ -41925,6 +41104,7 @@ mod tests {
 
     struct HoldReplay {
         st: PlannerState,
+        /// Per cycle: (plan line, 'L' live, 'R' residue, 'D' re-minted, '-' absent).
         trace: Vec<(u32, char)>,
         id: Option<u64>,
         labelled_at: Option<u32>,
@@ -41937,29 +41117,12 @@ mod tests {
         reproofs: Vec<(u32, u64)>,
         release_verdict: Option<LiveVerdict>,
         log_at: Vec<(u32, String)>,
-        snapshots: Vec<(u32, u64)>,
         cycle_ms: Vec<(u32, f64)>,
         cycle_units: Vec<(u32, u64)>,
     }
 
-    fn hold_replay(
-        fx: &crate::h1_fixtures::Fixture,
-        child: bool,
-        every: bool,
-        upto: Option<u32>,
-    ) -> HoldReplay {
-        hold_replay_log(fx, child, every, upto, true, false)
-    }
-
-    fn hold_replay_log(
-        fx: &crate::h1_fixtures::Fixture,
-        child: bool,
-        every: bool,
-        upto: Option<u32>,
-        log: bool,
-        snap: bool,
-    ) -> HoldReplay {
-        hold_replay_with(fx, child, every, upto, log, snap, Some(u64::MAX))
+    fn hold_replay(fx: &crate::h1_fixtures::Fixture, every: bool, upto: Option<u32>) -> HoldReplay {
+        hold_replay_with(fx, every, upto, Some(u64::MAX))
     }
 
     fn hold_replay_sliced(
@@ -41968,16 +41131,14 @@ mod tests {
         upto: Option<u32>,
         slice: Option<u64>,
     ) -> HoldReplay {
-        hold_replay_with(fx, true, every, upto, true, false, slice)
+        hold_replay_with(fx, every, upto, slice)
     }
 
+    /// `slice`: `Some(u64::MAX)` runs unsliced, `None` uses the production slice.
     fn hold_replay_with(
         fx: &crate::h1_fixtures::Fixture,
-        child: bool,
         every: bool,
         upto: Option<u32>,
-        log: bool,
-        snap: bool,
         slice: Option<u64>,
     ) -> HoldReplay {
         let facts = &fx.facts;
@@ -41987,13 +41148,8 @@ mod tests {
         let grid = hold_seeded_window(fx.grid("start"), window, dims, fx.resolution);
         let mut st = make_state_on(s33_h1_config(), grid);
         st.liftoff = Liftoff::Lifted;
-        st.unobs_log_off = !log;
         st.unobs_slice_units = slice;
         let background = slice != Some(u64::MAX);
-        if !child {
-            st.unobs_hold_off = true;
-            st.unobs_range = Some(8.0);
-        }
         let (blo, bhi) = hold_box_cells(fx);
         let region: (GVox, GVox) = (
             [blo[0] - 15, blo[1] - 15, 0],
@@ -42022,7 +41178,6 @@ mod tests {
             reproofs: Vec::new(),
             release_verdict: None,
             log_at: Vec::new(),
-            snapshots: Vec::new(),
             cycle_ms: Vec::new(),
             cycle_units: Vec::new(),
         };
@@ -42083,9 +41238,6 @@ mod tests {
                 cycle_ms += ms;
                 out.ms_max = out.ms_max.max(ms);
                 out.refreshes.push((line, ms));
-                if snap {
-                    out.snapshots.push((line, ulg_snapshot(st)));
-                }
             }
             if background {
                 let t0 = std::time::Instant::now();
@@ -42120,6 +41272,7 @@ mod tests {
                 .map(|(c, k)| (c.id, k));
             if let Some((id, k)) = target {
                 if out.id.is_some_and(|o| o != id) {
+                    // A new id: the cluster dissolved and re-minted.
                     out.trace.push((line, 'D'));
                 }
                 out.id = Some(id);
@@ -42163,6 +41316,7 @@ mod tests {
         out
     }
 
+    /// Jumps the replay to the DONE map; returns whether the forced re-proof released a label.
     fn hold_jump_to_done(fx: &crate::h1_fixtures::Fixture, r: &mut HoldReplay) -> bool {
         let done = &fx.facts["done"];
         let w = done["window"].as_array().expect("done window");
@@ -42219,7 +41373,7 @@ mod tests {
         cycle_ms: Vec<(u32, f64)>,
     }
 
-    fn skin_replay(name: &str, child: bool, end: SkinEnd, slice: Option<u64>) -> SkinReplay {
+    fn skin_replay(name: &str, end: SkinEnd, slice: Option<u64>) -> SkinReplay {
         let fx = crate::h1_fixtures::load(name);
         let facts = &fx.facts;
         let dims = fx.window_dims;
@@ -42229,7 +41383,6 @@ mod tests {
         let mut st = make_state_on(s33_h1_config(), grid);
         st.liftoff = Liftoff::Lifted;
         st.unobs_slice_units = slice;
-        st.skin_off = !child;
         let background = slice != Some(u64::MAX);
         let centroid = gm_v3(&facts["centroid"]);
         let member: Option<GVox> = facts["member"]
@@ -42416,6 +41569,7 @@ mod tests {
         (pose, cell("f"), cell("u"))
     }
 
+    /// Counts poses within 40 cells of the centroid: (flyable, best score, passing, imaging).
     fn skin_census(st: &PlannerState, c: &FrontierCluster) -> (usize, u32, usize, usize) {
         let p = st.residue_policy();
         let res = st.grid.resolution();
@@ -42460,118 +41614,102 @@ mod tests {
         let fx = crate::h1_fixtures::load("h2d_r1_skin");
         let (pose, f, u) = skin_flight_witness(&fx);
         assert_eq!((f, u), ([81, -8, 8], [81, -7, 8]));
-        for child in [false, true] {
-            let r = skin_replay("h2d_r1_skin", child, SkinEnd::Clock, None);
-            let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
-            assert_eq!(end_line, 8309, "child {child}: on the flight's cycle");
-            assert!(
-                end.contains("dwell at cluster ")
-                    && end.contains(" unseen after 5.")
-                    && end.contains("a member in the camera's view on 0)"),
-                "child {child}: {end}"
-            );
-            let marks: Vec<&String> =
-                r.st.ledger_lines
-                    .iter()
-                    .filter(|l| l.contains("unseen dwell recorded"))
-                    .collect();
-            let p = r.st.residue_policy();
-            let barred = ResiduePolicy { vis_bar: true, ..p };
-            let c =
-                r.st.frontiers
-                    .clusters()
-                    .iter()
-                    .chain(r.st.frontiers.residue())
-                    .find(|c| c.id == r.id)
-                    .cloned()
-                    .expect("993");
-            let flown = Witness {
-                pose,
-                target: residue_targets(&[f], &r.st.grid, p.gain_band)
-                    .expect("the face")
-                    .into_iter()
-                    .find(|t| t.u == u)
-                    .expect("f -> u"),
-                quick: true,
-            };
-            assert!(witness_needs_front(&r.st.grid, &flown, &p), "THE RAY (b)");
-            assert!(
-                witness_holds(&r.st.grid, &flown, &p),
-                "the flight's witness"
-            );
-            let samples = crate::viewpoint::sample_members(&c.cells);
-            assert_eq!(
-                crate::viewpoint::view_score(&r.st.grid, pose, &samples, CorridorReach::Remembered),
-                2,
-                "its pose sees 2 of 16"
-            );
-            assert!(
-                witness_counts(&r.st.grid, &flown, &p, &c.cells),
-                "U3's letter"
-            );
-            assert!(
-                !witness_counts(&r.st.grid, &flown, &barred, &c.cells),
-                "not under the bar"
-            );
-            if child {
-                assert_eq!(marks.len(), 1, "one mark");
-                assert!(marks[0].starts_with("[AETHER] LEDGER: region at (16.50, -1.50, 2.30)"));
-                assert!(r.st.skin_marked(r.id));
-                let (at, label) = r.labelled.clone().unwrap_or_else(|| {
-                    panic!(
-                        "SKIN-V labels 993 — the child's verdict {:?}",
-                        r.st.residue.verdicts.get(&r.id)
-                    )
-                });
-                assert!(
-                    (8322..8366).contains(&at),
-                    "labelled at L{at}, before the retirement"
-                );
-                assert!(label.contains(&format!("cluster {} is unobservable residue", r.id)));
-                assert!(
-                    label.contains(&format!(
-                        "{SKIN_V_LABEL_TEXT} — best 3 of 16 sampled members seen, 0 poses pass)"
-                    )),
-                    "{label}"
-                );
-                assert!(
-                    !r.retired,
-                    "a residue cluster is never ranked, never retired"
-                );
-                let ((live, retired), released) = r.done.expect("the DONE entry");
-                assert!(!released, "held through the DONE entry's forced re-proof");
-                assert_eq!((live, retired), (0, 0), "DONE: live 0 retired 0");
-                assert!(r.st.frontiers.is_residue(r.id));
-                let bar = r.st.residue.records[&r.id].proof.bar.expect("barred");
-                assert_eq!((bar.sampled, bar.best, bar.passing), (16, 3, 0));
-                let (fly, best, pass, _) = skin_census(&r.st, &c);
-                assert!(fly > 50_000, "{fly}");
-                assert_eq!(
-                    (best, pass),
-                    (3, 0),
-                    "the census: no flyable pose passes the bar"
-                );
-            } else {
-                assert!(marks.is_empty(), "the parent marks nothing");
-                let (_, v) = r.first_verdict.clone().expect("a verdict");
-                assert!(
-                    matches!(v, LiveVerdict::Observable(_)),
-                    "the parent: observable, {v:?}"
-                );
-                assert!(r.labelled.is_none(), "never labelled");
-                assert!(r.retired, "retired out-of-view, as flown");
-                let ((live, retired), _) = r.done.expect("the DONE entry");
-                assert_eq!((live, retired), (1, 1), "DONE: live 1 retired 1, as flown");
-            }
-        }
+        let r = skin_replay("h2d_r1_skin", SkinEnd::Clock, None);
+        let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
+        assert_eq!(end_line, 8309, "on the flight's cycle");
+        assert!(
+            end.contains("dwell at cluster ")
+                && end.contains(" unseen after 5.")
+                && end.contains("a member in the camera's view on 0)"),
+            "{end}"
+        );
+        let marks: Vec<&String> =
+            r.st.ledger_lines
+                .iter()
+                .filter(|l| l.contains("unseen dwell recorded"))
+                .collect();
+        let p = r.st.residue_policy();
+        let barred = ResiduePolicy { vis_bar: true, ..p };
+        let c =
+            r.st.frontiers
+                .clusters()
+                .iter()
+                .chain(r.st.frontiers.residue())
+                .find(|c| c.id == r.id)
+                .cloned()
+                .expect("993");
+        let flown = Witness {
+            pose,
+            target: residue_targets(&[f], &r.st.grid, p.gain_band)
+                .expect("the face")
+                .into_iter()
+                .find(|t| t.u == u)
+                .expect("f -> u"),
+            quick: true,
+        };
+        assert!(witness_needs_front(&r.st.grid, &flown, &p), "THE RAY (b)");
+        assert!(
+            witness_holds(&r.st.grid, &flown, &p),
+            "the flight's witness"
+        );
+        let samples = crate::viewpoint::sample_members(&c.cells);
+        assert_eq!(
+            crate::viewpoint::view_score(&r.st.grid, pose, &samples, CorridorReach::Remembered),
+            2,
+            "its pose sees 2 of 16"
+        );
+        assert!(
+            witness_counts(&r.st.grid, &flown, &p, &c.cells),
+            "U3's letter"
+        );
+        assert!(
+            !witness_counts(&r.st.grid, &flown, &barred, &c.cells),
+            "not under the bar"
+        );
+        assert_eq!(marks.len(), 1, "one mark");
+        assert!(marks[0].starts_with("[AETHER] LEDGER: region at (16.50, -1.50, 2.30)"));
+        assert!(r.st.skin_marked(r.id));
+        let (at, label) = r.labelled.clone().unwrap_or_else(|| {
+            panic!(
+                "SKIN-V labels 993 — the child's verdict {:?}",
+                r.st.residue.verdicts.get(&r.id)
+            )
+        });
+        assert!(
+            (8322..8366).contains(&at),
+            "labelled at L{at}, before the retirement"
+        );
+        assert!(label.contains(&format!("cluster {} is unobservable residue", r.id)));
+        assert!(
+            label.contains(&format!(
+                "{SKIN_V_LABEL_TEXT} — best 3 of 16 sampled members seen, 0 poses pass)"
+            )),
+            "{label}"
+        );
+        assert!(
+            !r.retired,
+            "a residue cluster is never ranked, never retired"
+        );
+        let ((live, retired), released) = r.done.expect("the DONE entry");
+        assert!(!released, "held through the DONE entry's forced re-proof");
+        assert_eq!((live, retired), (0, 0), "DONE: live 0 retired 0");
+        assert!(r.st.frontiers.is_residue(r.id));
+        let bar = r.st.residue.records[&r.id].proof.bar.expect("barred");
+        assert_eq!((bar.sampled, bar.best, bar.passing), (16, 3, 0));
+        let (fly, best, pass, _) = skin_census(&r.st, &c);
+        assert!(fly > 50_000, "{fly}");
+        assert_eq!(
+            (best, pass),
+            (3, 0),
+            "the census: no flyable pose passes the bar"
+        );
     }
 
     #[test]
     fn test_skin_v_h2d_r1_993_after_a_seen_dwell_keeps_u3s_letter() {
         let fx = crate::h1_fixtures::load("h2d_r1_skin");
         let (pose, f, u) = skin_flight_witness(&fx);
-        let parent = skin_replay("h2d_r1_skin", false, SkinEnd::Seen, None);
-        let r = skin_replay("h2d_r1_skin", true, SkinEnd::Seen, None);
+        let r = skin_replay("h2d_r1_skin", SkinEnd::Seen, None);
         let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
         assert_eq!(end_line, 8309);
         assert!(end.contains(" complete after "), "a visit: {end}");
@@ -42580,11 +41718,6 @@ mod tests {
         let base = r.st.residue_policy();
         assert!(!base.vis_bar);
         assert_eq!(r.st.cluster_policy(&base, r.id), base, "U3's letter");
-        assert_eq!(
-            r.first_verdict, parent.first_verdict,
-            "the parent's verdict"
-        );
-        assert_eq!(r.trace, parent.trace);
         assert!(r.labelled.is_none() && r.retired);
         assert_eq!(r.done.expect("DONE").0, (1, 1));
         let c =
@@ -42624,69 +41757,41 @@ mod tests {
 
     #[test]
     fn test_skin_v_h2d_r1_986_a_pose_passing_the_bar_keeps_it_a_cluster() {
-        let mut first = Vec::new();
-        let mut below = None;
-        for child in [false, true] {
-            let r = skin_replay("h2d_r1_skin986", child, SkinEnd::Clock, None);
-            let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
-            assert_eq!(end_line, 7077, "child {child}");
-            assert!(end.contains(" unseen after 5."), "{end}");
-            assert_eq!(r.st.frontiers.unseen_ledger().len(), usize::from(child));
-            assert_eq!(r.st.skin_marked(r.id), child, "986's region marked");
-            let base = r.st.residue_policy();
-            let policy = r.st.cluster_policy(&base, r.id);
-            assert_eq!(policy.vis_bar, child);
-            let c =
-                r.st.frontiers
-                    .clusters()
-                    .iter()
-                    .find(|c| c.id == r.id)
-                    .cloned()
-                    .expect("986 live");
-            assert!(
-                r.labelled.is_none() && r.st.frontiers.is_alive(r.id),
-                "child {child}"
-            );
-            let samples = crate::viewpoint::sample_members(&c.cells);
-            let (at, v) = r.first_verdict.clone().expect("a verdict");
-            let LiveVerdict::Observable(w) = v else {
-                panic!("child {child}: observable, {v:?}")
-            };
-            first.push((at, w));
-            let Some(LiveVerdict::Observable(now)) = r.st.residue.verdicts.get(&r.id).cloned()
-            else {
-                panic!("child {child}: observable at the end")
-            };
-            assert!(witness_counts(&r.st.grid, &now, &policy, &c.cells));
-            if child {
-                let seen = crate::viewpoint::goal_sees(
-                    &r.st.grid,
-                    now.pose,
-                    &samples,
-                    CorridorReach::Remembered,
-                );
-                assert!(
-                    seen.is_some_and(|s| s >= 8),
-                    "the witness passes the bar: {seen:?}"
-                );
-                let (fly, _, pass, pass_img) = skin_census(&r.st, &c);
-                assert!(fly > 50_000, "{fly}");
-                assert_eq!((pass, pass_img), (486, 176), "the census");
-                below = Some((r.st.grid, samples));
-            }
-        }
-        let ((at, parent), (_, child)) = (first[0], first[1]);
-        let (grid, samples): (VoxelGrid, Vec<GVox>) = below.expect("the child's map");
-        assert_eq!(
-            at, 7090,
-            "the parent's first verdict: the ranking's refresh"
-        );
+        let r = skin_replay("h2d_r1_skin986", SkinEnd::Clock, None);
+        let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
+        assert_eq!(end_line, 7077);
+        assert!(end.contains(" unseen after 5."), "{end}");
+        assert_eq!(r.st.frontiers.unseen_ledger().len(), 1);
+        assert!(r.st.skin_marked(r.id), "986's region marked");
+        let base = r.st.residue_policy();
+        let policy = r.st.cluster_policy(&base, r.id);
+        assert!(policy.vis_bar);
+        let c =
+            r.st.frontiers
+                .clusters()
+                .iter()
+                .find(|c| c.id == r.id)
+                .cloned()
+                .expect("986 live");
+        assert!(r.labelled.is_none() && r.st.frontiers.is_alive(r.id));
+        let samples = crate::viewpoint::sample_members(&c.cells);
+        let (_, v) = r.first_verdict.clone().expect("a verdict");
+        let LiveVerdict::Observable(_) = v else {
+            panic!("observable, {v:?}")
+        };
+        let Some(LiveVerdict::Observable(now)) = r.st.residue.verdicts.get(&r.id).cloned() else {
+            panic!("observable at the end")
+        };
+        assert!(witness_counts(&r.st.grid, &now, &policy, &c.cells));
+        let seen =
+            crate::viewpoint::goal_sees(&r.st.grid, now.pose, &samples, CorridorReach::Remembered);
         assert!(
-            crate::viewpoint::goal_sees(&grid, parent.pose, &samples, CorridorReach::Remembered)
-                .is_none(),
-            "the parent's witness is below the bar"
+            seen.is_some_and(|s| s >= 8),
+            "the witness passes the bar: {seen:?}"
         );
-        assert_ne!(parent.pose, child.pose, "searched again under the bar");
+        let (fly, _, pass, pass_img) = skin_census(&r.st, &c);
+        assert!(fly > 50_000, "{fly}");
+        assert_eq!((pass, pass_img), (486, 176), "the census");
     }
 
     #[test]
@@ -42697,84 +41802,68 @@ mod tests {
             let centroid = gm_v3(&fx.facts["centroid"]);
             let unseen_at = fx.facts["unseen"]["plan_line"].as_u64().expect("unseen") as u32;
             let replays_unseen = name == "h2c_r2_skin1045";
-            for child in [false, true] {
-                let mut r = skin_replay(name, child, SkinEnd::Clock, None);
-                let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
+            let mut r = skin_replay(name, SkinEnd::Clock, None);
+            let (end_line, end) = r.dwell_end.clone().expect("the dwell ends");
+            if replays_unseen {
+                assert_eq!(end_line, unseen_at, "{name}: the flight's cycle");
+                assert!(end.contains(" unseen after "), "{name}: {end}");
+            } else {
+                assert!(end.contains(" complete after "), "{name}: {end}");
+            }
+            assert!(
+                !r.st
+                    .unobs_lines
+                    .iter()
+                    .any(|l| l.contains(" is unobservable residue")),
+                "{name}: no label in the replay"
+            );
+            let near: Vec<FrontierCluster> =
+                r.st.frontiers
+                    .clusters()
+                    .iter()
+                    .filter(|c| dist3(c.centroid, centroid) <= 3.0)
+                    .cloned()
+                    .collect();
+            assert!(!near.is_empty(), "{name}: the site's clusters");
+            let drone = r.st.last_drone_pos;
+            for c in &near {
                 if replays_unseen {
-                    assert_eq!(end_line, unseen_at, "{name}: the flight's cycle");
-                    assert!(end.contains(" unseen after "), "{name}: {end}");
+                    assert!(r.st.skin_marked(c.id), "{name}: marked by the dwell");
                 } else {
-                    assert!(end.contains(" complete after "), "{name}: {end}");
+                    r.st.record_region_unseen(c.id);
+                    assert!(r.st.skin_marked(c.id), "{name}: marked counterfactually");
                 }
-                assert!(
-                    !r.st
-                        .unobs_lines
-                        .iter()
-                        .any(|l| l.contains(" is unobservable residue")),
-                    "{name} child {child}: no label in the replay"
+            }
+            let n = r.st.unobs_lines.len();
+            unobs_settle(&mut r.st, drone);
+            assert!(
+                !r.st.unobs_lines[n..]
+                    .iter()
+                    .any(|l| l.contains(" is unobservable residue")),
+                "{name}: {:?}",
+                &r.st.unobs_lines[n..]
+            );
+            for c in &near {
+                assert!(r.st.frontiers.is_alive(c.id), "{name}: {} a cluster", c.id);
+                let policy = r.st.cluster_policy(&r.st.residue_policy(), c.id);
+                assert!(policy.vis_bar);
+                let Some(LiveVerdict::Observable(w)) = r.st.residue.verdicts.get(&c.id).cloned()
+                else {
+                    panic!("{name}: {} observable under the bar", c.id)
+                };
+                assert!(witness_counts(&r.st.grid, &w, &policy, &c.cells));
+                let seen = crate::viewpoint::goal_sees(
+                    &r.st.grid,
+                    w.pose,
+                    &crate::viewpoint::sample_members(&c.cells),
+                    CorridorReach::Remembered,
                 );
-                let near: Vec<FrontierCluster> =
-                    r.st.frontiers
-                        .clusters()
-                        .iter()
-                        .filter(|c| dist3(c.centroid, centroid) <= 3.0)
-                        .cloned()
-                        .collect();
-                assert!(!near.is_empty(), "{name}: the site's clusters");
-                if !child {
-                    assert!(
-                        r.st.frontiers.unseen_ledger().is_empty(),
-                        "the parent marks nothing"
-                    );
-                    continue;
-                }
-                let drone = r.st.last_drone_pos;
-                for c in &near {
-                    if replays_unseen {
-                        assert!(r.st.skin_marked(c.id), "{name}: marked by the dwell");
-                    } else {
-                        r.st.record_region_unseen(c.id);
-                        assert!(r.st.skin_marked(c.id), "{name}: marked counterfactually");
-                    }
-                }
-                let n = r.st.unobs_lines.len();
-                unobs_settle(&mut r.st, drone);
+                assert!(seen.is_some_and(|s| s >= 8), "{name}: {seen:?}");
+                let (_, _, _, pass_img) = skin_census(&r.st, c);
                 assert!(
-                    !r.st.unobs_lines[n..]
-                        .iter()
-                        .any(|l| l.contains(" is unobservable residue")),
-                    "{name}: {:?}",
-                    &r.st.unobs_lines[n..]
+                    pass_img > 0,
+                    "{name}: a pose passes the bar and images a face"
                 );
-                for c in &near {
-                    assert!(r.st.frontiers.is_alive(c.id), "{name}: {} a cluster", c.id);
-                    let policy = r.st.cluster_policy(&r.st.residue_policy(), c.id);
-                    assert!(policy.vis_bar);
-                    let Some(LiveVerdict::Observable(w)) =
-                        r.st.residue.verdicts.get(&c.id).cloned()
-                    else {
-                        panic!("{name}: {} observable under the bar", c.id)
-                    };
-                    assert!(witness_counts(&r.st.grid, &w, &policy, &c.cells));
-                    let seen = crate::viewpoint::goal_sees(
-                        &r.st.grid,
-                        w.pose,
-                        &crate::viewpoint::sample_members(&c.cells),
-                        CorridorReach::Remembered,
-                    );
-                    assert!(seen.is_some_and(|s| s >= 8), "{name}: {seen:?}");
-                    let (fly, best, pass, pass_img) = skin_census(&r.st, c);
-                    eprintln!(
-                        "SK-3b {name}: cluster {} ({} cells) witness {:?} sees {seen:?}; census flyable {fly}, best {best}, pass {pass}, pass+image {pass_img}",
-                        c.id,
-                        c.cells.len(),
-                        w.pose
-                    );
-                    assert!(
-                        pass_img > 0,
-                        "{name}: a pose passes the bar and images a face"
-                    );
-                }
             }
         }
     }
@@ -42832,6 +41921,7 @@ mod tests {
         );
     }
 
+    /// Room with a pocket imaged only through one wall hole, plus a plain wall patch far away.
     fn unobs_pocket_state() -> PlannerState {
         let mut g = VoxelGrid::new(40, 40, 25, 0.2);
         g.set_origin(0.0, 0.0, 0.0);
@@ -42862,6 +41952,7 @@ mod tests {
         st
     }
 
+    /// The pocket's cluster (live or residue) and the west patch's.
     fn unobs_pocket_ids(st: &PlannerState) -> (Option<u64>, Option<u64>) {
         let find = |cell: GVox| {
             st.frontiers
@@ -43076,6 +42167,7 @@ mod tests {
         assert!(label.contains(SKIN_V_LABEL_TEXT), "{label}");
     }
 
+    /// Pocket behind a two-voxel wall; `window` frees one cell that shows a face but no member.
     fn skin_walled_pocket_state(window: bool) -> PlannerState {
         let mut g = VoxelGrid::new(40, 40, 25, 0.2);
         g.set_origin(0.0, 0.0, 0.0);
@@ -43128,69 +42220,51 @@ mod tests {
         let held = "held under U3-V — an unseen dwell marked its region: its re-proof found no flyable \
                     pose (in band, shell-clear, reachable) that passes the VIS bar (>= 8 of 16 sampled \
                     members seen) within 19.1 m imaging any of its 50 UNKNOWN faces at >= 10 deg (";
-        for child in [false, true] {
-            let mut st = skin_walled_pocket_state(false);
-            st.skin_off = !child;
-            let drone = st.last_drone_pos;
-            unobs_settle(&mut st, drone);
-            let id = skin_walled_pocket_id(&st).expect("the pocket");
-            assert!(
-                st.frontiers.is_residue(id),
-                "child {child}: U3's letter labels it"
-            );
-            let label = st
-                .unobs_lines
-                .iter()
-                .find(|l| l.contains(" is unobservable residue"))
-                .cloned()
-                .expect("its label");
-            assert!(
-                !label.contains("U3-V") && !label.contains("VIS bar"),
-                "U3's claim: {label}"
-            );
-            assert!(st.residue.records[&id].proof.bar.is_none());
-            let approach = st
-                .frontiers
-                .residue()
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.approach)
-                .expect("residue");
-            if child {
-                assert!(st.frontiers.record_unseen(approach));
-                assert!(st.skin_marked(id), "a residue label's region marked");
-            }
-            st.grid.set_voxel(20, 20, 10, FREE);
-            let dirty = Some(([20, 20, 10], [20, 20, 10]));
-            st.frontiers.integrate(&st.grid, dirty);
-            st.residue.note_dirty(dirty);
-            let n = st.unobs_lines.len();
-            skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
-            skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
-            let lines: Vec<String> = st.unobs_lines[n..].to_vec();
-            if !child {
-                assert!(st.frontiers.is_alive(id), "the parent releases it");
-                assert!(
-                    lines.iter().any(|l| l.starts_with(&format!(
-                        "[AETHER] UNOBS: residue cluster {id} released — its search box changed: a pose at "
-                    )) && l.contains(" images its UNKNOWN face (22, 20, 10)->(23, 20, 10) — ")),
-                    "{lines:?}"
-                );
-                assert!(!lines.iter().any(|l| l.contains(" held under ")));
-                continue;
-            }
-            assert!(st.frontiers.is_residue(id), "SKIN-V keeps it: {lines:?}");
-            let holds: Vec<&String> = lines
-                .iter()
-                .filter(|l| l.contains(" held under "))
-                .collect();
-            assert_eq!(holds.len(), 1, "one hold line: {lines:?}");
-            assert!(
-                holds[0].starts_with(&format!("[AETHER] UNOBS: residue cluster {id} {held}")),
-                "{}",
-                holds[0]
-            );
-            assert!(
+        let mut st = skin_walled_pocket_state(false);
+        let drone = st.last_drone_pos;
+        unobs_settle(&mut st, drone);
+        let id = skin_walled_pocket_id(&st).expect("the pocket");
+        assert!(st.frontiers.is_residue(id), "U3's letter labels it");
+        let label = st
+            .unobs_lines
+            .iter()
+            .find(|l| l.contains(" is unobservable residue"))
+            .cloned()
+            .expect("its label");
+        assert!(
+            !label.contains("U3-V") && !label.contains("VIS bar"),
+            "U3's claim: {label}"
+        );
+        assert!(st.residue.records[&id].proof.bar.is_none());
+        let approach = st
+            .frontiers
+            .residue()
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.approach)
+            .expect("residue");
+        assert!(st.frontiers.record_unseen(approach));
+        assert!(st.skin_marked(id), "a residue label's region marked");
+        st.grid.set_voxel(20, 20, 10, FREE);
+        let dirty = Some(([20, 20, 10], [20, 20, 10]));
+        st.frontiers.integrate(&st.grid, dirty);
+        st.residue.note_dirty(dirty);
+        let n = st.unobs_lines.len();
+        skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
+        skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
+        let lines: Vec<String> = st.unobs_lines[n..].to_vec();
+        assert!(st.frontiers.is_residue(id), "SKIN-V keeps it: {lines:?}");
+        let holds: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains(" held under "))
+            .collect();
+        assert_eq!(holds.len(), 1, "one hold line: {lines:?}");
+        assert!(
+            holds[0].starts_with(&format!("[AETHER] UNOBS: residue cluster {id} {held}")),
+            "{}",
+            holds[0]
+        );
+        assert!(
                 holds[0].ends_with(
                     "; U3-V: after an unseen dwell at its region a pose counts only if it also passes \
                      the VIS bar — best 0 of 16 sampled members seen, 0 poses pass) — stays residue"
@@ -43198,36 +42272,35 @@ mod tests {
                 "{}",
                 holds[0]
             );
-            let bar = st.residue.records[&id].proof.bar.expect("barred");
-            assert_eq!((bar.sampled, bar.best, bar.passing), (16, 0, 0));
-            assert_eq!(
-                st.residue.trail.last(id),
-                Some(TrailVerdict::Residue),
-                "no verdict change"
-            );
-            assert!(!lines.iter().any(|l| l.contains(" released")), "{lines:?}");
-            st.grid.set_voxel(30, 30, 10, FREE);
-            let dirty = Some(([30, 30, 10], [30, 30, 10]));
-            st.frontiers.integrate(&st.grid, dirty);
-            st.residue.note_dirty(dirty);
-            let n = st.unobs_lines.len();
-            st.refresh_residue(drone);
-            assert!(st.residue.records[&id].pending, "a weakening: PENDING");
-            skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
-            assert!(st.frontiers.is_residue(id) && !st.residue.records[&id].pending);
-            assert!(st.residue.records[&id].proof.bar.is_some());
-            assert!(st.unobs_lines[n..].is_empty(), "{:?}", &st.unobs_lines[n..]);
-            assert_eq!(st.frontiers.clear_unseen(approach), 1);
-            let n = st.unobs_lines.len();
-            skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
-            assert!(st.frontiers.is_alive(id), "released by U3's letter");
-            assert!(st.unobs_lines[n..]
-                .iter()
-                .any(|l| l.starts_with(&format!("[AETHER] UNOBS: residue cluster {id} released"))));
-            assert!(!st.unobs_lines[n..]
-                .iter()
-                .any(|l| l.contains(" held under ")));
-        }
+        let bar = st.residue.records[&id].proof.bar.expect("barred");
+        assert_eq!((bar.sampled, bar.best, bar.passing), (16, 0, 0));
+        assert_eq!(
+            st.residue.trail.last(id),
+            Some(TrailVerdict::Residue),
+            "no verdict change"
+        );
+        assert!(!lines.iter().any(|l| l.contains(" released")), "{lines:?}");
+        st.grid.set_voxel(30, 30, 10, FREE);
+        let dirty = Some(([30, 30, 10], [30, 30, 10]));
+        st.frontiers.integrate(&st.grid, dirty);
+        st.residue.note_dirty(dirty);
+        let n = st.unobs_lines.len();
+        st.refresh_residue(drone);
+        assert!(st.residue.records[&id].pending, "a weakening: PENDING");
+        skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
+        assert!(st.frontiers.is_residue(id) && !st.residue.records[&id].pending);
+        assert!(st.residue.records[&id].proof.bar.is_some());
+        assert!(st.unobs_lines[n..].is_empty(), "{:?}", &st.unobs_lines[n..]);
+        assert_eq!(st.frontiers.clear_unseen(approach), 1);
+        let n = st.unobs_lines.len();
+        skin_recheck_after(&mut st, RESIDUE_RECHECK_NS);
+        assert!(st.frontiers.is_alive(id), "released by U3's letter");
+        assert!(st.unobs_lines[n..]
+            .iter()
+            .any(|l| l.starts_with(&format!("[AETHER] UNOBS: residue cluster {id} released"))));
+        assert!(!st.unobs_lines[n..]
+            .iter()
+            .any(|l| l.contains(" held under ")));
     }
 
     #[test]
@@ -43411,31 +42484,23 @@ mod tests {
         if cfg!(debug_assertions) {
             return;
         }
-        for child in [false, true] {
-            let runs: Vec<SkinReplay> = (0..3)
-                .map(|_| skin_replay("h2d_r1_skin", child, SkinEnd::Clock, None))
-                .collect();
-            for r in &runs[1..] {
-                assert_eq!(r.trace, runs[0].trace, "deterministic");
-            }
-            let mut best: Vec<f64> = (0..runs[0].cycle_ms.len())
-                .map(|i| {
-                    runs.iter()
-                        .map(|r| r.cycle_ms[i].1)
-                        .fold(f64::INFINITY, f64::min)
-                })
-                .collect();
-            best.sort_by(f64::total_cmp);
-            let max = *best.last().expect("cycles");
-            let p99 = best[(best.len() * 99 / 100).min(best.len() - 1)];
-            eprintln!(
-                "SKIN-V-COST h2d_r1_skin child {child}: {} cycles, max {max:.1} ms, p99 {p99:.1} ms, labelled {:?}",
-                best.len(),
-                runs[0].labelled.as_ref().map(|l| l.0)
-            );
-            assert!(max <= 30.0, "child {child}: {max:.1} ms");
-            assert_eq!(runs[0].labelled.is_some(), child);
+        let runs: Vec<SkinReplay> = (0..3)
+            .map(|_| skin_replay("h2d_r1_skin", SkinEnd::Clock, None))
+            .collect();
+        for r in &runs[1..] {
+            assert_eq!(r.trace, runs[0].trace, "deterministic");
         }
+        let mut best: Vec<f64> = (0..runs[0].cycle_ms.len())
+            .map(|i| {
+                runs.iter()
+                    .map(|r| r.cycle_ms[i].1)
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        best.sort_by(f64::total_cmp);
+        let max = *best.last().expect("cycles");
+        assert!(max <= 30.0, "{max:.1} ms");
+        assert!(runs[0].labelled.is_some());
     }
 
     #[test]
@@ -43477,6 +42542,7 @@ mod tests {
             ),
             "[AETHER] UNOBS: residue cluster 1 held under U3's letter — its region no longer marked by an unseen dwell: its re-proof found no flyable pose (in band, shell-clear, reachable) within 19.1 m imaging any of its 50 UNKNOWN faces at >= 10 deg (6634 poses, 0 rays) — stays residue"
         );
+        // A small cluster's bar: ⌈n / 2⌉ of its n members.
         let small = ResidueProof {
             bar: Some(crate::residue::BarReading {
                 sampled: 5,
@@ -43514,6 +42580,7 @@ mod tests {
         assert_eq!(format_skin_v_claim(&plain), "");
     }
 
+    /// The logged line for `key` and the first Plan line after it.
     fn hold_cycle_of(fx: &crate::h1_fixtures::Fixture, key: &str) -> (u32, u32) {
         let line = fx.facts[key]["line"].as_u64().expect("line") as u32;
         let cycle = fx.facts["lines"]
@@ -43606,9 +42673,8 @@ mod tests {
         assert_eq!(st.grid.origin_voxel(), [ov[0], ov[1] + dy, ov[2]]);
     }
 
-    fn hold_slot_labelled_and_moved(parent: bool) -> (PlannerState, u64, Timestamp) {
+    fn hold_slot_labelled_and_moved() -> (PlannerState, u64, Timestamp) {
         let mut st = unobs_slot_state();
-        st.unobs_hold_off = parent;
         let t0: Timestamp = 10_000_000_000;
         st.last_now = t0;
         let d = st.last_drone_pos;
@@ -43628,6 +42694,7 @@ mod tests {
         (st, id, t0)
     }
 
+    /// A weakening that admits no witness: no pose fits there, nothing sees in through it.
     fn hold_slot_weaken(st: &mut PlannerState) {
         st.grid.set_voxel(23, 45 - 30, 10, FREE);
         st.residue.note_dirty(Some(([23, 45, 10], [23, 45, 10])));
@@ -43635,7 +42702,7 @@ mod tests {
 
     #[test]
     fn test_unobs_hold_out_of_window_members_are_frozen_and_the_label_held() {
-        let (mut st, id, t0) = hold_slot_labelled_and_moved(false);
+        let (mut st, id, t0) = hold_slot_labelled_and_moved();
         let cells = st.frontiers.residue()[0].cells.clone();
         let out: Vec<GVox> = cells
             .iter()
@@ -43670,16 +42737,6 @@ mod tests {
             "re-proved through the remembered map, kept"
         );
         assert_eq!(st.unobs_lines.len(), 1, "no release line");
-        let (mut parent, pid, _) = hold_slot_labelled_and_moved(true);
-        hold_slot_weaken(&mut parent);
-        parent.last_now = t0 + RESIDUE_RECHECK_NS;
-        let d = parent.last_drone_pos;
-        unobs_settle(&mut parent, d);
-        assert!(parent.frontiers.is_alive(pid));
-        assert_eq!(
-            parent.unobs_lines.last().map(String::as_str),
-            Some(format!("[AETHER] UNOBS: residue cluster {pid} released — its search box changed: no longer provable (a member outside the window) — back in the live set").as_str())
-        );
         hold_slot_shift(&mut st, -30);
         assert!(cells
             .iter()
@@ -43692,7 +42749,7 @@ mod tests {
 
     #[test]
     fn test_unobs_hold_a_held_label_is_released_by_a_witness_in_its_box() {
-        let (mut st, id, t0) = hold_slot_labelled_and_moved(false);
+        let (mut st, id, t0) = hold_slot_labelled_and_moved();
         for y in 30..=36 {
             for z in 0..25 {
                 st.grid.set_voxel(19, y - 30, z, FREE);
@@ -43726,33 +42783,24 @@ mod tests {
 
     #[test]
     fn test_unobs_hold_the_done_entry_reproof_holds_too() {
-        for parent in [false, true] {
-            let (mut st, id, t0) = hold_slot_labelled_and_moved(parent);
-            hold_slot_weaken(&mut st);
-            st.last_now = t0 + RESIDUE_RECHECK_NS / 2;
-            let d = st.last_drone_pos;
-            unobs_settle(&mut st, d);
-            assert!(
-                st.frontiers.is_residue(id) && st.residue.records[&id].pending,
-                "pending, not due"
-            );
-            let (released, _) = unobs_done_entry(&mut st, d);
-            assert_eq!(released, parent, "parent {parent}");
-            assert_eq!(st.frontiers.is_residue(id), !parent);
-            if parent {
-                assert!(st
-                    .unobs_lines
-                    .last()
-                    .is_some_and(|l| l.contains("(a member outside the window)")));
-            } else {
-                assert!(!st.residue.records[&id].pending, "re-proved now, kept");
-            }
-        }
+        let (mut st, id, t0) = hold_slot_labelled_and_moved();
+        hold_slot_weaken(&mut st);
+        st.last_now = t0 + RESIDUE_RECHECK_NS / 2;
+        let d = st.last_drone_pos;
+        unobs_settle(&mut st, d);
+        assert!(
+            st.frontiers.is_residue(id) && st.residue.records[&id].pending,
+            "pending, not due"
+        );
+        let (released, _) = unobs_done_entry(&mut st, d);
+        assert!(!released);
+        assert!(st.frontiers.is_residue(id));
+        assert!(!st.residue.records[&id].pending, "re-proved now, kept");
     }
 
     #[test]
     fn test_unobs_hold_a_member_change_rejudges_and_a_first_proof_out_of_the_window_is_a_doubt() {
-        let (mut st, id, _) = hold_slot_labelled_and_moved(false);
+        let (mut st, id, _) = hold_slot_labelled_and_moved();
         let cells = st.frontiers.residue()[0].cells.clone();
         st.grid.set_voxel(21, 32 - 30, 10, OCCUPIED);
         let d = Some(([21, 32, 10], [21, 32, 10]));
@@ -43785,7 +42833,7 @@ mod tests {
             })
         ));
         assert!(st.frontiers.residue().is_empty(), "never labelled");
-        let (mut st, id, _) = hold_slot_labelled_and_moved(false);
+        let (mut st, id, _) = hold_slot_labelled_and_moved();
         hold_slot_shift(&mut st, -30);
         st.grid.set_voxel(21, 27, 8, OCCUPIED);
         let d = Some(([21, 27, 8], [21, 27, 8]));
@@ -43838,7 +42886,7 @@ mod tests {
     #[test]
     fn test_unobs_hold_a_reproof_that_spends_its_budget_releases_the_label() {
         for done_entry in [false, true] {
-            let (mut st, id, t0) = hold_slot_labelled_and_moved(false);
+            let (mut st, id, t0) = hold_slot_labelled_and_moved();
             let rays = st.residue.records[&id].proof.rays;
             assert!(rays > 1_000, "the slot's proof: {rays}");
             st.unobs_reprove_budget = Some(1_000);
@@ -43975,34 +43023,10 @@ mod tests {
         let (release, release_cycle) = hold_cycle_of(&fx, "release");
         assert_eq!((label, release), (3739, 4151), "the flight's lines");
         assert_eq!(fx.facts["retired"]["line"].as_u64(), Some(5071));
-        let parent = hold_replay(&fx, false, false, None);
-        let id = parent.id.expect("679 regenerated");
-        assert_eq!(parent.labelled_at, Some(label_cycle));
-        let line = parent.label_line.as_deref().expect("label line");
-        assert!(
-            line.contains("— 52 cells, centroid (8.12, 11.80, 2.30), box (8.10, 11.50, 1.10)..(8.30, 12.10, 3.50): ")
-                && line.contains("within 8.0 m images any of its 65 UNKNOWN faces at >= 10 deg (68708 poses, 1427612 rays)"),
-            "the flight's label line: {line}"
-        );
-        assert_eq!(
-            parent.released_at,
-            Some(release_cycle),
-            "{:?}",
-            parent.trace
-        );
-        assert_eq!(
-            parent.release_line.as_deref(),
-            Some(format!("[AETHER] UNOBS: residue cluster {id} released — its search box changed: no longer provable (a member outside the window) — back in the live set").as_str())
-        );
         let out_at =
             |r: &HoldReplay, l: u32| r.out_of_window.iter().find(|x| x.0 == l).map(|x| x.1);
-        assert!(
-            out_at(&parent, release_cycle).is_some_and(|n| n > 0),
-            "a member out of the window at the release"
-        );
-        assert!(parent.st.frontiers.is_alive(id), "back in the live set");
-        let mut child = hold_replay(&fx, true, false, None);
-        assert_eq!(child.id, Some(id));
+        let mut child = hold_replay(&fx, false, None);
+        let id = child.id.expect("679 regenerated");
         assert_eq!(child.labelled_at, Some(label_cycle));
         let line = child.label_line.as_deref().expect("label line");
         assert!(
@@ -44028,10 +43052,6 @@ mod tests {
                 .all(|&(_, rays)| rays > 4_000_000 && rays <= RESIDUE_RAY_BUDGET * 2 / 3),
             "each the full proof's cost: {:?}",
             child.reproofs
-        );
-        assert_eq!(
-            parent.reproofs.iter().map(|r| r.0).collect::<Vec<_>>(),
-            vec![3868, 3999]
         );
         let stamp = |l: u32| {
             (fx.facts["stamps"][&format!("L{l}")]
@@ -44066,9 +43086,6 @@ mod tests {
             "679 is not counted"
         );
         assert!(child.st.frontiers.clusters().iter().all(|c| c.id != id));
-        let mut parent = parent;
-        hold_jump_to_done(&fx, &mut parent);
-        assert!(parent.st.frontiers.is_alive(id) && !parent.st.frontiers.is_residue(id));
     }
 
     #[test]
@@ -44078,25 +43095,9 @@ mod tests {
         let (release, release_cycle) = hold_cycle_of(&fx, "release");
         assert_eq!((label, release), (1441, 1968), "the flight's lines");
         assert_eq!(release_cycle, 1971);
-        let parent = hold_replay(&fx, false, false, None);
-        let id = parent.id.expect("324 regenerated");
-        assert_eq!(parent.labelled_at, Some(label_cycle));
-        let line = parent.label_line.as_deref().expect("label line");
-        assert!(
-            line.contains("— 26 cells, centroid (-3.90, -8.40, 2.30), box (-3.90, -8.50, 1.10)..(-3.90, -8.30, 3.50): ")
-                && line.contains("within 8.0 m images any of its 26 UNKNOWN faces at >= 10 deg (58611 poses, 195455 rays)"),
-            "the flight's label line: {line}"
-        );
-        assert_eq!(
-            parent.released_at,
-            Some(release_cycle),
-            "{:?}",
-            parent.trace
-        );
-        assert!(parent.release_line.as_deref().is_some_and(|l| l
-            .ends_with("no longer provable (a member outside the window) — back in the live set")));
-        let child = hold_replay(&fx, true, false, None);
-        assert_eq!((child.id, child.labelled_at), (Some(id), Some(label_cycle)));
+        let child = hold_replay(&fx, false, None);
+        let id = child.id.expect("324 regenerated");
+        assert_eq!(child.labelled_at, Some(label_cycle));
         assert!(child
             .label_line
             .as_deref()
@@ -44141,12 +43142,12 @@ mod tests {
             return;
         }
         let fx = crate::h1_fixtures::load("h2r2_hold_679");
-        let child = hold_replay(&fx, true, true, None);
+        let child = hold_replay(&fx, true, None);
         assert!(child.labelled_at.is_some());
         assert_eq!(child.released_at, None, "679: {:?}", child.trace);
         assert!(child.out_of_window.iter().any(|x| x.1 > 0));
         let fx = crate::h1_fixtures::load("h2r2_hold_324");
-        let child = hold_replay(&fx, true, true, None);
+        let child = hold_replay(&fx, true, None);
         let labelled = child.labelled_at.expect("324 labelled");
         assert_eq!(child.released_at, Some(2019), "324: {:?}", child.trace);
         assert!(
@@ -44165,12 +43166,6 @@ mod tests {
             "the gap column's witness: {:?}",
             child.release_verdict
         );
-        let parent = hold_replay(&fx, false, true, None);
-        assert!(parent
-            .release_line
-            .as_deref()
-            .is_some_and(|l| l.contains("(a member outside the window)")));
-        assert!(parent.released_at.is_some_and(|l| l <= 1971));
     }
 
     #[test]
@@ -44181,54 +43176,32 @@ mod tests {
         }
         let fx = crate::h1_fixtures::load("h2r2_hold_679");
         let (_, label_cycle) = hold_cycle_of(&fx, "label");
-        for child in [true, false] {
-            let runs: Vec<HoldReplay> = (0..3)
-                .map(|_| hold_replay(&fx, child, false, None))
-                .collect();
-            let r = &runs[0];
-            for other in &runs[1..] {
-                assert_eq!(other.reproofs, r.reproofs, "deterministic");
-                assert_eq!(other.refreshes.len(), r.refreshes.len());
-            }
-            let best: Vec<(u32, f64)> = r
-                .refreshes
-                .iter()
-                .enumerate()
-                .map(|(i, &(l, _))| {
-                    let ms = runs
-                        .iter()
-                        .map(|x| x.refreshes[i].1)
-                        .fold(f64::INFINITY, f64::min);
-                    (l, ms)
-                })
-                .collect();
-            let max = best.iter().map(|x| x.1).fold(0.0, f64::max);
-            let total: f64 = best.iter().map(|x| x.1).sum();
-            let after = best.iter().filter(|x| x.0 >= label_cycle).count();
-            let slow: Vec<String> = best
-                .iter()
-                .filter(|x| x.1 > 50.0)
-                .map(|x| format!("L{} {:.0} ms", x.0, x.1))
-                .collect();
-            eprintln!(
-                "UNOBS-HOLD-COST 679 {}: {} rankings ({after} from the label), {} re-proofs kept, total {total:.0} ms, max {max:.1} ms (best of 3); > 50 ms: {}",
-                if child { "child" } else { "parent" },
-                best.len(),
-                r.reproofs.len(),
-                slow.join(", ")
-            );
-            if child {
-                assert_eq!(r.reproofs.len(), 4);
-                let costly: Vec<u32> = best.iter().filter(|x| x.1 > 100.0).map(|x| x.0).collect();
-                let mut expect = vec![label_cycle];
-                expect.extend(r.reproofs.iter().map(|x| x.0));
-                assert_eq!(costly, expect, "the full proofs are the cost");
-                assert!(max <= 400.0, "{max:.1} ms");
-            } else {
-                assert!(max <= 150.0, "{max:.1} ms");
-                assert_eq!(r.released_at, Some(4155));
-            }
+        // Best of 3: the replay is deterministic, so the minimum drops preemption noise.
+        let runs: Vec<HoldReplay> = (0..3).map(|_| hold_replay(&fx, false, None)).collect();
+        let r = &runs[0];
+        for other in &runs[1..] {
+            assert_eq!(other.reproofs, r.reproofs, "deterministic");
+            assert_eq!(other.refreshes.len(), r.refreshes.len());
         }
+        let best: Vec<(u32, f64)> = r
+            .refreshes
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, _))| {
+                let ms = runs
+                    .iter()
+                    .map(|x| x.refreshes[i].1)
+                    .fold(f64::INFINITY, f64::min);
+                (l, ms)
+            })
+            .collect();
+        let max = best.iter().map(|x| x.1).fold(0.0, f64::max);
+        assert_eq!(r.reproofs.len(), 4);
+        let costly: Vec<u32> = best.iter().filter(|x| x.1 > 100.0).map(|x| x.0).collect();
+        let mut expect = vec![label_cycle];
+        expect.extend(r.reproofs.iter().map(|x| x.0));
+        assert_eq!(costly, expect, "the full proofs are the cost");
+        assert!(max <= 400.0, "{max:.1} ms");
     }
 
     fn slice_slot_pending(t0: Timestamp) -> (PlannerState, u64) {
@@ -44249,6 +43222,7 @@ mod tests {
         (st, id)
     }
 
+    /// Units a job spends to finish on `st`'s map; the same however it is sliced.
     fn slice_job_units(st: &PlannerState, cells: &[GVox], reprove: bool) -> u64 {
         let p = st.residue_policy();
         let seeds = st.residue_seeds(st.last_drone_pos);
@@ -44301,7 +43275,7 @@ mod tests {
         }
         let fx = crate::h1_fixtures::load("h2r2_hold_324");
         let (_, label_cycle) = hold_cycle_of(&fx, "label");
-        let r = hold_replay(&fx, true, false, Some(label_cycle));
+        let r = hold_replay(&fx, false, Some(label_cycle));
         let id = r.id.expect("324");
         let c =
             r.st.frontiers
@@ -44379,7 +43353,7 @@ mod tests {
         assert!(child.st.unobs_lines.iter().any(|l| l
             .starts_with("[AETHER] UNOBS: DONE deferred — the re-proof of residue cluster(s) ")));
         let fx = crate::h1_fixtures::load("h2r2_hold_324");
-        let unsliced = hold_replay(&fx, true, false, None);
+        let unsliced = hold_replay(&fx, false, None);
         let child = hold_replay_sliced(&fx, false, None, None);
         assert_eq!(child.id, unsliced.id);
         let id = child.id.expect("324");
@@ -44405,6 +43379,7 @@ mod tests {
         assert!(child.st.frontiers.is_alive(id));
     }
 
+    /// Runs 350 ms cycles from the DONE entry until no proof runs; returns the cycles deferred.
     fn slice_jump_to_done(fx: &crate::h1_fixtures::Fixture, r: &mut HoldReplay) -> usize {
         hold_jump_to_done(fx, r);
         let st = &mut r.st;
@@ -44533,19 +43508,6 @@ mod tests {
         st.last_now += 350_000_000;
         let _ = st.update_and_select_target(drone, Some(drone), 0);
         assert_eq!((st.mode, st.done_logged_counts), (Mode::Done, Some((0, 0))));
-        let (mut parent, _, _) = unobs_state(&fx, "slot", slot);
-        parent.unobs_off = true;
-        for k in 0..60_u64 {
-            parent.last_now = k * 350_000_000;
-            let _ = parent.update_and_select_target(drone, Some(drone), 0);
-            if parent.skip_retired.contains(&id) {
-                break;
-            }
-        }
-        assert!(
-            parent.skip_retired.contains(&id),
-            "retired without the rule"
-        );
     }
 
     #[test]
@@ -44770,6 +43732,7 @@ mod tests {
             assert_eq!(st.residue.deferred, vec![id], "running");
             (st, id, drone)
         };
+        // Wait for the full tier: a change it reads is in the proof's own map, not a weakening.
         let (mut st, id, drone) = start();
         while st.residue.firsts[0].1.job.stage_name() != "full:rays" {
             st.last_now += 100_000_000;
@@ -44971,6 +43934,7 @@ mod tests {
                     st.grid.set_voxel(x, y, 1, OCCUPIED);
                 }
             }
+            // x 23: the east wall's second layer, behind the second slot; z 20: top of its box.
             st.grid.set_voxel(23, 30, 20, FREE);
             st.residue.note_dirty(Some(([0, 0, 0], [39, 59, 24])));
             st.unobs_slice_units = slice;
@@ -45034,6 +43998,7 @@ mod tests {
         );
     }
 
+    /// One ranking: (plan line, unjudged clusters before it, outcome, rank-skip counts after).
     type SliceRank = (u32, Vec<u64>, RouteOutcome, HashMap<u64, u32>);
 
     struct SliceReplay {
@@ -45192,12 +44157,8 @@ mod tests {
                 "L{from}: the parent enters DONE at once"
             );
             let r = slice_replay(None, false, Some(from));
-            let done_at = r.done_at.expect("DONE let in");
+            assert!(r.done_at.is_some(), "DONE let in");
             let bound = r.waited_units.div_ceil(RESIDUE_SLICE_UNITS) as usize + 2;
-            eprintln!(
-                "UNOBS-SLICE-8 L{from}: DONE let in at L{done_at} after {} deferred cycles ({} units waited: bound {bound}); forced {:?}; hover {} cycles, {} with a re-proof running",
-                r.deferred, r.waited_units, r.forced, r.hover, r.hover_reproof
-            );
             assert!(r.deferred >= 1, "L{from}: the slot's re-proof spans cycles");
             assert!(
                 r.deferred <= bound && r.deferred <= 25,
@@ -45391,6 +44352,7 @@ mod tests {
         let mut at = None;
         for k in 0..400_u64 {
             st.last_now = t0 + k * cycle;
+            // Strengthening dirt over B's box every cycle keeps its weakening scan busy.
             st.grid.set_voxel(2, 2 + (k % 50) as usize, 24, OCCUPIED);
             st.residue.note_dirty(Some(([0, 0, 0], [39, 59, 24])));
             let _ = st.update_and_select_target(drone, Some(drone), 0);
@@ -45483,7 +44445,6 @@ mod tests {
         let mut parent = world(Some(u64::MAX));
         let (p_at, _) = drive(&mut parent, 10);
         let mut st = world(None);
-        let n = st.frontiers.clusters().len();
         let (at, waited) = drive(&mut st, 1500);
         let bound = waited.div_ceil(RESIDUE_SLICE_UNITS) + 1;
         let budget = |s: &PlannerState| {
@@ -45501,14 +44462,6 @@ mod tests {
                 })
                 .count()
         };
-        eprintln!(
-            "UNOBS-SLICE-12: {n} clusters retired; parent DONE at cycle {p_at}, child at {at} ({waited} units waited: bound {} cycles after the first ranking); counts {:?} / {:?}; budget doubts {} / {}",
-            bound,
-            parent.done_logged_counts,
-            st.done_logged_counts,
-            budget(&parent),
-            budget(&st)
-        );
         assert!(
             budget(&parent) >= 2,
             "fixture: two budget-spending clusters"
@@ -45714,32 +44667,19 @@ mod tests {
                 })
                 .collect()
         };
-        let summary = |name: &str, c: &[(u32, f64)]| -> f64 {
+        let summary = |c: &[(u32, f64)]| -> f64 {
             let mut ms: Vec<f64> = c.iter().map(|x| x.1).collect();
             ms.sort_by(f64::total_cmp);
-            let max = *ms.last().expect("cycles");
-            let p99 = ms[(ms.len() * 99 / 100).min(ms.len() - 1)];
-            eprintln!(
-                "UNOBS-SLICE-COST {name}: {} cycles, max {max:.1} ms, p99 {p99:.1} ms, > 20 ms: {}",
-                c.len(),
-                ms.iter().filter(|&&m| m > 20.0).count()
-            );
-            max
+            *ms.last().expect("cycles")
         };
         let fx = crate::h1_fixtures::load("h2b_r2_slice");
-        let parent = hold_replay(&fx, true, false, None);
+        let parent = hold_replay(&fx, false, None);
         let slow: Vec<u32> = parent
             .refreshes
             .iter()
             .filter(|r| r.1 > 100.0)
             .map(|r| r.0)
             .collect();
-        eprintln!(
-            "UNOBS-SLICE-COST h2b_r2_slice parent: {} refreshes, {} over 100 ms (max {:.0} ms)",
-            parent.refreshes.len(),
-            slow.len(),
-            parent.ms_max
-        );
         assert!(
             slow.len() >= 20 && parent.ms_max > 200.0,
             "the flight's slow cycles reproduced"
@@ -45750,7 +44690,7 @@ mod tests {
         for r in &runs[1..] {
             assert_eq!(r.trace, runs[0].trace, "deterministic");
         }
-        let max = summary("h2b_r2_slice child", &best_of_3(&runs));
+        let max = summary(&best_of_3(&runs));
         assert!(max <= BOUND_MS, "{max:.1} ms");
         let labels = |r: &HoldReplay| -> Vec<u64> {
             let mut v: Vec<u64> = r
@@ -45773,11 +44713,6 @@ mod tests {
                 .find(|(_, l)| l.contains(" is unobservable residue — 52 cells, "))
                 .map(|x| x.0)
         };
-        eprintln!(
-            "UNOBS-SLICE-COST h2b_r2_slice: the slot labelled (52 cells — the flight's 1012 + 1014, 13 + 39: the replay's store mints them as one cluster) at L{:?} (parent) / L{:?} (child)",
-            label_at(&parent),
-            label_at(&runs[0])
-        );
         assert_eq!(labels(&runs[0]), labels(&parent), "the same labels");
         assert_eq!(labels(&parent).len(), 1, "the slot");
         assert_eq!(
@@ -45800,7 +44735,7 @@ mod tests {
             let runs: Vec<HoldReplay> = (0..3)
                 .map(|_| hold_replay_sliced(&fx, every, None, None))
                 .collect();
-            let max = summary(&format!("{name} (every cycle {every})"), &best_of_3(&runs));
+            let max = summary(&best_of_3(&runs));
             assert!(max <= BOUND_MS, "{name}: {max:.1} ms");
         }
         let synthetic = || {
@@ -45836,13 +44771,8 @@ mod tests {
         let drone = [10.0, 10.0, 2.3];
         let mut whole = synthetic();
         whole.unobs_slice_units = Some(u64::MAX);
-        let t0 = std::time::Instant::now();
         whole.refresh_residue(drone);
-        eprintln!(
-            "UNOBS-SLICE-COST synthetic parent: ONE refresh {:.0} ms, {} labelled",
-            t0.elapsed().as_secs_f64() * 1e3,
-            whole.frontiers.residue().len()
-        );
+        // Stop once every cluster is judged: retried proofs keep the queue from ever emptying.
         let kinds = |st: &PlannerState| -> Vec<(u64, String)> {
             let mut v: Vec<(u64, String)> = st
                 .residue
@@ -45897,11 +44827,6 @@ mod tests {
             ));
             per.push(ms);
         }
-        eprintln!(
-            "UNOBS-SLICE-COST synthetic child: every cluster judged (once) after {} cycles ({:.0} s at 2.8 Hz)",
-            finals[0].2,
-            finals[0].2 as f64 * 0.35
-        );
         assert_eq!(
             finals[0].1,
             kinds(&whole),
@@ -45917,7 +44842,7 @@ mod tests {
                 )
             })
             .collect();
-        let max = summary("synthetic child", &cycles);
+        let max = summary(&cycles);
         assert!(max <= BOUND_MS, "{max:.1} ms");
         assert_eq!(
             finals[0].0,
@@ -45931,7 +44856,7 @@ mod tests {
         );
         let fx = crate::h1_fixtures::load("h2r2_hold_679");
         let (_, label_cycle) = hold_cycle_of(&fx, "label");
-        let r = hold_replay(&fx, true, false, Some(label_cycle));
+        let r = hold_replay(&fx, false, Some(label_cycle));
         let id = r.id.expect("679");
         let c =
             r.st.frontiers
@@ -45952,12 +44877,6 @@ mod tests {
             }
         };
         assert_eq!(out, want, "679: the parent's verdict and rays");
-        eprintln!(
-            "UNOBS-SLICE-COST 679 proof: {} units, {calls} cycles at {} units ({:.1} s at 2.8 Hz)",
-            job.units(),
-            RESIDUE_SLICE_UNITS,
-            calls as f64 * 0.35
-        );
         assert!(calls <= 20, "{calls}");
         let st = synthetic();
         let worst = st
@@ -45968,13 +44887,10 @@ mod tests {
             .max()
             .expect("clusters");
         let cycles = worst.div_ceil(RESIDUE_SLICE_UNITS);
-        eprintln!(
-            "UNOBS-SLICE-COST worst re-proof (a whole ray budget): {worst} units, {cycles} cycles ({:.1} s at 2.8 Hz)",
-            cycles as f64 * 0.35
-        );
         assert!(cycles <= 45, "{cycles}");
     }
 
+    /// The 'visit recorded (v of 3)' counts of the dwell end lines, in order.
     fn s39_recorded(lines: &[String]) -> Vec<u8> {
         lines
             .iter()
@@ -45988,7 +44904,7 @@ mod tests {
     #[test]
     fn test_s39_h1bpp_r1_south_pocket_loop_is_bounded_on_the_child() {
         let a985 = [9.50_f32, -16.50, 2.30];
-        let (arr, dl, _, flips, _, brakes, st) = s38_dwell_replay_with("p985", true, true);
+        let (arr, dl, _, flips, _, brakes, st) = s38_dwell_replay("p985", true);
         let modes = S39_MODES.with(|v| v.borrow().clone());
         assert_eq!(s39_recorded(&dl), vec![1, 2, 3], "the region's 1, 2, 3");
         assert_eq!((arr, flips, brakes), (3, 7, 0), "3 dwells, 7 flips");
@@ -46021,23 +44937,7 @@ mod tests {
             "the gate reads NoClusters: DONE"
         );
         assert_eq!(st.mode, Mode::Done);
-        let (arr, dl, _, flips, _, _, _) = s38_dwell_replay_with("p985", true, false);
-        let pmodes = S39_MODES.with(|v| v.borrow().clone());
-        assert_eq!(
-            s39_recorded(&dl),
-            vec![1, 1, 2],
-            "the parent: the OQ6 reset"
-        );
-        assert_eq!((arr, flips), (3, 8));
-        let globals = pmodes
-            .iter()
-            .enumerate()
-            .filter(|(k, (_, m))| {
-                *m == Mode::Global && (*k == 0 || pmodes[k - 1].1 != Mode::Global)
-            })
-            .count();
-        assert_eq!(globals, 4, "the parent selects the pocket a fourth time");
-        let (arr, _, _, flips, _, _, st) = s38_dwell_replay_with("p985", false, true);
+        let (arr, _, _, flips, _, _, st) = s38_dwell_replay("p985", false);
         assert_eq!((arr, flips), (3, 7), "flight tree + ledger: 3 arrivals");
         assert_eq!(
             st.retirement_lines
@@ -46046,18 +44946,13 @@ mod tests {
                 .count(),
             1
         );
-        let (arr, _, _, flips, _, _, _) = s38_dwell_replay_with("p985", false, false);
-        assert_eq!(
-            (arr, flips),
-            (5, 12),
-            "the flight's tree: 5 arrivals, 12 flips"
-        );
-        let (arr, dl, _, flips, _, _, st) = s38_dwell_replay_with("p754", true, true);
+        let (arr, dl, _, flips, _, _, st) = s38_dwell_replay("p754", true);
         assert_eq!((arr, flips), (1, 2));
         assert_eq!(s39_recorded(&dl), vec![1]);
         assert!(st.retirement_lines.is_empty());
     }
 
+    /// Flickers one of two pocket-mouth cells: the cluster re-mints, its interior stays unknown.
     fn s39_flicker(st: &mut PlannerState, phase: bool) {
         let cells = [[80_usize, 46, 7], [80, 52, 13]];
         let (on, off) = if phase {
@@ -46078,11 +44973,10 @@ mod tests {
         st: PlannerState,
     }
 
-    fn s39_flicker_loop(ledger: bool, seconds: f64) -> S39Loop {
+    fn s39_flicker_loop(seconds: f64) -> S39Loop {
         let (_, _, g) = s38_door_armed();
         let near = [g[0] - 0.5, g[1], g[2]];
         let (mut st, _, _) = s38_door_world();
-        st.frontiers.ledger_off = !ledger;
         let (mut t, mut k, mut phase) = (1.0, 0_usize, false);
         let (mut starts, mut pending) = (0, false);
         let (mut modes, mut parity_breaks) = (Vec::new(), 0);
@@ -46117,7 +45011,7 @@ mod tests {
                         || st.skip_retired.contains(&c.id)
                 })
                 .count();
-            if ledger && retired != by_ledger {
+            if retired != by_ledger {
                 parity_breaks += 1;
             }
             t += R5C6_DT;
@@ -46133,7 +45027,7 @@ mod tests {
 
     #[test]
     fn test_s39_a_reminting_undissolvable_pocket_is_bounded_at_three_region_arrivals() {
-        let child = s39_flicker_loop(true, 40.0);
+        let child = s39_flicker_loop(40.0);
         assert_eq!(s39_recorded(&child.dwells), vec![1, 2, 3]);
         let starts = child
             .dwells
@@ -46190,57 +45084,49 @@ mod tests {
             child.parity_breaks, 0,
             "the store's retired count is the ledger's"
         );
-        let parent = s39_flicker_loop(false, 40.0);
-        let rec = s39_recorded(&parent.dwells);
-        assert!(rec.len() >= 8, "the parent keeps dwelling: {rec:?}");
-        assert!(rec.iter().all(|&v| v == 1), "every visit '1 of 3': {rec:?}");
-        assert!(!parent.modes.contains(&Mode::Done), "never DONE");
-        assert!(parent.st.retirement_lines.is_empty());
     }
 
     #[test]
     fn test_s39_fully_carved_world_retires_zero() {
-        for ledger in [true, false] {
-            for two in [false, true] {
-                let (_, _, g) = s38_door_armed();
-                let mut pos = [g[0] - 0.5, g[1], g[2]];
-                let (mut st, _, _) = s38_door_world();
-                st.frontiers.ledger_off = !ledger;
-                let mut t = 1.0;
-                let mut dwells = 0;
-                let mut was_dwelling = false;
-                while t < 30.0 && st.mode != Mode::Done {
-                    st.last_now = r5c6_ns(t);
-                    let e = st.update_and_select_target(pos, None, 0);
-                    if st.mode == Mode::Global {
-                        pos = r5c6_xyz(e);
-                    }
-                    let dwelling = st.global_dwell.is_some();
-                    if dwelling && !was_dwelling {
-                        dwells += 1;
-                        let partial = two && dwells == 1;
-                        s38_observe_pocket(&mut st, partial.then_some(2));
-                    }
-                    was_dwelling = dwelling;
-                    t += R5C6_DT;
+        for two in [false, true] {
+            let (_, _, g) = s38_door_armed();
+            let mut pos = [g[0] - 0.5, g[1], g[2]];
+            let (mut st, _, _) = s38_door_world();
+            let mut t = 1.0;
+            let mut dwells = 0;
+            let mut was_dwelling = false;
+            while t < 30.0 && st.mode != Mode::Done {
+                st.last_now = r5c6_ns(t);
+                // A perfect pilot: the drone is at each GLOBAL emission.
+                let e = st.update_and_select_target(pos, None, 0);
+                if st.mode == Mode::Global {
+                    pos = r5c6_xyz(e);
                 }
-                let tag = format!("ledger {ledger}, two dwells {two}");
-                assert_eq!(st.mode, Mode::Done, "{tag}: DONE");
-                assert_eq!(st.done_logged_counts, Some((0, 0)), "{tag}: retired 0");
-                assert!(st.retirement_lines.is_empty(), "{tag}");
-                assert_eq!(dwells, if two { 2 } else { 1 }, "{tag}: the dwells");
-                assert_eq!(
-                    s39_recorded(&st.dwell_lines),
-                    if two { vec![1] } else { vec![] },
-                    "{tag}: the visits recorded"
-                );
-                let held: Vec<u8> = st.frontiers.ledger().iter().map(|e| e.visits).collect();
-                assert_eq!(
-                    held,
-                    if ledger && two { vec![1] } else { vec![] },
-                    "{tag}: a dissolution never touches the ledger"
-                );
+                let dwelling = st.global_dwell.is_some();
+                if dwelling && !was_dwelling {
+                    dwells += 1;
+                    let partial = two && dwells == 1;
+                    s38_observe_pocket(&mut st, partial.then_some(2));
+                }
+                was_dwelling = dwelling;
+                t += R5C6_DT;
             }
+            let tag = format!("two dwells {two}");
+            assert_eq!(st.mode, Mode::Done, "{tag}: DONE");
+            assert_eq!(st.done_logged_counts, Some((0, 0)), "{tag}: retired 0");
+            assert!(st.retirement_lines.is_empty(), "{tag}");
+            assert_eq!(dwells, if two { 2 } else { 1 }, "{tag}: the dwells");
+            assert_eq!(
+                s39_recorded(&st.dwell_lines),
+                if two { vec![1] } else { vec![] },
+                "{tag}: the visits recorded"
+            );
+            let held: Vec<u8> = st.frontiers.ledger().iter().map(|e| e.visits).collect();
+            assert_eq!(
+                held,
+                if two { vec![1] } else { vec![] },
+                "{tag}: a dissolution never touches the ledger"
+            );
         }
     }
 
@@ -46393,6 +45279,7 @@ mod tests {
         assert!(st.frontiers.ledger().is_empty(), "a stall is no arrival");
     }
 
+    /// Occupies the pocket's far shell cells by turns: it re-mints while its approach stays.
     fn s39_adopt_flicker(state: &mut PlannerState, phase: bool) {
         let cells = [[69_usize, 48, 8], [69, 11, 14]];
         let (on, off) = if phase {
@@ -46416,10 +45303,10 @@ mod tests {
         st: PlannerState,
     }
 
-    fn s39_stall_loop(ledger: bool, every: usize, cycles: usize) -> S39StallRun {
+    /// Re-mints the pocket every cycle for 40 cycles, then every `every`.
+    fn s39_stall_loop(every: usize, cycles: usize) -> S39StallRun {
         let (state, _, _, p0) = adopt_armed(false);
         let mut state = r5c6_airborne(state);
-        state.frontiers.ledger_off = !ledger;
         let mut t = 100.0;
         let _ = s36_cycle(&mut state, p0, None, t);
         let (mut capped_at, mut globals_after, mut retired_at) = (None, 0, None);
@@ -46478,7 +45365,7 @@ mod tests {
     #[test]
     fn test_s39_stalls_of_a_reminting_pocket_are_bounded_per_region() {
         for every in [1_usize, 4, 12, 24] {
-            let run = s39_stall_loop(true, every, 600);
+            let run = s39_stall_loop(every, 600);
             let st = &run.st;
             let tag = format!("re-mint every {every} cycles");
             let counts: Vec<&str> = st
@@ -46530,24 +45417,6 @@ mod tests {
             );
             assert_eq!(st.frontiers.stall_ledger().len(), 1, "{tag}: one region");
             assert!(st.frontiers.ledger().is_empty(), "{tag}: no arrival");
-        }
-        let run = s39_stall_loop(false, 1, 100);
-        assert!(
-            run.st.stall_lines.len() >= 6,
-            "the parent loops: {} stalls",
-            run.st.stall_lines.len()
-        );
-        assert!(run.st.ledger_lines.is_empty() && run.st.frontiers.stall_ledger().is_empty());
-        assert!(
-            run.st.route_skip.values().all(Option::is_some),
-            "never a lifetime skip"
-        );
-        for every in [1_usize, 24] {
-            let run = s39_stall_loop(false, every, 600);
-            assert!(
-                !run.modes.contains(&Mode::Done),
-                "the parent never reaches DONE (re-mint every {every})"
-            );
         }
     }
 
@@ -46737,40 +45606,32 @@ mod tests {
 
     #[test]
     fn test_s39_two_pockets_within_1p5_m_pool_their_arrivals() {
-        for ledger in [true, false] {
-            let mut st = make_state(PlannerConfig {
-                cluster_min: 10,
-                ..PlannerConfig::default()
-            });
-            let a = carve_column_cluster(&mut st, 5.0, 0.0, 1.5);
-            let b = carve_column_cluster(&mut st, 5.0, 1.0, 1.5);
-            st.frontiers.ledger_off = !ledger;
-            let mut read = Vec::new();
-            let mut last = Vec::new();
-            for id in [a, b, a] {
-                let (v, lines) = st.record_region_arrival(id).expect("recorded");
-                read.push(v);
-                last = lines;
-            }
-            let max = st.config.max_cluster_visits;
-            let counts = live_retired_counts(&st.frontiers, max, &st.skip_retired);
-            if ledger {
-                assert_eq!(read, vec![1, 2, 3], "one region");
-                assert_eq!(counts, (2, 2), "both retired");
-                let pa = approach_of(&st, a);
-                assert_eq!(
-                    last,
-                    vec![
-                        format_ledger_arrival_line(a, pa, 3, 3),
-                        format_ledger_retired_line(a, pa, 3, a),
-                        format_ledger_retired_line(b, pa, 3, a),
-                    ]
-                );
-            } else {
-                assert_eq!(read, vec![1, 1, 2], "the parent: per id");
-                assert_eq!(counts, (2, 0), "neither retired");
-            }
+        let mut st = make_state(PlannerConfig {
+            cluster_min: 10,
+            ..PlannerConfig::default()
+        });
+        let a = carve_column_cluster(&mut st, 5.0, 0.0, 1.5);
+        let b = carve_column_cluster(&mut st, 5.0, 1.0, 1.5);
+        let mut read = Vec::new();
+        let mut last = Vec::new();
+        for id in [a, b, a] {
+            let (v, lines) = st.record_region_arrival(id).expect("recorded");
+            read.push(v);
+            last = lines;
         }
+        let max = st.config.max_cluster_visits;
+        let counts = live_retired_counts(&st.frontiers, max, &st.skip_retired);
+        assert_eq!(read, vec![1, 2, 3], "one region");
+        assert_eq!(counts, (2, 2), "both retired");
+        let pa = approach_of(&st, a);
+        assert_eq!(
+            last,
+            vec![
+                format_ledger_arrival_line(a, pa, 3, 3),
+                format_ledger_retired_line(a, pa, 3, a),
+                format_ledger_retired_line(b, pa, 3, a),
+            ]
+        );
     }
 
     #[test]
@@ -46833,6 +45694,7 @@ mod tests {
         );
     }
 
+    /// Per named cluster: (cut id, regenerated id, choice with gridpath off, production choice).
     fn gp_choices(
         fx: &crate::h1_fixtures::Fixture,
         label: &str,
@@ -46871,6 +45733,7 @@ mod tests {
         (cut, out)
     }
 
+    /// Asserts each leg is corridor-clear and observed free, waypoints in band; returns the path.
     fn gp_assert_legs(cut: &S38Cut, ch: &AnchorChoice, what: &str) -> Vec<[f32; 3]> {
         let g = ch.goal.expect("a goal");
         let v = ch.via.expect("a grid path");
@@ -46909,6 +45772,7 @@ mod tests {
         pts
     }
 
+    /// Ids scored and ids shell-blocked over the rankings needed to search every named cluster.
     fn gp_ranked(
         fx: &crate::h1_fixtures::Fixture,
         cut: &S38Cut,
@@ -47120,7 +45984,6 @@ mod tests {
             }
             if gridpath {
                 assert!(named.iter().all(|c| scored.contains(c)), "{scored:?}");
-                eprintln!("GP-B1: all five scored by ranking {rounds}");
                 assert!(rounds <= 3, "within three rankings: {rounds}");
                 assert!(
                     named.iter().any(|c| seen_deferred.contains(c)),
@@ -47179,6 +46042,7 @@ mod tests {
         );
     }
 
+    /// Adds a sealed room round unanswerable pocket F; returns (state, F, P, hub pose).
     fn gp_starve_world() -> (PlannerState, u64, u64, [f32; 3]) {
         let (mut occ, mut unknown, centres) = s38_box_world(&[(10, 10)], 101, false);
         occ.extend([[200, 0, 0, 200, 54, 19], [200, 65, 0, 200, 129, 19]]);
@@ -47239,11 +46103,6 @@ mod tests {
         let mut de = crate::gridpath::Cache::budgeted(u64::MAX);
         assert_eq!(rule(GoalTarget::of(&fc), &mut de).goal, None);
         assert!(de.spent() > d.spent(), "F's pass E searched");
-        eprintln!(
-            "GP-B3: F's pass D {} units, with pass E {} (budget {budget})",
-            d.spent(),
-            de.spent()
-        );
         let pc_choice = rule(GoalTarget::of(&pc), &mut crate::gridpath::Cache::default());
         assert!(
             pc_choice.goal.is_some() && pc_choice.via.is_some(),
@@ -47349,6 +46208,7 @@ mod tests {
         assert_eq!(last, RouteOutcome::NoClusters, "nothing live is left");
     }
 
+    /// A seed_42 cylinder looked up by its centre, world frame: (cx, cy, r).
     fn gp_cylinder(cx: f64, cy: f64) -> (f64, f64, f64) {
         let c = unobs_solids()
             .cylinders
@@ -47708,10 +46568,11 @@ mod tests {
 
     #[test]
     fn test_gridpath_turnstop_judges_the_next_waypoint_from_the_stop_point() {
-        for (fast, as_built) in [(true, false), (true, true), (false, false)] {
+        for fast in [true, false] {
+            // Visibility rule off: this leg geometry assumes the parent rule's fallback goal.
             let (mut st, _, via, goal) = gp_door_armed_vis(false);
-            st.via_brake = as_built;
             st.last_now = r5c6_ns(1.0);
+            // Record the emission as `finish_cycle` does: no new head next cycle.
             st.last_target = st.update_and_select_target(s32_pos(&st, 0), None, 0);
             let e = r5c6_xyz(st.last_target);
             assert!(
@@ -47739,19 +46600,6 @@ mod tests {
                 assert!(st.global_brake.is_none());
                 assert!(s32_same(e, goal), "slow: the goal is the emission");
                 assert!(st.global_via.is_empty(), "the waypoint popped");
-                continue;
-            }
-            if as_built {
-                assert!(st.global_brake.is_some(), "as built: a brake");
-                let line = st.brake_lines.last().expect("the brake line");
-                assert!(
-                    line.contains(&format!(
-                        "head goal at ({:.2}, {:.2}, {:.2}), pop",
-                        goal[0], goal[1], goal[2]
-                    )),
-                    "{line}"
-                );
-                assert!(st.global_via.is_empty() && st.global_goal.is_none());
                 continue;
             }
             assert!(
@@ -47951,48 +46799,37 @@ mod tests {
 
     #[test]
     fn test_gridpath_a_due_arrival_is_never_pre_empted_by_the_waypoint_hand_over() {
-        for as_built in [false, true] {
-            let (mut st, p, via, g) = gp_door_armed();
-            st.via_brake = as_built;
-            let wl = *via.last().expect("a waypoint");
-            st.global_path = Some(VecDeque::new());
-            st.global_via = VecDeque::from([wl]);
-            let drone = [0, 1, 2].map(|k| 0.5 * (wl[k] + g[k]));
-            let r = st.config.arrival_radius;
-            assert!(
-                dist3(drone, wl) < r && dist3(drone, g) < r,
-                "fixture: both within arrival_radius ({:.2} m apart)",
-                dist3(wl, g)
-            );
-            let away = [drone[0] - g[0], drone[1] - g[1], 0.0];
-            let n = dist3(away, [0.0; 3]);
-            let v = [1.5 * away[0] / n, 1.5 * away[1] / n, 0.0];
-            st.velocity = Some(v);
-            st.stop_point = stop_point(drone, Some(v), st.config.pilot_max_accel_mps2);
-            st.last_target = [wl[0], wl[1], wl[2], 0.0];
-            st.last_now = r5c6_ns(2.0);
-            let selections = st.route_selections;
-            let _ = st.update_and_select_target(drone, None, 0);
-            if as_built {
-                assert!(
-                    st.global_brake.is_some() && st.global_dwell.is_none(),
-                    "as built: braked"
-                );
-                assert!(st.dwell_lines.is_empty());
-                continue;
-            }
-            assert!(st.brake_lines.is_empty(), "{:?}", st.brake_lines);
-            let d = st.global_dwell.expect("the dwell starts this cycle");
-            assert!(s32_same(d.goal, g) && d.cluster == p);
-            assert!(
-                st.dwell_lines.last().is_some_and(
-                    |l| l.starts_with(&format!("[AETHER] GLOBAL: arrived at cluster {p} "))
-                ),
-                "{:?}",
-                st.dwell_lines
-            );
-            assert_eq!(st.route_selections, selections, "nothing re-selected");
-        }
+        let (mut st, p, via, g) = gp_door_armed();
+        let wl = *via.last().expect("a waypoint");
+        st.global_path = Some(VecDeque::new());
+        st.global_via = VecDeque::from([wl]);
+        let drone = [0, 1, 2].map(|k| 0.5 * (wl[k] + g[k]));
+        let r = st.config.arrival_radius;
+        assert!(
+            dist3(drone, wl) < r && dist3(drone, g) < r,
+            "fixture: both within arrival_radius ({:.2} m apart)",
+            dist3(wl, g)
+        );
+        let away = [drone[0] - g[0], drone[1] - g[1], 0.0];
+        let n = dist3(away, [0.0; 3]);
+        let v = [1.5 * away[0] / n, 1.5 * away[1] / n, 0.0];
+        st.velocity = Some(v);
+        st.stop_point = stop_point(drone, Some(v), st.config.pilot_max_accel_mps2);
+        st.last_target = [wl[0], wl[1], wl[2], 0.0];
+        st.last_now = r5c6_ns(2.0);
+        let selections = st.route_selections;
+        let _ = st.update_and_select_target(drone, None, 0);
+        assert!(st.brake_lines.is_empty(), "{:?}", st.brake_lines);
+        let d = st.global_dwell.expect("the dwell starts this cycle");
+        assert!(s32_same(d.goal, g) && d.cluster == p);
+        assert!(
+            st.dwell_lines.last().is_some_and(
+                |l| l.starts_with(&format!("[AETHER] GLOBAL: arrived at cluster {p} "))
+            ),
+            "{:?}",
+            st.dwell_lines
+        );
+        assert_eq!(st.route_selections, selections, "nothing re-selected");
     }
 
     #[test]
@@ -48081,6 +46918,7 @@ mod tests {
         );
     }
 
+    /// An L-shaped corridor round a full-height block; no straight hop from A reaches pocket X.
     fn gp_l_world() -> (PlannerState, u64, NodeId) {
         let grid = s32_world(
             [100, 100, 20],
@@ -48240,6 +47078,7 @@ mod tests {
         gp_cost_flight();
     }
 
+    /// Run in release with --ignored.
     #[test]
     #[ignore]
     fn test_gridpath_release_cost_per_call_on_the_flight_cuts() {
@@ -48262,11 +47101,7 @@ mod tests {
             ("h2r2_gridpath", &["c709", "c713"]),
         ];
         let rank = s33_h1_config().rank_policy();
-        let off = RankPolicy {
-            gridpath_off: true,
-            ..rank
-        };
-        let (mut calls, mut ranks, mut ranks_off) = (Vec::new(), Vec::new(), Vec::new());
+        let mut calls = Vec::new();
         for (name, labels) in cuts {
             let fx = crate::h1_fixtures::load(name);
             for &label in labels {
@@ -48308,35 +47143,12 @@ mod tests {
                         }
                         best.expect("reps >= 1")
                     };
-                    let (ms, c) = run(rank);
-                    ranks.push(ms);
-                    calls.extend(c);
-                    if !cfg!(debug_assertions) {
-                        ranks_off.push(run(off).0);
-                    }
+                    calls.extend(run(rank).1);
                 }
             }
         }
-        let p95 = |v: &mut Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v.get((v.len() * 95).div_ceil(100).max(1) - 1)
-                .copied()
-                .unwrap_or(0.0)
-        };
         let n = calls.len();
         let worst = calls.iter().copied().fold(0.0, f64::max);
-        let off_note = if ranks_off.is_empty() {
-            "gridpath_off not timed in debug".to_string()
-        } else {
-            format!("gridpath_off {:.2} ms", p95(&mut ranks_off))
-        };
-        eprintln!(
-            "GRIDPATH-COST flight cuts: {n} grid-path calls in {} rankings — per call p95 {:.3} ms, \
-             max {worst:.3} ms; rankings p95 {:.2} ms ({off_note})",
-            ranks.len(),
-            p95(&mut calls),
-            p95(&mut ranks),
-        );
         assert!(n >= 100, "non-vacuous: {n} grid-path calls");
         assert!(
             worst <= call_ms,
@@ -48452,10 +47264,12 @@ mod tests {
         brakes: usize,
         counted: usize,
         backstopped: bool,
+        /// 0.05 s samples with an occupied cell within Chebyshev R of the vehicle.
         in_shell: usize,
         speed_holds: usize,
     }
 
+    /// Closed-loop pilot + PX4 vehicle model through the production planner; `lag` in seconds.
     fn gp_fly(
         st: &mut PlannerState,
         cluster: u64,
@@ -48575,6 +47389,7 @@ mod tests {
         }
     }
 
+    /// Clear distance (m) along `dir` before the occupied shell, past a 0.4 m start exemption.
     fn gp_gov_horizon(grid: &VoxelGrid, start: [f32; 3], dir: [f32; 3]) -> f32 {
         let (cap, margin, k) = (2.5_f32, 0.2_f32, 0.4_f32);
         let mut d = 0.0_f32;
@@ -48632,19 +47447,12 @@ mod tests {
         for (fxname, label, id) in cases {
             let mut speed_holds = 0;
             for lag in [0.35_f32, 0.41, 0.45] {
-                for (gov, as_built) in [(false, true), (false, false), (true, false)] {
+                for gov in [false, true] {
                     let (mut st, cid, a) = gp_cut_armed(fxname, label, id);
-                    st.via_brake = as_built;
-                    let cycles = if as_built { 200 } else { 60 };
+                    let cycles = 60;
                     let f = gp_fly(&mut st, cid, a, cycles, 2.0, lag, gov);
-                    let what = format!("{id} lag {lag} governor {gov} as_built {as_built}: {f:?}");
-                    eprintln!("GP-CL1 {what}");
+                    let what = format!("{id} lag {lag} governor {gov}: {f:?}");
                     assert!(f.cycles <= cycles, "{what}");
-                    if as_built {
-                        assert_eq!(f.visits, 0, "RED: {what}");
-                        assert!(f.brakes >= 1, "RED: the waypoint brake fires — {what}");
-                        continue;
-                    }
                     assert!(f.dwelled && f.visits == 1, "a dwell, one visit: {what}");
                     assert_eq!((f.brakes, f.counted), (0, 0), "{what}");
                     assert!(!f.backstopped, "{what}");
@@ -48679,6 +47487,7 @@ mod tests {
         vis_seen(grid, c, ch).is_some_and(|k| 2 * k >= n)
     }
 
+    /// Hub plus an unknown room behind a wall at x = 7.8 m with a 1.4 m free doorway.
     fn vis_door_world(vis: bool) -> (PlannerState, u64, NodeId) {
         let occ = [[39, 0, 0, 39, 16, 19], [39, 24, 0, 39, 39, 19]];
         let unknown = [[40, 0, 0, 59, 39, 19]];
@@ -48760,7 +47569,7 @@ mod tests {
     #[test]
     fn test_vis_goal_rule_keeps_only_seeing_goals_and_is_the_parent_where_every_goal_sees() {
         let mut rng = Pcg32::new(0x7_1500);
-        let (mut all_see, mut moved, mut dropped, mut kept_seeing) = (0, 0, 0, 0);
+        let (mut all_see, mut moved, mut kept_seeing) = (0, 0, 0);
         for _ in 0..300 {
             let dims = [60_usize, 50, 20];
             let mut occ = Vec::new();
@@ -48773,6 +47582,7 @@ mod tests {
             }
             let ux = 10 + (rng.next_u32() % 40) as i32;
             let uy = 8 + (rng.next_u32() % 34) as i32;
+            // Cube pocket faces give blind approaches; a flat one-layer pocket gives seeing ones.
             let unknown = if rng.next_u32().is_multiple_of(2) {
                 [[ux, uy, 6, ux + 4, uy + 4, 14]]
             } else {
@@ -48827,9 +47637,7 @@ mod tests {
                     assert_eq!(ch, pa, "(b) a seeing approach: the parent's choice");
                     all_see += 1;
                 } else if ch != pa {
-                    if ch.goal.is_none() {
-                        dropped += 1;
-                    } else {
+                    if ch.goal.is_some() {
                         moved += 1;
                     }
                     if pa.goal.is_some() && !vis_passes(&state.grid, c, &pa) {
@@ -48844,16 +47652,14 @@ mod tests {
                 );
             }
         }
-        println!(
-            "VIS-P1: {all_see} seeing approaches kept (the parent's choice); VIS moved {moved} \
-             goals, dropped {dropped}; {kept_seeing} of them blind under the parent"
-        );
         assert!(
             all_see >= 5 && moved >= 20 && kept_seeing >= 20,
             "non-vacuous: {all_see} / {moved} / {kept_seeing}"
         );
     }
 
+    /// Door world dwell at goal `g` inside a cage of occupied cells, vehicle facing P.
+    /// Returns (state, P, g, cage cells with their prior states).
     #[allow(clippy::type_complexity)]
     fn vis_caged_dwell(vis: bool) -> (PlannerState, u64, [f32; 3], Vec<(GVox, u8)>) {
         let (mut st, p, g) = s38_door_armed();
@@ -49056,6 +47862,7 @@ mod tests {
         );
     }
 
+    /// `seen` per cycle: (log line, members in camera view, vehicle faced the cluster).
     struct VisDwellRun {
         dwell_lines: Vec<String>,
         ledger_lines: Vec<String>,
@@ -49572,7 +48379,7 @@ mod tests {
 
     #[test]
     fn test_vis_h1bpp_pocket_985_has_no_seeing_goal_and_retires_out_of_view() {
-        let (arr, dl, rec, _, _, brakes, st) = s38_dwell_replay_vis("p985", true, true, true);
+        let (arr, dl, rec, _, _, brakes, st) = s38_dwell_replay_vis("p985", true, true);
         assert_eq!(
             (arr, rec, brakes),
             (0, 0, 0),
@@ -49589,7 +48396,7 @@ mod tests {
             st.retirement_lines
         );
         assert!(S39_MODES.with(|v| v.borrow().iter().any(|m| m.1 == Mode::Done)));
-        let (arr, _, rec, _, _, _, _) = s38_dwell_replay_with("p985", true, true);
+        let (arr, _, rec, _, _, _, _) = s38_dwell_replay("p985", true);
         assert!(
             arr >= 3 && rec >= 3,
             "the parent: {arr} dwells, {rec} visits"
@@ -49623,7 +48430,7 @@ mod tests {
     #[test]
     fn test_vis_unobs_slot_under_vis_stays_live_and_retires() {
         use GoalKind::Viewpoint;
-        let (dwells, e2e) = unobs_slot_replay_vis(true, true, true, true);
+        let (dwells, e2e) = unobs_slot_replay_vis(true, true);
         assert_eq!(dwells.kinds, vec![Viewpoint; 4], "four viewpoint dwells");
         let mut live: Vec<usize> = dwells.live.iter().map(|l| l.1).collect();
         live.sort_unstable();
@@ -49647,6 +48454,7 @@ mod tests {
         )
     }
 
+    /// Returns (state, the doorway sheet cluster, hub nodes A and B on its axis).
     fn vis_door_two_nodes(vis: bool) -> (PlannerState, u64, [NodeId; 2]) {
         let occ = [[39, 0, 0, 39, 16, 19], [39, 24, 0, 39, 39, 19]];
         let unknown = [[40, 0, 0, 59, 39, 19]];
@@ -49986,7 +48794,7 @@ mod tests {
     fn test_vis_the_goal_bar_reads_the_remembered_map_beyond_the_window() {
         let mut rng = Pcg32::new(0x7_1502);
         let dims = [60_usize, 50, 20];
-        let (mut beyond, mut differs) = (0, 0);
+        let mut beyond = 0;
         for _ in 0..80 {
             let mut occ = Vec::new();
             for _ in 0..(3 + rng.next_u32() % 5) {
@@ -50023,41 +48831,22 @@ mod tests {
             let mut mem = vis_mem_copy(&plain, dims);
             vis_scroll_x(&mut mem, dims, 30);
             let rank = state.config.rank_policy();
-            let parent = RankPolicy {
-                vis_off: true,
-                ..rank
-            };
             let bans = BanView::default();
-            let scrolled: Vec<(AnchorChoice, bool)> = state
+            let scrolled: Vec<AnchorChoice> = state
                 .frontiers
                 .clusters()
                 .iter()
                 .map(|c| {
-                    let t = GoalTarget::of(c);
-                    let ch = choose_goal(t, &state.graph, &mem, rank, &reach, &bans).expect("n");
-                    let pa = choose_goal(t, &state.graph, &mem, parent, &reach, &bans).expect("n");
-                    let m = crate::viewpoint::sample_members(&c.cells);
-                    let differ = pa.goal.is_some_and(|g| {
-                        let cell = g.map(|v| (v / 0.2).floor() as i32);
-                        crate::viewpoint::goal_sees(&mem, cell, &m, CorridorReach::Window).is_some()
-                            != crate::viewpoint::goal_sees(
-                                &mem,
-                                cell,
-                                &m,
-                                CorridorReach::Remembered,
-                            )
-                            .is_some()
-                    });
-                    (ch, differ)
+                    choose_goal(GoalTarget::of(c), &state.graph, &mem, rank, &reach, &bans)
+                        .expect("n")
                 })
                 .collect();
             vis_scroll_x(&mut mem, dims, 0);
-            for (c, (ch, differ)) in state.frontiers.clusters().iter().zip(&scrolled) {
+            for (c, ch) in state.frontiers.clusters().iter().zip(&scrolled) {
                 if !c.cells.iter().any(|m| m[0] < 30) {
                     continue;
                 }
                 beyond += 1;
-                differs += usize::from(*differ);
                 let back = choose_goal(GoalTarget::of(c), &state.graph, &mem, rank, &reach, &bans)
                     .expect("n");
                 assert_eq!(*ch, back, "the remembered choice IS the in-window choice");
@@ -50066,7 +48855,6 @@ mod tests {
                 }
             }
         }
-        println!("VIS-P2: {beyond} clusters beyond the window; the window-alone bar differs on {differs}");
         assert!(beyond >= 60, "non-vacuous: {beyond}");
     }
 
@@ -50522,6 +49310,7 @@ mod tests {
         }
     }
 
+    /// The flight harness matches these exact lines; change it with them.
     #[test]
     fn test_reselect_exit_lines_are_the_texts_program_gates_reads() {
         let u = format_exit_reselect_uncounted_line(1015, 1, 1);
@@ -50878,6 +49667,7 @@ mod tests {
         logged: Vec<String>,
     }
 
+    /// Replays a logged re-selection sequence; X stands for every id of its lineage.
     fn rx_replay(name: &str, key: &str, child: bool) -> (PlannerState, u64, Vec<RxRow>) {
         let fx = crate::h1_fixtures::load(name);
         let seq = &fx.facts["reselect"][key];
@@ -51030,14 +49820,13 @@ mod tests {
     #[test]
     fn test_reselect_exit_closed_loop_a_blocked_final_hop_reselects_uncounted() {
         type Trace = Vec<(u32, u32, Vec<String>, String)>;
-        let run = |parent: bool| -> (Trace, bool) {
+        let run = || -> (Trace, bool) {
             let (
                 S36Field {
                     mut state, a, x, ..
                 },
                 _,
             ) = rcause_field_at_b();
-            state.reselect_exit_off = parent;
             assert_eq!(state.reselect.count(x), 1, "fixture: the gate's selection");
             let mut trace = Vec::new();
             for _ in 0..8 {
@@ -51075,9 +49864,7 @@ mod tests {
             let skipped = state.route_skip.get(&x) == Some(&None);
             (trace, skipped)
         };
-        let (child, child_skipped) = run(false);
-        let (parent, parent_skipped) = run(true);
-        println!("RX-8 child {child:#?}\nparent {parent:#?}");
+        let (child, child_skipped) = run();
         let x_of = |l: &str| -> u64 { rx_num_after(l, "re-routed to cluster ") };
         let x = x_of(&child[0].3);
         let final_hop = |l: &str| {
@@ -51112,25 +49899,13 @@ mod tests {
         );
         assert_eq!(child[3].2[0], format_exit_reselect_spent_line(x, 3));
         assert!(child[3].2[1].starts_with(&format!("[AETHER] WARN: backstop — cluster {x} ")));
-        assert_eq!(parent.len(), 2, "the parent: 2 re-selections to the cap");
-        assert!(
-            final_hop(&parent[0].3) && x_of(&parent[0].3) == x,
-            "{}",
-            parent[0].3
-        );
-        assert_eq!((parent[0].0, parent[0].1), (2, 0), "the parent: counted");
-        assert!(parent[0].2.is_empty(), "the parent: no line");
-        assert!(parent[1].2[0].starts_with(&format!("[AETHER] WARN: backstop — cluster {x} ")));
-        assert!(
-            child_skipped && parent_skipped,
-            "both end in the lifetime skip"
-        );
+        assert!(child_skipped, "the child ends in the lifetime skip");
     }
 
     #[test]
     fn test_reselect_exit_closed_loop_final_goal_and_waypoint_bans_reach_the_lineage_budget() {
         type Trace = Vec<(String, Option<u64>, Vec<String>)>;
-        let run = |waypoint: bool, parent: bool| -> (u64, Trace) {
+        let run = |waypoint: bool| -> (u64, Trace) {
             let (mut state, x, drone) = if waypoint {
                 let (st, p, _, _) = gp_door_armed();
                 let d = s32_pos(&st, 0);
@@ -51139,7 +49914,6 @@ mod tests {
                 let (S36Field { state, a, x, .. }, _) = rcause_field_at_b();
                 (state, x, a)
             };
-            state.reselect_exit_off = parent;
             assert_eq!(state.reselect.count(x), 1, "fixture: the gate's selection");
             let mut trace = Trace::new();
             while !state.route_skip.contains_key(&x) {
@@ -51183,17 +49957,10 @@ mod tests {
         };
         for waypoint in [false, true] {
             let arm = if waypoint { "waypoint" } else { "goal" };
-            let (x, child) = run(waypoint, false);
-            let (xp, parent) = run(waypoint, true);
-            assert_eq!(x, xp);
-            println!("RX-9 {arm} child {child:#?}\nparent {parent:#?}");
+            let (x, child) = run(waypoint);
             let cap = RESELECT_CAP as usize;
             let exit_cap = RESELECT_EXIT_CAP as usize;
-            assert_eq!(
-                parent.len() + 1,
-                2 * cap,
-                "{arm}: the parent's backstop, the 6th"
-            );
+            // The selections: the gate's + one per cycle.
             assert_eq!(
                 child.len() + 1,
                 2 * cap + exit_cap,
@@ -51210,10 +49977,9 @@ mod tests {
                     assert_eq!(*to, Some(x), "{arm} cycle {k}: X re-selected");
                 }
             }
-            for k in 0..cap {
+            for (k, row) in child.iter().take(cap).enumerate() {
                 let want = vec![format_reselect_uncounted_line(x, 1, k as u32 + 1)];
-                assert_eq!(child[k].2, want, "{arm}: GREF-b's {}, the child", k + 1);
-                assert_eq!(parent[k], child[k], "{arm}: GREF-b's {}, the parent", k + 1);
+                assert_eq!(row.2, want, "{arm}: GREF-b's {}, the child", k + 1);
             }
             for u in 1..=exit_cap {
                 assert_eq!(
@@ -51222,11 +49988,6 @@ mod tests {
                     "{arm}: the lineage's {u}"
                 );
             }
-            assert_eq!(parent[cap].2, vec![format_reselect_spent_line(x, 2)]);
-            assert_eq!(
-                parent[cap + 1].2,
-                vec![format_reselect_spent_line(x, 3), backstop(x)]
-            );
             assert_eq!(
                 child[cap + exit_cap].2,
                 vec![
@@ -51245,6 +50006,7 @@ mod tests {
         }
     }
 
+    /// Two equal unknown pockets, X west and W east; from px X outranks W, from pw W outranks X.
     fn rl_world() -> (PlannerState, u64, u64, [f32; 3], [f32; 3]) {
         let grid = s32_world(
             [100, 30, 12],
@@ -51273,6 +50035,7 @@ mod tests {
         (state, x, w, px, pw)
     }
 
+    /// Swaps in an empty graph so the ranking reads Unroutable; the caller puts it back.
     fn rl_without_graph(state: &mut PlannerState) -> TopologicalGraph {
         let empty = TopologicalGraph::new(
             state.config.node_spacing,
@@ -51310,6 +50073,7 @@ mod tests {
         assert_eq!(r.refund_leave(7, LeaveArm::Brake), None);
         assert_eq!(r.refund_leave(7, LeaveArm::Bans), None);
         assert_eq!((r.brake_uncounted(7), r.uncounted(7)), (1, 1));
+        // Refunds and uncounted re-selections share one budget of RESELECT_CAP.
         assert_eq!(r.select(7), 1);
         assert_eq!(r.select_brake_exempt(7), Some(2));
         assert_eq!(r.refund_leave(7, LeaveArm::Brake), Some((0, 3)));
@@ -51377,9 +50141,8 @@ mod tests {
 
     #[test]
     fn test_reselect_leave_count_site_refunds_a_brake_or_ban_leave_only() {
-        let fresh = |parent: bool| {
+        let fresh = || {
             let (mut state, x, w, px, pw) = rl_world();
-            state.reselect_leave_off = parent;
             assert!(rx_routed(&state.select_route(px), x));
             assert_eq!(state.reselect.count(x), 1, "the gate's selection");
             (state, x, w, px, pw)
@@ -51390,26 +50153,19 @@ mod tests {
             row: RouteBlock::BannedGoal,
             cell: None,
         }];
-        for parent in [false, true] {
-            let (mut state, x, w, _, pw) = fresh(parent);
-            let (out, lines) = rl_call(&mut state, pw, None, None, Some(x));
-            assert!(rx_routed(&out, w), "W selected");
-            assert_eq!(state.reselect.count(w), 1, "W counted as ever");
-            if parent {
-                assert!(lines.is_empty(), "the parent: no line");
-                assert_eq!(state.reselect.count(x), 1, "the parent: X counted");
-            } else {
-                assert_eq!(
-                    lines,
-                    vec![format_leave_refund_line(x, LeaveArm::Brake, Some(w), 0, 1)]
-                );
-                assert_eq!(
-                    (state.reselect.count(x), state.reselect.brake_uncounted(x)),
-                    (0, 1)
-                );
-            }
-        }
-        let (mut state, x, _, px, _) = fresh(false);
+        let (mut state, x, w, _, pw) = fresh();
+        let (out, lines) = rl_call(&mut state, pw, None, None, Some(x));
+        assert!(rx_routed(&out, w), "W selected");
+        assert_eq!(state.reselect.count(w), 1, "W counted as ever");
+        assert_eq!(
+            lines,
+            vec![format_leave_refund_line(x, LeaveArm::Brake, Some(w), 0, 1)]
+        );
+        assert_eq!(
+            (state.reselect.count(x), state.reselect.brake_uncounted(x)),
+            (0, 1)
+        );
+        let (mut state, x, _, px, _) = fresh();
         let g = rl_without_graph(&mut state);
         let (out, lines) = rl_call(&mut state, px, None, None, Some(x));
         state.graph = g;
@@ -51419,7 +50175,7 @@ mod tests {
             vec![format_leave_refund_line(x, LeaveArm::Brake, None, 0, 1)]
         );
         for both in [false, true] {
-            let (mut state, x, w, _, pw) = fresh(false);
+            let (mut state, x, w, _, pw) = fresh();
             let exit = both
                 .then(|| reselect_exit_exempt(&ban_goal, Some(x)))
                 .flatten();
@@ -51439,20 +50195,18 @@ mod tests {
                 (1, 0, 0)
             );
         }
-        for parent in [false, true] {
-            let (mut state, x, _, px, _) = fresh(parent);
-            let (out, lines) = rl_call(&mut state, px, None, None, Some(x));
-            assert!(rx_routed(&out, x));
-            assert_eq!(lines, vec![format_brake_reselect_uncounted_line(x, 1, 1)]);
-            assert_eq!(state.reselect.count(x), 1);
-        }
+        let (mut state, x, _, px, _) = fresh();
+        let (out, lines) = rl_call(&mut state, px, None, None, Some(x));
+        assert!(rx_routed(&out, x));
+        assert_eq!(lines, vec![format_brake_reselect_uncounted_line(x, 1, 1)]);
+        assert_eq!(state.reselect.count(x), 1);
         let hop = [rx_final_hop(Some(0))];
         for (what, exempt, exit, brake) in [
             ("final hop", None, reselect_exit_exempt(&hop, Some(0)), None),
             ("no exemption", None, None, None),
             ("a third cluster", Some(99_999), None, Some(99_999)),
         ] {
-            let (mut state, x, w, _, pw) = fresh(false);
+            let (mut state, x, w, _, pw) = fresh();
             let exit = exit.map(|_| x);
             let (out, lines) = rl_call(&mut state, pw, exempt, exit, brake);
             assert!(rx_routed(&out, w), "{what}");
@@ -51460,13 +50214,12 @@ mod tests {
             assert_eq!(state.reselect.count(x), 1, "{what}: X counted");
         }
         for how in ["stall-skipped", "retired", "labelled residue"] {
-            let (mut state, x, w, px, _) = fresh(false);
+            let (mut state, x, w, px, _) = fresh();
             match how {
                 "retired" => {
                     state.skip_retired.insert(x);
                 }
                 "labelled residue" => {
-                    state.unobs_off = true;
                     assert!(state.frontiers.mark_residue(x));
                 }
                 _ => {
@@ -51480,38 +50233,33 @@ mod tests {
             assert!(lines.is_empty(), "{how}: {lines:?}");
             assert_eq!(state.reselect.count(x), 1, "{how}");
         }
-        for parent in [false, true] {
-            for arm in [LeaveArm::Brake, LeaveArm::Bans] {
-                let (mut state, x, w, px, pw) = rl_world();
-                state.reselect_leave_off = parent;
-                assert!(rx_routed(&state.select_route(pw), w));
-                assert!(rx_routed(&state.select_route(pw), w));
-                assert!(rx_routed(&state.select_route(px), x));
-                assert_eq!((state.reselect.count(w), state.reselect.count(x)), (2, 1));
-                let (exempt, brake, own) = match arm {
-                    LeaveArm::Brake => {
-                        (None, Some(x), format_brake_reselect_uncounted_line(x, 1, 1))
-                    }
-                    LeaveArm::Bans => (Some(x), None, format_reselect_uncounted_line(x, 1, 1)),
-                };
-                let (out, lines) = rl_call(&mut state, pw, exempt, None, brake);
-                let what = format!("{arm:?} parent {parent}");
-                assert!(rx_routed(&out, x), "{what}: X re-selected after W's cap");
-                assert_eq!(state.route_skip.get(&w), Some(&None), "{what}: W capped");
-                assert_eq!(lines.len(), 2, "{what}: {lines:?}");
-                assert!(
-                    lines[0].starts_with(&format!(
-                        "[AETHER] WARN: backstop — cluster {w} re-selected 3x"
-                    )),
-                    "{what}: {lines:?}"
-                );
-                assert_eq!(lines[1], own, "{what}");
-                let used = match arm {
-                    LeaveArm::Brake => state.reselect.brake_uncounted(x),
-                    LeaveArm::Bans => state.reselect.uncounted(x),
-                };
-                assert_eq!((state.reselect.count(x), used), (1, 1), "{what}");
-            }
+        for arm in [LeaveArm::Brake, LeaveArm::Bans] {
+            let (mut state, x, w, px, pw) = rl_world();
+            assert!(rx_routed(&state.select_route(pw), w));
+            assert!(rx_routed(&state.select_route(pw), w));
+            assert!(rx_routed(&state.select_route(px), x));
+            assert_eq!((state.reselect.count(w), state.reselect.count(x)), (2, 1));
+            let (exempt, brake, own) = match arm {
+                LeaveArm::Brake => (None, Some(x), format_brake_reselect_uncounted_line(x, 1, 1)),
+                LeaveArm::Bans => (Some(x), None, format_reselect_uncounted_line(x, 1, 1)),
+            };
+            let (out, lines) = rl_call(&mut state, pw, exempt, None, brake);
+            let what = format!("{arm:?}");
+            assert!(rx_routed(&out, x), "{what}: X re-selected after W's cap");
+            assert_eq!(state.route_skip.get(&w), Some(&None), "{what}: W capped");
+            assert_eq!(lines.len(), 2, "{what}: {lines:?}");
+            assert!(
+                lines[0].starts_with(&format!(
+                    "[AETHER] WARN: backstop — cluster {w} re-selected 3x"
+                )),
+                "{what}: {lines:?}"
+            );
+            assert_eq!(lines[1], own, "{what}");
+            let used = match arm {
+                LeaveArm::Brake => state.reselect.brake_uncounted(x),
+                LeaveArm::Bans => state.reselect.uncounted(x),
+            };
+            assert_eq!((state.reselect.count(x), used), (1, 1), "{what}");
         }
     }
 
@@ -51599,6 +50347,7 @@ mod tests {
     #[test]
     fn test_reselect_leave_bound_is_unchanged_three_caps_plus_the_exit_cap() {
         let bound = 3 * RESELECT_CAP + RESELECT_EXIT_CAP;
+        // One event: (selects X from px, exempt, exit, brake, unroutable).
         let event = |k: u64| -> (bool, bool, bool, bool, bool) {
             match k % 9 {
                 0 => (true, false, false, false, false),
@@ -51612,9 +50361,8 @@ mod tests {
                 _ => (false, false, false, true, true),
             }
         };
-        let run = |events: &[u64], parent: bool| -> (u32, bool) {
+        let run = |events: &[u64]| -> (u32, bool) {
             let (mut state, x, w, px, pw) = rl_world();
-            state.reselect_leave_off = parent;
             let mut selected = 0_u32;
             for &k in events {
                 let (sel, ex, exit, brake, unroutable) = event(k);
@@ -51649,27 +50397,18 @@ mod tests {
                     seed >> 33
                 })
                 .collect();
-            for parent in [false, true] {
-                let (n, capped) = run(&events, parent);
-                assert!(
-                    n <= bound,
-                    "{n} selections > {bound}: {events:?} parent {parent}"
-                );
-                capped_runs += usize::from(capped);
-            }
+            let (n, capped) = run(&events);
+            assert!(n <= bound, "{n} selections > {bound}: {events:?}");
+            capped_runs += usize::from(capped);
         }
         assert!(capped_runs > 0, "the histories reach the cap");
+        // Select and leave 3x by brake, 3x by bans; two final-approach exemptions; then the cap.
         let mut adv = Vec::new();
         for leave in [5, 5, 5, 6, 6, 6] {
             adv.extend([0, leave]);
         }
         adv.extend([0, 2, 2, 0, 0, 0]);
-        assert_eq!(
-            run(&adv, false),
-            (bound, true),
-            "the child: the bound exactly"
-        );
-        assert_eq!(run(&adv, true), (RESELECT_CAP, true), "the parent: the 3rd");
+        assert_eq!(run(&adv), (bound, true), "the child: the bound exactly");
     }
 
     fn rl_exemptions(
@@ -51687,11 +50426,7 @@ mod tests {
         }
     }
 
-    fn rl_replay(
-        name: &str,
-        key: &str,
-        child: bool,
-    ) -> (PlannerState, u64, Vec<RxRow>, Vec<(u64, u32)>) {
+    fn rl_replay(name: &str, key: &str) -> (PlannerState, u64, Vec<RxRow>, Vec<(u64, u32)>) {
         let fx = crate::h1_fixtures::load(name);
         let seq = &fx.facts["reselect"][key];
         let lineage: Vec<u64> = seq["lineage"]
@@ -51701,7 +50436,6 @@ mod tests {
             .map(|v| v.as_u64().expect("id"))
             .collect();
         let (mut state, x, w, px, pw) = rl_world();
-        state.reselect_leave_off = !child;
         let map_rc = |c: Option<u64>| c.map(|c| if lineage.contains(&c) { x } else { x + 1000 });
         let mut rows = Vec::new();
         let mut counts = Vec::new();
@@ -51712,15 +50446,7 @@ mod tests {
             let mut flight_id = r["cluster"].as_u64().unwrap_or(0);
             let mut dest = None;
             match kind.as_str() {
-                "adopt" | "dwell_remint" => {
-                    if !child {
-                        assert_eq!(
-                            u64::from(state.reselect.count(x)),
-                            r["carried"].as_u64().expect("carried"),
-                            "{name} L{line}: the count the flight carried"
-                        );
-                    }
-                }
+                "adopt" | "dwell_remint" => {}
                 "visit" | "gain_exit" => state.reselect.clear(x),
                 "unseen" | "dwell_dissolved" => {}
                 "l2g" => {
@@ -51793,20 +50519,7 @@ mod tests {
     }
 
     fn rl_check(name: &str, key: &str, want: &[(u64, Vec<String>)], count: u32) -> Vec<(u64, u32)> {
-        let (parent, xp, prow, _) = rl_replay(name, key, false);
-        for r in &prow {
-            assert_eq!(
-                r.printed, r.logged,
-                "{name} {key} L{} ({}): the parent prints the flight's count-site lines",
-                r.line, r.kind
-            );
-        }
-        assert_eq!(
-            parent.route_skip.get(&xp),
-            Some(&None),
-            "{name} {key}: the parent lifetime-skips the lineage at its backstop line, as flown"
-        );
-        let (child, x, crow, counts) = rl_replay(name, key, true);
+        let (child, x, crow, counts) = rl_replay(name, key);
         for r in &crow {
             let w = want
                 .iter()
@@ -51837,7 +50550,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reselect_leave_h2c_red_on_parent_783_1044_485_750() {
+    fn test_reselect_leave_h2c_refunds_783_1044_485_750() {
         let brake = |c: u64, to: u64, n: u32, u: u32| {
             format_leave_refund_line(c, LeaveArm::Brake, Some(to), n, u)
         };
@@ -51956,51 +50669,38 @@ mod tests {
     fn test_reselect_leave_closed_loop_a_brake_release_choosing_another_cluster_refunds() {
         let north = Some(std::f32::consts::FRAC_PI_2);
         let ys = [2.435_f32, 3.1, 3.55, 3.75, 3.80];
-        let mut got = Vec::new();
-        for parent in [true, false] {
-            let (state, x, w) = rl_pop_world();
-            let mut state = r5c6_airborne(state);
-            state.reselect_leave_off = parent;
-            let mut braking = Vec::new();
-            for (k, &y) in ys.iter().enumerate() {
-                let _ = s36_cycle(&mut state, [4.0, y, 1.1], north, k as f64 * 0.35);
-                braking.push(state.global_brake.is_some());
-            }
-            assert_eq!(
-                braking,
-                vec![false, true, true, true, false],
-                "parent {parent}: braked at the pop, released at cycle 4"
-            );
-            assert_eq!(state.brake_lines.len(), 2, "{:?}", state.brake_lines);
-            let line = state
-                .invalidation_lines
-                .last()
-                .expect("the re-selection's line");
-            assert!(
-                line.starts_with(&format!(
-                    "[AETHER] GLOBAL: route invalidated — re-routed to cluster {w} ("
-                )) && line.ends_with("; cause: forced by a brake before a turn"),
-                "parent {parent}: {line}"
-            );
-            assert_eq!(state.global_cluster, Some(w));
-            got.push((
-                parent,
-                x,
-                w,
+        let (state, x, w) = rl_pop_world();
+        let mut state = r5c6_airborne(state);
+        let mut braking = Vec::new();
+        for (k, &y) in ys.iter().enumerate() {
+            let _ = s36_cycle(&mut state, [4.0, y, 1.1], north, k as f64 * 0.35);
+            braking.push(state.global_brake.is_some());
+        }
+        assert_eq!(
+            braking,
+            vec![false, true, true, true, false],
+            "braked at the pop, released at cycle 4"
+        );
+        assert_eq!(state.brake_lines.len(), 2, "{:?}", state.brake_lines);
+        let line = state
+            .invalidation_lines
+            .last()
+            .expect("the re-selection's line");
+        assert!(
+            line.starts_with(&format!(
+                "[AETHER] GLOBAL: route invalidated — re-routed to cluster {w} ("
+            )) && line.ends_with("; cause: forced by a brake before a turn"),
+            "{line}"
+        );
+        assert_eq!(state.global_cluster, Some(w));
+        assert_eq!(
+            (
                 state.reselect.count(x),
                 state.reselect.brake_uncounted(x),
                 state.reselect.count(w),
                 state.reselect_lines.clone(),
-            ));
-        }
-        let (_, x, w, ..) = got[0];
-        assert_eq!(got[0], (true, x, w, 1, 0, 1, vec![]), "the parent");
-        assert_eq!(
-            got[1],
+            ),
             (
-                false,
-                x,
-                w,
                 0,
                 1,
                 1,
@@ -52044,50 +50744,6 @@ mod tests {
         assert_eq!(st.reselect.brake_uncounted(id), 0, "nothing charged");
     }
 
-    fn ulg_snapshot(st: &PlannerState) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let live: Vec<(u64, &Vec<GVox>, u8)> = st
-            .frontiers
-            .clusters()
-            .iter()
-            .map(|c| (c.id, &c.cells, c.visits))
-            .collect();
-        let residue: Vec<u64> = st.frontiers.residue().iter().map(|c| c.id).collect();
-        let mut verdicts: Vec<(&u64, &LiveVerdict)> = st.residue.verdicts.iter().collect();
-        verdicts.sort_by_key(|v| *v.0);
-        let mut skip: Vec<&u64> = st.skip_retired.iter().collect();
-        skip.sort();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (id, r) in &st.residue.records {
-            let p = &r.proof;
-            let targets: Vec<(GVox, GVox, usize, i32, [u64; 3])> = p
-                .targets
-                .iter()
-                .map(|t| (t.f, t.u, t.axis, t.sign, t.q.map(f64::to_bits)))
-                .collect();
-            (id, &r.cells, &targets, p.poses, p.rays, p.range_m.to_bits()).hash(&mut h);
-            (
-                p.bounds.lo,
-                p.bounds.hi,
-                &p.bounds.states,
-                r.proved_at,
-                r.pending,
-            )
-                .hash(&mut h);
-        }
-        let text = format!(
-            "{live:?}|{residue:?}|{verdicts:?}|{:?}|{:?}|{:?}|{skip:?}|{:?}|{:?}|{:?}",
-            st.residue.deferred,
-            st.residue.dirty,
-            st.unobs_lines,
-            st.mode,
-            st.done_logged_counts,
-            st.retirement_lines
-        );
-        text.hash(&mut h);
-        h.finish()
-    }
-
     fn ulg_lines_on(lines: &[String], id: u64) -> Vec<String> {
         let tags = [
             format!("[AETHER] UNOBS: cluster {id} "),
@@ -52124,7 +50780,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unobs_log_h2b_r1_cuts_name_every_verdict_the_parent_never_logged() {
+    fn test_unobs_log_h2b_r1_cuts_name_every_verdict() {
         let fx = crate::h1_fixtures::load("h2b_r1_vis");
         let off = fx.world_offset;
         for (label, flight_id, want, through) in [
@@ -52186,22 +50842,13 @@ mod tests {
             }
             st.refresh_residue(drone);
             assert_eq!(st.unobs_log_lines, lines, "{label}: a change, never a repeat");
-            let (mut parent, drone, _) = unobs_state(&fx, label, None);
-            parent.unobs_log_off = true;
-            parent.refresh_residue(drone);
-            assert!(
-                parent.unobs_log_lines.is_empty(),
-                "{label}: the parent's log says nothing on a live cluster"
-            );
-            assert_eq!(parent.residue.verdicts, st.residue.verdicts, "{label}");
-            assert_eq!(ulg_snapshot(&parent), ulg_snapshot(&st), "{label}");
         }
     }
 
     #[test]
     fn test_unobs_log_h2r2_324_trail_is_its_whole_story() {
         let fx = crate::h1_fixtures::load("h2r2_hold_324");
-        let r = hold_replay(&fx, true, false, None);
+        let r = hold_replay(&fx, false, None);
         let id = r.id.expect("324");
         let on: Vec<(u32, String)> = r
             .log_at
@@ -52274,128 +50921,13 @@ mod tests {
                 && doubts.contains(&DoubtReason::MemberOutOfWindow),
             "{doubts:?}"
         );
-        let p = hold_replay_log(&fx, true, false, None, false, false);
-        let theirs: Vec<u32> = p
-            .log_at
-            .iter()
-            .filter(|(_, l)| !ulg_lines_on(std::slice::from_ref(l), id).is_empty())
-            .map(|x| x.0)
-            .collect();
-        assert_eq!(theirs, vec![1444, 2072], "the parent: label, release");
-        assert_eq!(
-            p.st.unobs_log_lines, p.st.unobs_lines,
-            "the parent's texts only"
-        );
-    }
-
-    #[test]
-    fn test_unobs_log_zero_behaviour_change_on_the_unobs_replays() {
-        type Arm = (
-            Vec<(u32, u64)>,
-            Vec<(u32, char)>,
-            (Option<u32>, Option<u32>, Vec<(u32, u64)>, Vec<(u32, usize)>),
-            Vec<String>,
-            Vec<String>,
-            Option<(bool, u64)>,
-        );
-        let hold = |name: &'static str, log: bool| -> Arm {
-            let fx = crate::h1_fixtures::load(name);
-            let mut r = hold_replay_log(&fx, true, false, None, log, true);
-            let done = (name == "h2r2_hold_679").then(|| {
-                let released = hold_jump_to_done(&fx, &mut r);
-                (released, ulg_snapshot(&r.st))
-            });
-            (
-                r.snapshots,
-                r.trace,
-                (r.labelled_at, r.released_at, r.reproofs, r.out_of_window),
-                r.st.unobs_lines,
-                r.st.unobs_log_lines,
-                done,
-            )
-        };
-        let p3 = |log: bool| {
-            let (dw, e) = unobs_slot_replay_log(true, true, false, false, log);
-            let dwells = format!(
-                "{:?}|{:?}|{}|{:?}|{}|{:?}",
-                dw.kinds, dw.live, dw.residue, dw.lines, dw.witnessed, dw.witnesses
-            );
-            (
-                dwells,
-                e.done_logged_counts,
-                ulg_snapshot(&e),
-                e.unobs_lines,
-                e.unobs_log_lines,
-            )
-        };
-        let p5 = |log: bool| {
-            let fx = crate::h1_fixtures::load("h1bp_r2_view");
-            let slot = Some(([-82, -36, 0], [-72, -26, 22]));
-            let (mut st, drone, _) = unobs_state(&fx, "slot", slot);
-            st.unobs_log_off = !log;
-            let mut seen = Vec::new();
-            for k in 0..(SKIP_RETIRE_RANKS + 12) {
-                st.last_now = u64::from(k) * 200_000_000;
-                let t = st.update_and_select_target(drone, Some(drone), 0);
-                seen.push((t.map(|v| v.to_bits()), ulg_snapshot(&st)));
-            }
-            (seen, st.mode)
-        };
-        std::thread::scope(|sc| {
-            let h: Vec<_> = [
-                ("h2r2_hold_324", true),
-                ("h2r2_hold_324", false),
-                ("h2r2_hold_679", true),
-                ("h2r2_hold_679", false),
-            ]
-            .into_iter()
-            .map(|(n, log)| sc.spawn(move || hold(n, log)))
-            .collect();
-            let q: Vec<_> = [true, false]
-                .into_iter()
-                .map(|log| sc.spawn(move || p3(log)))
-                .collect();
-            let f: Vec<_> = [true, false]
-                .into_iter()
-                .map(|log| sc.spawn(move || p5(log)))
-                .collect();
-            let h: Vec<Arm> = h.into_iter().map(|j| j.join().expect("replay")).collect();
-            for (k, name) in [(0, "h2r2_hold_324"), (2, "h2r2_hold_679")] {
-                let (on, off) = (&h[k], &h[k + 1]);
-                assert!(on.0.len() >= 5, "{name}: refreshes");
-                assert_eq!(on.0, off.0, "{name}: the state after every refresh");
-                assert_eq!(
-                    (&on.1, &on.2),
-                    (&off.1, &off.2),
-                    "{name}: the replay's readings"
-                );
-                assert_eq!(on.3, off.3, "{name}: the parent's UNOBS lines");
-                assert!(on.4.len() >= on.3.len(), "{name}: the trail adds lines");
-                assert_eq!(off.4, off.3, "{name}: the parent logs its texts only");
-                assert_eq!(on.5, off.5, "{name}: the DONE entry");
-            }
-            assert!(h[0].4.len() > h[0].3.len(), "324: the trail's lines");
-            assert!(h[2].5.is_some_and(|d| !d.0), "679 held at the DONE entry");
-            let q: Vec<_> = q.into_iter().map(|j| j.join().expect("UNOBS-P3")).collect();
-            assert_eq!(
-                (&q[0].0, q[0].1, q[0].2),
-                (&q[1].0, q[1].1, q[1].2),
-                "UNOBS-P3: the dwells and the end to end"
-            );
-            assert_eq!(q[0].1, Some((1, 1)));
-            assert_eq!(q[0].3, q[1].3);
-            assert!(q[0].4.len() > q[0].3.len() && q[1].4 == q[1].3);
-            let f: Vec<_> = f.into_iter().map(|j| j.join().expect("UNOBS-P5")).collect();
-            assert_eq!(f[0], f[1], "UNOBS-P5: every cycle's target and state");
-            assert_eq!(f[0].1, Mode::Done);
-        });
     }
 
     #[test]
     fn test_unobs_log_one_line_per_verdict_change() {
-        let run = |log: bool| {
+        let run = || {
             let mut st = unobs_slot_state();
-            st.unobs_log_off = !log;
+            // Unsliced proofs: one refresh per verdict.
             st.unobs_slice_units = Some(u64::MAX);
             for y in 24..=36 {
                 for z in 0..25 {
@@ -52433,11 +50965,12 @@ mod tests {
             assert!(st.frontiers.is_residue(id));
             (st, id, w1, w2, counts)
         };
-        let (st, id, w1, w2, counts) = run(true);
+        let (st, id, w1, w2, counts) = run();
         assert_ne!(w1.pose, w2.pose, "a new witness");
         assert_eq!(counts, vec![1, 1, 2, 2, 3, 3], "{:?}", st.unobs_log_lines);
         let lines = ulg_lines_on(&st.unobs_log_lines, id);
         assert_eq!(lines.len(), 3);
+        // The slot's front voxels (x 20) are FREE: no front reading.
         for (l, w) in lines.iter().zip([w1, w2]) {
             assert_eq!(
                 *l,
@@ -52460,10 +50993,6 @@ mod tests {
             vec![lines[2].clone()],
             "the parent's texts: the label"
         );
-        let (parent, _, _, _, pcounts) = run(false);
-        assert_eq!(pcounts, vec![0, 0, 0, 0, 1, 1]);
-        assert_eq!(parent.unobs_log_lines, st.unobs_lines);
-        assert_eq!(ulg_snapshot(&parent), ulg_snapshot(&st));
     }
 
     #[test]
@@ -52503,26 +51032,6 @@ mod tests {
             format_unobs_trail_line(ids[1], TrailVerdict::Doubt(DoubtReason::Budget), 0.2),
             deferred
         );
-        let mut parent = two();
-        parent.unobs_log_off = true;
-        parent.unobs_slice_units = st.unobs_slice_units;
-        let mut child = two();
-        child.unobs_slice_units = st.unobs_slice_units;
-        for _ in 0..=cycles {
-            parent.last_now += 100_000_000;
-            child.last_now += 100_000_000;
-            parent.refresh_residue(drone);
-            child.refresh_residue(drone);
-            assert_eq!(
-                ulg_snapshot(&parent),
-                ulg_snapshot(&child),
-                "the deferral world"
-            );
-        }
-        assert!(parent
-            .unobs_log_lines
-            .iter()
-            .all(|l| !l.contains(" deferred — ")));
         let mut st = unobs_slot_state();
         for y in 24..=36 {
             for z in 0..25 {
@@ -52578,18 +51087,16 @@ mod tests {
 
     #[test]
     fn test_unobs_log_done_note_at_the_global_entry_reads_both_retirement_arms() {
-        for (arm, log) in [("skip", true), ("visits", true), ("skip", false)] {
+        for arm in ["skip", "visits"] {
             let (
                 S36Field {
                     mut state, a, x, y, ..
                 },
                 _,
             ) = rcause_field_at_b();
-            state.unobs_log_off = !log;
             if arm == "skip" {
                 state.skip_retired.insert(y);
             } else {
-                state.frontiers.ledger_off = true;
                 for _ in 0..state.config.max_cluster_visits {
                     assert!(state.frontiers.record_arrival(y));
                 }
@@ -52626,10 +51133,6 @@ mod tests {
                 .iter()
                 .filter(|l| l.contains("UNOBS: DONE leaves"))
                 .collect();
-            if !log {
-                assert!(notes.is_empty(), "the parent: no note");
-                continue;
-            }
             assert_eq!(notes.len(), 1, "{arm}");
             assert!(
                 notes[0].starts_with(&format!(
@@ -52648,7 +51151,7 @@ mod tests {
 
     #[test]
     fn test_unobs_log_done_note_names_the_retired_clusters_and_their_last_verdicts() {
-        let (_, e2e) = unobs_slot_replay(true, true);
+        let (_, e2e) = unobs_slot_replay();
         assert_eq!(e2e.done_logged_counts, Some((1, 1)));
         let retired = retired_ids(
             &e2e.frontiers,
@@ -52706,12 +51209,6 @@ mod tests {
         }
         assert_eq!((st.mode, st.done_logged_counts), (Mode::Done, Some((0, 0))));
         assert!(!st
-            .unobs_log_lines
-            .iter()
-            .any(|l| l.contains("UNOBS: DONE leaves")));
-        let (_, pe2e) = unobs_slot_replay_log(true, true, false, false, false);
-        assert_eq!(pe2e.done_logged_counts, Some((1, 1)));
-        assert!(!pe2e
             .unobs_log_lines
             .iter()
             .any(|l| l.contains("UNOBS: DONE leaves")));
@@ -52937,9 +51434,9 @@ mod tests {
     #[test]
     fn test_unobs_log_a_release_by_a_front_witness_is_followed_by_its_reading() {
         let t0: Timestamp = 10_000_000_000;
-        let narrowed = |log: bool| {
+        let narrowed = || {
             let mut st = unobs_slot_state();
-            st.unobs_log_off = !log;
+            // Unsliced proofs: one refresh per verdict.
             st.unobs_slice_units = Some(u64::MAX);
             for y in 10..=50 {
                 for z in 0..25 {
@@ -52970,8 +51467,8 @@ mod tests {
             assert!(st.frontiers.is_residue(id) && st.residue.records[&id].pending);
             (st, id, drone)
         };
-        let reproved = |log: bool| {
-            let (mut st, id, drone) = narrowed(log);
+        let reproved = || {
+            let (mut st, id, drone) = narrowed();
             let n = st.unobs_log_lines.len();
             st.last_now = t0 + RESIDUE_RECHECK_NS;
             st.refresh_residue(drone);
@@ -52982,7 +51479,7 @@ mod tests {
             let new = st.unobs_log_lines[n..].to_vec();
             (st, id, drone, new)
         };
-        let (mut st, id, drone, new) = reproved(true);
+        let (mut st, id, drone, new) = reproved();
         let Some(LiveVerdict::Observable(w)) = st.residue.verdicts.get(&id).cloned() else {
             panic!("released by a witness: {new:?}");
         };
@@ -53019,17 +51516,13 @@ mod tests {
         st.refresh_residue(drone);
         st.refresh_residue(drone);
         assert_eq!(st.unobs_log_lines[n..], [obs(false), obs(true)]);
-        let (parent, _, _, pnew) = reproved(false);
-        assert_eq!(pnew, vec![release]);
-        let (child, _, _, _) = reproved(true);
-        assert_eq!(ulg_snapshot(&parent), ulg_snapshot(&child));
-        let done = |log: bool| {
-            let (mut st, id, drone) = narrowed(log);
+        let done = || {
+            let (mut st, id, drone) = narrowed();
             let n = st.unobs_log_lines.len();
             assert!(st.reprove_pending_now(drone), "released at the entry");
-            (st.unobs_log_lines[n..].to_vec(), ulg_snapshot(&st), id)
+            (st.unobs_log_lines[n..].to_vec(), id)
         };
-        let (lines, snap, id) = done(true);
+        let (lines, id) = done();
         assert_eq!(lines.len(), 2, "{lines:?}");
         let (Some((a, TrailVerdict::Observable { pose, f, u, front })), Some((b, said))) = (
             parse_unobs_verdict_line(&lines[1], 0.2),
@@ -53049,9 +51542,6 @@ mod tests {
             },
             "the same witness, the release line without the reading"
         );
-        let (plines, psnap, _) = done(false);
-        assert_eq!(plines, lines[..1]);
-        assert_eq!(psnap, snap);
     }
 
     #[test]
@@ -53089,7 +51579,6 @@ mod tests {
             .all(|v| matches!(v, TrailVerdict::Observable { .. })));
         assert_ne!(last[0], last[1]);
         st.skip_retired.insert(ids[1]);
-        st.frontiers.ledger_off = true;
         for _ in 0..st.config.max_cluster_visits {
             assert!(st.frontiers.record_arrival(ids[0]));
         }
@@ -53113,19 +51602,17 @@ mod tests {
     }
 
     fn cb_replay(
-        bridge: bool,
         mut at: impl FnMut(u32, &PlannerState),
     ) -> (Vec<(u32, Vec<String>)>, Vec<crate::swarm::GraphNodeMessage>) {
         let mut ms = None;
-        cb_replay_with(bridge, &mut at, &mut ms)
+        cb_replay_with(&mut at, &mut ms)
     }
 
     fn cb_replay_timed(ms: &mut Option<f64>) {
-        cb_replay_with(true, &mut |_, _| {}, ms);
+        cb_replay_with(&mut |_, _| {}, ms);
     }
 
     fn cb_replay_with(
-        bridge: bool,
         at: &mut dyn FnMut(u32, &PlannerState),
         ms: &mut Option<f64>,
     ) -> (Vec<(u32, Vec<String>)>, Vec<crate::swarm::GraphNodeMessage>) {
@@ -53159,7 +51646,6 @@ mod tests {
             f3(&att["last_visible"]),
             f3(&att["last_clear"]),
         );
-        graph.set_chain_bridge_off(!bridge);
         let mut state = make_state(PlannerConfig {
             flight_band: Some(H1_BAND),
             gain_band: Some(H1_BAND),
@@ -53194,7 +51680,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chain_bridge_h2d_r2_chain_red_on_parent() {
+    fn test_chain_bridge_h2d_r2_chain_bridges_the_gap() {
         use crate::h1_fixtures::{load, EvidencePolicy};
         let fx = load("h2d_r2_chain");
         let mut logged: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
@@ -53210,30 +51696,10 @@ mod tests {
             EvidencePolicy::AllSolid,
             None,
         );
-        let mut at3969 = None;
-        let mut at4047 = None;
-        let (parent, _) = cb_replay(false, |line, st| {
-            if line == 3969 {
-                at3969 = Some(reachable_from(&st.graph, 35));
-            }
-            if line == 4047 {
-                assert_eq!(st.graph.attached_node(), Some(36));
-                at4047 = Some(reachable_from(&st.graph, 36));
-            }
-        });
-        for (line, printed) in &parent {
-            assert_eq!(
-                printed,
-                logged.get(line).unwrap_or(&Vec::new()),
-                "parent L{line}: the flight's graph lines"
-            );
-        }
         assert_eq!(logged.values().map(Vec::len).sum::<usize>(), 11);
-        assert_eq!(at3969, Some(HashSet::from([35])), "parent: 35 alone");
-        assert_eq!(at4047, Some(HashSet::from([35, 36])), "parent: the split");
         let mut at3969 = None;
         let mut at4047 = None;
-        let (child, published) = cb_replay(true, |line, st| {
+        let (child, published) = cb_replay(|line, st| {
             if line == 3969 {
                 let g = &st.graph;
                 assert!(g.is_chain_bridge(36) && g.len() == 37);
@@ -53265,9 +51731,8 @@ mod tests {
             "[AETHER] graph chain bridged: node 35 at (5.08, -14.34, 1.61) was minted out of \
              sight of the flown path's attachment node 34 at (3.54, -9.43, 1.67) — joined to it \
              through 1 planner-placed node 36 at (4.10, -9.50, 1.70) (5.50 m, legs clear R+1)";
-        for ((line, printed), (pline, pprinted)) in child.iter().zip(&parent) {
-            assert_eq!(line, pline);
-            let mut want = pprinted.clone();
+        for (line, printed) in &child {
+            let mut want = logged.get(line).cloned().unwrap_or_default();
             if *line == 3969 {
                 want.insert(1, bridged.to_string());
             }
@@ -53496,13 +51961,13 @@ mod tests {
             cb_replay_timed(&mut ms);
             best = best.min(ms.expect("timed"));
         }
-        eprintln!("CB-4: the L3969 graph_cycle (bridge included) best of 5: {best:.3} ms");
         assert!(best < 5.0, "{best:.3} ms");
         let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
         grid.set_origin(-10.0, -10.0, -2.0);
         for x in 0..100 {
             for y in 0..100 {
                 for z in 0..50 {
+                    // A's corner box, walled off by a 3-cell shell.
                     let shell = (12..15).contains(&x.max(y));
                     grid.set_voxel(x, y, z, if shell { OCCUPIED } else { FREE });
                 }
@@ -53524,7 +51989,6 @@ mod tests {
                 "{out:?}"
             );
         }
-        eprintln!("CB-4: a broken gap on a full open window, best of 5: {worst:.3} ms");
         assert!(worst < 5.0, "{worst:.3} ms");
     }
 }

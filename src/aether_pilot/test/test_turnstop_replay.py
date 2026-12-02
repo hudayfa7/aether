@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Closed-loop replays of the planner's stop-point brake rule on two recorded flight events."""
 import functools
 import hashlib
 import json
@@ -147,6 +148,7 @@ def grid_at(tag, t):
 
 
 def planner_grid(tag, tc):
+    """The planner judges on its own grid, published just after the target at tc."""
     for tg, cells in _grids(tag):
         if tg >= tc - 1e-3:
             return cells
@@ -213,17 +215,19 @@ class Planner:
     rule: Rule
     route: list
     turnstop: bool
+    # Brake target: 'pose', or 'stop' for the stop point clamped to the clear motion ray.
     target: str = "pose"
     head: int = 0
     hold: bool = False
     wait_since: float = None
     wait_head: int = None
     wait_lapsed: bool = False
-    prev: tuple = None
+    prev: tuple = None  # (planner pose, cycle time)
     emission: tuple = None
     yaw: float = 0.0
     tracker: dict = None
     brake: dict = None
+    # (braked emission, its stall tracker), carried across a pop brake.
     brake_stall: tuple = None
     select_at: float = None
     seed: tuple = None
@@ -249,6 +253,7 @@ class Planner:
             if why is not None:
                 return self._start_brake(tc, pp, vel, stop, 0, why, occ)
         if self.brake is not None:
+            # A missing velocity reading never releases the brake early.
             s = None if vel is None else _mag(vel)
             waited = tc - self.brake["since"]
             if (s is None or s > rule.release) and waited < rule.brake_max - 1e-9:
@@ -257,6 +262,7 @@ class Planner:
             self.log.append((round(tc, 3), "RELEASE", self.brake["cycles"], round(waited, 2), why,
                              None if s is None else round(s, 2)))
             self.brake = None
+            # Modelled re-selection: first flyable vertex left, braked head included.
             for i in range(self.head, len(self.route)):
                 if refused(pp, self.route[i], occ) is None:
                     rev = reversal_why(rule, pp, vel, self.route[i])
@@ -280,6 +286,7 @@ class Planner:
                 self.wait_head = None
         else:
             self._s36(tc, pp, veh_yaw)
+        # Production re-ranks a refused route; the model stops planning here instead.
         cell = refused(pp, self.route[self.head], occ)
         if cell is not None:
             self.log.append((round(tc, 3), "ROUTE INVALIDATED", self.head, cell))
@@ -294,6 +301,7 @@ class Planner:
                     self.log.append((round(tc, 3), "HOLD", self.head, cell))
                 self.hold, held_now = True, True
                 break
+            # The margin wait is decided before the brake rule: a waited head is never judged.
             lapsed_now = False
             if refused(pp, nxt, occ, R_CELLS + 1) is not None:
                 if self.wait_head != self.head:
@@ -368,6 +376,7 @@ class Planner:
         return t, self.yaw
 
     def _s36(self, tc, pp, veh_yaw):
+        """Sample the no-progress stall tracker on the current emission; pivoting pauses it."""
         e = self.emission
         if e is None:
             return
@@ -420,6 +429,7 @@ def _smoothed_at(c, w):
 
 
 def closed_loop(tag, turnstop, planner_model=True, horizon_s=HORIZON_S, lag=None, phase=0.0, target="pose"):
+    """Replay `tag` from W; planner_model=False flies the recorded target schedule."""
     fx = load_fixture()
     c = fx["cases"][tag]
     rule = planner_rule()
@@ -437,6 +447,7 @@ def closed_loop(tag, turnstop, planner_model=True, horizon_s=HORIZON_S, lag=None
     if tag == "node6":
         planner.emission = tuple(c["held_at_W"])
         planner.select_at = times[0]
+    # Seed pose: the logged vehicle one lag back, so a swept lag reads a consistent velocity.
     ulog = c["init"]["ulog_vehicle"]
     seed_pose = min(ulog, key=lambda r: abs(r[0] - (seed["t"] - lag)))
     planner.prev = (tuple(seed_pose[1:4]), seed["t"])
@@ -667,6 +678,7 @@ def test_the_rust_trace_is_the_closed_loops():
         assert abs(float(t) - (m[0] - c["W"])) < 1e-3, (t, m)
         assert math.dist((float(x), float(y), float(z)), m[1]) < 0.01, ((x, y, z), m)
         assert abs(float(yaw) - m[2]) < 1e-3, (yaw, m)
+    # pl.trace[i] is inputs[i + 1]'s decision (the seed decides nothing).
     model = "".join("b" if k == "brake" else str(h) for _, k, h in pl.trace[: len(decisions)])
     assert model == decisions, (model, decisions)
     releases = _releases(run)
@@ -677,6 +689,7 @@ def test_the_rust_trace_is_the_closed_loops():
 
 
 def _open_space_brake(rule, target, lag=0.41, period=0.35, v0_after=3.0, horizon=8.0):
+    """Brake on an empty grid; returns (first stop point, (secs, |v|) at release, rest)."""
     occ = frozenset()
     veh = _HeadingStub((0.0, 0.0, 2.0), math.pi / 2)
     pub = (0.0, 0.0, 2.0)

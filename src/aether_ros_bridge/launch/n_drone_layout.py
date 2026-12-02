@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""ROS-free helpers computing topics, frames and spawn poses for the N-drone launcher."""
 import math
 import os
 import re
@@ -58,6 +59,7 @@ def world_name_from_sdf(sdf_path: str) -> str:
 
 
 def target_sys_id_for(drone_id: int) -> int:
+    """PX4 SITL `-i N` sets MAV_SYS_ID to N + 1."""
     return drone_id + 1
 
 
@@ -142,9 +144,11 @@ def world_anchor_tf_args(
 
 
 def gz_resource_path(models_dir: str, existing: str) -> str:
+    """models_dir goes first so the vendored models win over PX4's and the Fuel cache."""
     entries = [e for e in existing.split(":") if e and e != models_dir]
     return ":".join([models_dir, *entries])
 
 
 def format_spawn_pose(pose: Tuple[float, float, float]) -> str:
+    """Fixed-point, never scientific notation, which would break PX4's pose-string parse."""
     return f"{pose[0]:.6f},{pose[1]:.6f},{pose[2]:.6f}"

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Generates the C FFI header with cbindgen and builds the CUDA raycast kernel with nvcc.
+// Default GPU targets: sm_87 (Jetson Orin), sm_120 (RTX 50-series), compute_120 PTX.
+// AETHER_CUDA_ARCH overrides them with comma-separated compute capabilities, e.g. "87,120".
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -91,7 +94,7 @@ fn build_cuda_kernel(crate_dir: &str) {
         );
     }
 
-    let _ = std::fs::remove_file(&cuda_lib);
+    let _ = std::fs::remove_file(&cuda_lib); // ar appends to existing archives
     let ar_status = Command::new("ar")
         .args(["rcs", &cuda_lib, &cuda_obj])
         .status()
@@ -108,6 +111,7 @@ fn build_cuda_kernel(crate_dir: &str) {
     println!("cargo:rustc-link-search=native={}", cuda_lib_dir.display());
     println!("cargo:rustc-link-lib=static=raycast_kernel");
     println!("cargo:rustc-link-lib=dylib=cudart");
+    // nvcc-generated objects need cudart's C++ runtime symbols.
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }
 

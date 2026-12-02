@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Pure-function tests for aether_pilot.crash_guard."""
 import math
 
 from aether_pilot.crash_guard import (
@@ -7,12 +8,12 @@ from aether_pilot.crash_guard import (
     is_odom_insane,
     is_tilt_crash,
     tilt_angle_rad,
-    update_crash_latch,
     update_tilt_streak,
 )
 
 
 def _quat_from_euler_zyx(roll: float, pitch: float, yaw: float):
+    """Return a (w, x, y, z) Hamilton quaternion from ZYX Euler angles in radians."""
     cr, sr = math.cos(roll / 2.0), math.sin(roll / 2.0)
     cp, sp = math.cos(pitch / 2.0), math.sin(pitch / 2.0)
     cy, sy = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
@@ -42,6 +43,7 @@ def test_tilt_level_and_pure_yaw_is_zero():
 
 
 def test_tilt_inversion_reads_pi_roll_and_pitch():
+    """The pitch case catches an xyzw misread, which sees pure yaw and reads tilt 0."""
     roll_180 = tilt_angle_rad(0.0, 1.0, 0.0, 0.0)
     pitch_180 = tilt_angle_rad(0.0, 0.0, 1.0, 0.0)
     assert roll_180 is not None and pitch_180 is not None
@@ -176,6 +178,7 @@ def test_odom_nominal_full_speed_never_fires():
 
 
 def test_odom_gap_allowance_scales_with_dt():
+    """9.9 m is above the 5 m floor, so it passes only through the dt-scaled allowance."""
     prev = (0.0, 0.0, 0.0)
     max_velocity = 2.0
     gap_sec = 5.0
@@ -226,16 +229,6 @@ def test_odom_pathological_dt_safe():
         assert is_odom_insane(prev, (6.0, 0.0, 0.0), dt, 2.0) is True, (
             f"6 m > floor must still fire at dt={dt}"
         )
-
-
-def test_crash_latch_is_absorbing():
-    assert update_crash_latch(False, False, False) is False
-    assert update_crash_latch(False, True, False) is True
-    assert update_crash_latch(False, False, True) is True
-    latch = update_crash_latch(False, True, False)
-    for i in range(1000):
-        latch = update_crash_latch(latch, False, False)
-        assert latch is True, f"latch released at recovered tick {i}"
 
 
 def _mission_pos(t: float):
@@ -301,7 +294,7 @@ def test_nominal_mission_profile_never_latches():
         tilt_fired = tilt_fired or crashed
     assert max_streak == 8
 
-    assert update_crash_latch(False, tilt_fired, odom_fired) is False
+    assert not (tilt_fired or odom_fired)
 
 
 def test_odom_first_garbage_jump_latches_immediately():
@@ -312,14 +305,14 @@ def test_odom_first_garbage_jump_latches_immediately():
 
     first_fired = is_odom_insane(pos_a, pos_b, dt, max_velocity)
     assert first_fired is True, "the A->B jump must fire at A->B"
-    latch = update_crash_latch(False, False, first_fired)
-    assert latch is True
+    latch = first_fired
 
+    # The node moves prev to B in the same callback, so later small steps read sane.
     prev = pos_b
     for i in range(1, 101):
         new = (90.0 + 0.02 * i, 0.0, 0.0)
         fired = is_odom_insane(prev, new, dt, max_velocity)
         assert fired is False, "post-jump small deltas must read sane"
-        latch = update_crash_latch(latch, False, fired)
+        latch = latch or fired
         prev = new
     assert latch is True

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Flight verdict: each criterion's value vs threshold; exit 0 PASS, 1 FAIL, 2 VOID."""
 from __future__ import annotations
 
 import hashlib
@@ -42,7 +43,7 @@ class Row:
     name: str
     value: Any
     threshold: str
-    status: str
+    status: str  # PASS | FAIL | VOID | WARN | INFO
     detail: str = ""
 
     def as_dict(self) -> Dict:
@@ -59,6 +60,7 @@ class VerdictInputs:
     pxh_log: Optional[str] = None
     ns: str = "drone_1"
     model: str = "x500_depth_1"
+    # None: derived from the flown world SDF.
     seed: Optional[int] = None
     layout: Optional[str] = None
     coverage_json: Optional[str] = None
@@ -69,7 +71,7 @@ class VerdictInputs:
     arm_t: Optional[float] = None
     expected_spawn: Optional[Tuple[float, float, float]] = None
     check_regenerate: bool = True
-    pxh_log_end_offset: Optional[int] = None
+    pxh_log_end_offset: Optional[int] = None  # bytes of the PX4 log at flight end (harness-recorded)
     end_reason: Optional[str] = None
     end_detail: Optional[str] = None
     rendering: Optional[str] = None
@@ -102,6 +104,7 @@ def _t2_digest(recs: Sequence[Dict], t0: Optional[float]) -> str:
 
 
 def regenerate_matches(world_path: str, seed: int, layout: str) -> Optional[bool]:
+    """Regenerate the world and compare sha256; None if the generator is unavailable."""
     ws = os.environ.get("AETHER_WS", os.path.expanduser("~/aether_ws"))
     exe = os.path.join(ws, "install", "aether_scenario_gen", "lib", "aether_scenario_gen", "generate")
     if not os.path.exists(exe):
@@ -147,6 +150,7 @@ def bag_status_spans(status_t: Optional[np.ndarray], arm_t: Optional[float], end
 
 def failsafe_decision(pxh_count_truncated: Optional[int], pxh_count_full: Optional[int], bag_inflight_events: Optional[int],
                       bag_spans: bool, mark_present: bool) -> Tuple[int, str, Optional[str], Optional[str]]:
+    """Failsafe count: max of the flight-bounded sources, else the whole PX4 log."""
     candidates: List[Tuple[int, str]] = []
     if bag_spans and bag_inflight_events is not None:
         candidates.append((bag_inflight_events, "bag vehicle_status.failsafe (in-flight)"))
@@ -229,6 +233,7 @@ def compute_verdict(inp: VerdictInputs) -> Dict:
     out["judge"] = judge_record()
     out["judge_version"] = JUDGE_VERSION
 
+    # Derive the layout first so a non-rooms world is named before the regions refuse it.
     layout: Optional[str] = inp.layout
     try:
         solids = world_mod.parse_sdf_solids(inp.world)

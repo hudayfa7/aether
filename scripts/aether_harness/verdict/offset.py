@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Odom to gz frame offset (world = odom + offset): median of wall-clock pairs while airborne."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -79,6 +80,7 @@ def estimate_offset(
 
 
 def offset_from_plan_lines(plan_pos: List[Tuple[float, Tuple[float, float, float]]], gz: Track, **kw) -> OffsetEstimate:
+    """Fallback without a bag: Plan pos lines (odom frame) as a coarse odom track."""
     if not plan_pos:
         return OffsetEstimate(None, 0, None, 0, None, None, "no plan lines")
     t = np.array([p[0] for p in plan_pos])

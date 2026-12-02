@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Determinism tests: the same seed and params give byte-identical SDF."""
 import hashlib
 import random
 
 from aether_scenario_gen.generator import render_sdf
 
+# Default-params seed 42 output; if this changes, fix the code, do not update the hash.
 _SEED_42_GOLDEN_SHA256 = (
     "7dc1d2ff564e1ba081889131b1592baaadef7b525449961073d0269ff57d217e"
 )

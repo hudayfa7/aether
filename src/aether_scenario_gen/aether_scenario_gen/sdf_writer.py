@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Serialises a WorldModel into a deterministic, PX4-loadable SDF world string."""
 from typing import List
 
 from .world_model import Obstacle, Partition, WorldModel
 
+# PX4-loadable scaffolding; the Sensors plugin renders the depth cloud the planner needs.
 SCAFFOLDING = """\
     <physics type="ode">
       <max_step_size>0.004</max_step_size>
@@ -102,6 +104,7 @@ _OBSTACLE_MATERIAL = "<ambient>0.4 0.4 0.6 1</ambient><diffuse>0.4 0.4 0.6 1</di
 
 
 def _fmt(value: float) -> str:
+    """Fixed 4 dp; adding 0.0 turns -0.0 into 0.0 so output bytes stay deterministic."""
     return f"{value + 0.0:.4f}"
 
 
@@ -153,6 +156,7 @@ def _containment_models(model: WorldModel) -> List[str]:
     t = model.wall_thickness
     h = model.ceiling_height
     cz = h / 2.0
+    # Add one wall thickness so the corners close without gaps.
     span = model.room_side + t
 
     walls = [

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Preflight checks: foreign processes, free space, UDP port, PX4 params, px4_msgs shape."""
 from __future__ import annotations
 
 import os
@@ -13,12 +14,14 @@ SELF_MARKERS = ("aether_harness", "sim_headless.sh")
 FREE_SPACE_FLOOR_GB = 20.0
 AGENT_UDP_PORT = 8888
 
+# Params a fresh SITL boot or the harness itself changes; anything else is stale state.
 PX4_PARAM_ALLOWLIST_PREFIXES = ("CAL_", "SENS_")
 PX4_PARAM_ALLOWLIST = {"COM_FLIGHT_UUID", "EKF2_MAG_DECL", "LND_FLIGHT_T_LO", "MAV_SYS_ID", "SYS_AUTOSTART", "UXRCE_DDS_KEY", "COM_ARM_WO_GPS",
                        "UXRCE_DDS_DOM_ID", "SYS_AUTOCONFIG",
                        "EKF2_HGT_REF", "EKF2_GPS_CTRL",
                        "EKF2_MAG_TYPE", "SENS_MAG_RATE"}
 
+# Expected px4_msgs field counts for PX4 v1.14.3; newer px4_msgs differ.
 PX4_MSGS_EXPECTED_FIELDS = {"VehicleOdometry": 13, "VehicleStatus": 37, "TrajectorySetpoint": 7, "VehicleCommand": 15}
 
 

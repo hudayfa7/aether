@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Build a seeded scenario world and render it as SDF, or write it to a file."""
 import os
 from typing import Tuple
 

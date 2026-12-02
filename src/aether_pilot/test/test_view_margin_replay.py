@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Closed-loop replay of two recorded wall contacts under the planner's recenter margin."""
 import functools
 import hashlib
 import json
@@ -36,15 +37,20 @@ _SRC = os.path.normpath(os.path.join(_TEST_DIR, os.pardir, os.pardir))
 _PLANNER_RS = os.path.join(_SRC, "aether_core", "src", "planner.rs")
 _LAUNCH_DIR = os.path.join(_SRC, "aether_ros_bridge", "launch")
 
+# The recenter margin the fixture was flown under; the validity tests replay it.
 FLOWN_RECENTER_MARGIN = 0.2
 DT = 0.05
 TAU = 0.2
 YAW_RATE = 1.0
 HORIZON_S = 6.0
+# The planner pose lags the vehicle by this long (cloud lag).
 POSE_LAG_S = 0.3
+# Delay from the recenter instant to the first post-recenter grid at the pilot.
 GRID_LAG_S = 0.07
 FLOWN_CLEARANCE_FLOOR_M = 0.84
+# A goal-kept row's floor is its goal's own clearance minus this.
 GOAL_KEPT_ALLOWANCE_M = 0.1
+# The judge's uncorroborated contact distance.
 CONTACT_M = 0.25
 VIEW_MARGIN_DERIVATION_V_MAX = 2.0
 
@@ -118,6 +124,7 @@ def recenter_cycle(case, dims, xy_frac, z_frac):
 
 
 def _round_away(v):
+    """Rust's f32::round: half away from zero (Python's round is half-even)."""
     return math.copysign(math.floor(abs(v) + 0.5), v)
 
 
@@ -157,7 +164,7 @@ class EpochCheck:
     kind: str
     k_replay: int
     fired: list
-    k_held: int
+    k_held: int  # the epoch's windows hold the contact face from this stored cycle on
 
 
 def replay_vs_epoch(fx, tag, xy_frac, z_frac):

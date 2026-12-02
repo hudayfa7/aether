@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Lets offline pytest import the launch/ helpers and the sibling aether_pilot package."""
 import os
 import sys
 

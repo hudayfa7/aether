@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Replays a recorded pillar strike through AetherPilot.tick; tests the hover-hold stop."""
 import functools
 import hashlib
 import json
@@ -13,7 +14,8 @@ from test_governor import _Px4TrackingStub
 from test_r5c6_refusal import _Harness, _wall, pilot_node  # noqa: F401 (fixture)
 
 _FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "p1b_pillar.json")
-ROTOR_REACH_M = 0.386
+ROTOR_REACH_M = 0.386  # x500 centre to rotor tip
+# Stay over 0.5 m from the surface above 0.3 m/s, plus 0.05 m model margin.
 NEAR_M, SLOW_M_S = 0.55, 0.3
 HORIZON_S = 16.0
 REEMIT_S = 0.333
@@ -45,6 +47,7 @@ def _replay(module, keep_until):
 
         def send(row):
             h.target(tuple(row[1:4]))
+            # Harness sends yaw 0; the heading gate needs the flown yaw.
             ned = h.node.target_ned
             h.node.target_ned = (ned[0], ned[1], ned[2], math.remainder(math.pi / 2 - row[4], 2 * math.pi))
 
@@ -146,7 +149,7 @@ def test_safety_refusal_while_moving_stops_and_sheds_momentum(pilot_node):
                 accepted = h.node.held_planner_target is not None
                 if settle == "slow":
                     assert accepted == (k >= 5), k
-                elif k + 1 != n_shed:
+                elif k + 1 != n_shed:  # the shed began k + 1 ticks ago
                     assert accepted == (k + 1 > n_shed), k
                 if not accepted:
                     assert h.node.last_safe_target_pos == held_pose

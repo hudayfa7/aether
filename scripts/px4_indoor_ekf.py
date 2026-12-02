@@ -1,111 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""PX4 SITL indoor EKF height reference -- the ONE workspace-owned helper
-(PATH_TO_BAR P0, orchestrator ruling 1) consumed by BOTH the headless
-harness (S3b, in-process via `apply_indoor_ekf`) and the launcher's
-`px4_owned:=true` path (an ExecuteProcess fired by each PX4 instance's
-'Ready for takeoff!' line; `px4_owned:=false` operators run the CLI by hand
-after their manual PX4 prints that line).
+"""Set PX4 SITL's EKF for indoor flight, restart it and wait for a valid local position.
 
-Why. With PX4's default EKF2_HGT_REF=1 (GNSS) the EKF-local z origin is the
-altitude of ONE simulated-GPS sample (white noise, sigma 0.5 m), latched at
-boot+~3 s and never re-estimated: ~55 % of boots put odom z=0 more than
-0.3 m off the floor (flight 2: -0.93 m, run 5: +0.60 m) and the absolute-z
-flight band flies on the wrong slab. With EKF2_HGT_REF=0 the baro is the
-reference: the EKF (re)starts with z = 0 exactly at the resting pose and a
-later GNSS height start only sets a bias (the gz baro has 0.01 Pa white
-noise and no drift, so z=0 stays the floor for the mission). EKF2_GPS_CTRL=5
-(lon/lat + 3D velocity, NO altitude) also removes the +-0.13 m GNSS-height
-wander. Both parameters are read at EKF init only -- a runtime `param set`
-after GNSS height has started only reaches checkHeightSensorRefFallback and
-keeps the wrong z -- hence `ekf2 stop` / `ekf2 start` AFTER the set, then a
-wait for a FRESH, valid vehicle_local_position from the new instance.
+Height: EKF2_HGT_REF=0 (barometer) and EKF2_GPS_CTRL=5, so z = 0 is the floor. With the GNSS
+default the z origin is one noisy simulated-GPS sample and can be more than 0.3 m off.
+Heading: EKF2_MAG_TYPE=1 and SENS_MAG_RATE=50, so the yaw reset PX4 makes 1.5 m above takeoff
+is small and corrected within a second instead of staying about 20 degrees wrong.
+The parameters are read when the EKF starts, hence `ekf2 stop` and `ekf2 start` after setting them.
+The EKF of an armed vehicle is never restarted.
 
-Why, P0b (the in-air heading-reset draw). PX4 v1.14.3 requests ONE
-in-flight yaw realignment per flight the moment the vehicle climbs 1.5 m
-above its takeoff point (mag_control.cpp haglYawResetReq():
-mag_anomalies_max_hagl = 1.5 m, "recover from ground-level magnetic
-interference"; not parameter-selectable, fires on every flight that
-reaches the band). magReset() takes the new heading from `_mag_lpf`
-(ekf.h: AlphaFilter alpha 0.1 = a BODY-frame exponential average of the
-last ~10 magnetometer samples; the EKF-GSF branch is never taken in SITL
-because the GPS sim reports sacc 0.5 == EKF2_REQ_SACC, so the yaw
-estimator is never fed), and vehicle_magnetometer is published at
-SENS_MAG_RATE (default 15 Hz), so the filter's time constant is ~0.6 s and
-its vector LAGS the current body-frame field by yaw_rate x 0.6 s. A
-vehicle yawing at 0.5 rad/s through the 1.5 m crossing has its heading
-reset ~17 deg wrong (5/5 flights to date: -17.4 / +20.5 / +14.9 / -8.5 /
--0.9 deg, each reproduced by replaying the LPF from the .ulg; the heading
-BEFORE the reset was within 0.7 deg of truth every time). With
-EKF2_MAG_TYPE=0 (AUTO) the EKF then switches to 3-axis fusion 70 ms later
-with the earth-field state mag_I initialised from the SAME lagged vector,
-so the wrong yaw is self-consistent (the declination constraint is
-atan2 of mag_I itself) and only GPS-velocity fusion under horizontal
-acceleration can pull it back (H0 run 1: -17 -> -5.6 deg, then stuck in
-hover). The fix keeps the magnetometer as the honest heading source
-(no ground truth, no disabled estimator) and makes the realignment a
-bounded, self-correcting event:
-  EKF2_MAG_TYPE=1   magnetic HEADING fusion at all times (MagFuseType::
-                    HEADING, common.h): the heading innovation keeps using
-                    the RAW sample against the WMM declination, so the
-                    one-instant reset is undone by the following samples
-                    (error e0/(n+1) after n fusions) instead of being
-                    latched into the earth-field state. This is the mode
-                    the EKF already runs on the ground and PX4's documented
-                    choice for multicopters in disturbed fields.
-  SENS_MAG_RATE=50  Hz (the gz magnetometer sim samples at 50 Hz,
-                    SensorMagSim.cpp ScheduleOnInterval(20_ms); real
-                    magnetometers run 50-100 Hz; default 15 is a
-                    publication cap): the LPF time constant drops from
-                    0.6 s to 0.18 s, so the reset itself is 3.3x smaller
-                    and the post-reset correction 3.3x faster.
-The reset counter still steps once per flight (unavoidable in v1.14.3);
-what changes is its size and its persistence. Live, stack-free (gz
-headless + PX4 -d + pymavlink OFFBOARD, climb at 0.5 m/s yawing 0.7 rad/s
-through the crossing, 40 s hover; logs_local/path_to_bar/p0b_live): the
-parent helper drew -22.8 / -23.2 / -23.5 deg and held -20..-21.5 deg for
-the whole hover on 3/3 boots; with both parameters the reset is -5.8 /
--5.0 / -5.1 deg, the heading is back under 2 deg within 0.2-0.7 s and the
-hover |error| maxes at 0.47-0.79 deg on 3/3. Attribution: EKF2_MAG_TYPE=1
-alone still draws -23.7 deg but recovers within seconds (hover max
-3.8 deg); SENS_MAG_RATE=50 alone draws -8.2 deg and keeps it (AUTO latch).
-Both are set BEFORE the ekf2 restart (EKF2_MAG_TYPE is @reboot_required =
-read at EKF init; SENS_MAG_RATE is applied by the sensors module on
-parameter_update).
-
-Order (each px4 client call; any rc != 0 aborts, later steps are not run):
-  1. listener vehicle_local_position   (freshness anchor; non-fatal)
-  2. param set EKF2_HGT_REF 0
-  3. param set EKF2_GPS_CTRL 5
-  3b. param set EKF2_MAG_TYPE 1         (P0b)
-  3c. param set SENS_MAG_RATE 50        (P0b)
-  4. param compare EKF2_HGT_REF 0
-  5. param compare EKF2_GPS_CTRL 5
-  5b. param compare EKF2_MAG_TYPE 1
-  5c. param compare SENS_MAG_RATE 50
-  6. poll `ekf2 status` (trylock) until the EKF2 module lock is free: the
-     boot-time `ekf2 start &` holds it for up to 30 s while its multi-IMU
-     allocation loop (SITL EKF2_MULTI_IMU 3, SENS_IMU_MODE 0) waits for IMU
-     instances gz never provides; a `stop` issued during that window
-     blocks on the lock (measured live: a 20 s client timeout expired).
-  7. listener vehicle_status           (armed guard: arming_state must be
-                                         readable and != ARMED (2) -- EKF2's
-                                         `stop` has no armed check of its own,
-                                         only its start loop does; stopping
-                                         the estimator under an armed vehicle
-                                         is refused, fatal)
-  8. ekf2 stop                          (all instances + the selector)
-  9. ekf2 start                         (the same <= 30 s loop runs INSIDE
-                                         the client call -> 60 s timeout)
- 10. poll listener vehicle_local_position until a sample NEWER than the
-     step-1 anchor, < 1 s old, with xy_valid and z_valid, or --wait-s.
-
-CLI:  px4_indoor_ekf.py --instance K [--px4-dir DIR] [--wait-s 60] [--json PATH]
-Exit 0 = applied + fresh valid local position seen; 1 = a step failed or no
-fresh valid local position within --wait-s; 2 = usage / px4 client missing.
-Stdlib only; no ROS. The px4-* clients talk to /tmp/px4-sock-K, which the
-PX4 server opens with or without `-d` (main.cpp: the daemon socket server
-always starts; -d only suppresses the pxh shell).
+CLI: px4_indoor_ekf.py --instance K [--px4-dir DIR] [--wait-s 60] [--json PATH]
+Exit 0 = applied and a fresh valid local position seen; 1 = a step failed; 2 = usage or px4 client missing.
 """
 from __future__ import annotations
 
@@ -118,6 +23,7 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+# EKF2_MAG_TYPE 1, not 0 (latches a lagged in-air yaw reset) or 5 (cannot yaw-align).
 INDOOR_EKF_PARAMS: Tuple[Tuple[str, str], ...] = (("EKF2_HGT_REF", "0"), ("EKF2_GPS_CTRL", "5"), ("EKF2_MAG_TYPE", "1"), ("SENS_MAG_RATE", "50"))
 CLIENT_TIMEOUT_S = 20.0
 EKF2_CMD_TIMEOUT_S = 60.0
@@ -223,6 +129,7 @@ def apply_indoor_ekf(client: Client, log: Optional[Callable[[str], None]] = None
         run(f"set_{name}", "px4-param", "set", name, value)
     for name, value in INDOOR_EKF_PARAMS:
         run(f"compare_{name}", "px4-param", "compare", name, value)
+    # The boot-time `ekf2 start &` holds the module lock up to 30 s; a stop meanwhile blocks.
     t_lock = clock()
     while True:
         rc, out = run("ekf2_unlock_wait", "px4-ekf2", "status", fatal=False)
@@ -235,6 +142,7 @@ def apply_indoor_ekf(client: Client, log: Optional[Callable[[str], None]] = None
             raise StepError(f"ekf2 module lock not released within {lock_wait_s:.0f} s (boot-time `ekf2 start` still allocating?): {(out or '')[:120]}", record)
         sleep(lock_poll_s)
     say(f"indoor EKF: ekf2 module lock free after {record['lock_wait_s']} s")
+    # `ekf2 stop` has no armed check of its own; refuse if armed or arming_state unreadable.
     rc, out = run("armed_check", "px4-listener", VEHICLE_STATUS_TOPIC)
     arming_state = parse_arming_state(out)
     record["arming_state"] = arming_state

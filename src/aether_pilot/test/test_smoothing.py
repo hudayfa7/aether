@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Invariant tests for aether_pilot.smoothing."""
 import math
 
 import pytest

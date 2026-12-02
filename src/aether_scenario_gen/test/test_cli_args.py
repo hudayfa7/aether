@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""CLI argument tests for the scenario generator; needs no ROS or PX4."""
 import pytest
 
 from aether_scenario_gen.cli import build_arg_parser, main

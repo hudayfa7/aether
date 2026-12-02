@@ -1,29 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Launch K containerized headless acceptance runs CONCURRENTLY, each in its
-# own network-isolated container (C13), wait for all, print a verdict table.
+# Run K headless flights at once, each in its own network-isolated container,
+# and print a verdict table.
 #
 #   scripts/sim_parallel.sh K [harness args...]
 #     e.g. scripts/sim_parallel.sh 3 --max-flight-s 120 --prune-bag
 #
-#   AETHER_IMAGE      image to run (default aether:dev; build it first:
+#   AETHER_IMAGE      image to run (default aether:dev; build it with
 #                     docker compose -f docker/docker-compose.yaml build)
-#   AETHER_NET_MODE   none (default: loopback only — no DDS/Zenoh/gz-transport
-#                     reach between containers or to the host) | internal
-#                     (one --internal user-defined bridge per run: a real
-#                     interface with multicast, still unreachable from the
-#                     host stack and from sibling runs)
-#   AETHER_RUN_PREFIX run-id prefix (default par_<stamp>); run i is
-#                     <prefix>_<i>, artifacts in logs_local/runs/<prefix>_<i>/
+#   AETHER_NET_MODE   none (default, loopback only) | internal (one --internal
+#                     network per run: multicast works, still cut off from the
+#                     host and the other runs)
+#   AETHER_RUN_PREFIX run-id prefix (default par_<stamp>); run i is <prefix>_<i>
 #
-# Every run gets a distinct --run-id, a distinct container name and (in
-# internal mode) a distinct network. Results: one row per run from its
-# manifest.json / verdict.json, plus the isolation evidence the harness
-# itself records (its preflight refuses to start if it can see a foreign
-# gz world or a /clock publisher — a leak between containers ends as exit 2
-# "INFRA", never as a silently shared sim). Exit code: 0 if every run
-# produced a verdict (PASS or FAIL), 2 if any run hit an infra error / VOID.
+# Exit code: 0 if every run produced a verdict (PASS or FAIL), 2 if any hit an
+# infra error or VOID.
 set -uo pipefail
 WS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K="${1:?usage: sim_parallel.sh K [harness args...]}"
@@ -53,8 +45,7 @@ for i in $(seq 1 "$K"); do
     NETS+=("$NET")
     NETARGS=(--network "$NET")
   fi
-  # --init: tini reaps the orphans ros2 launch / px4 -d leave (the harness
-  # would otherwise be PID 1 and they would linger as zombies).
+  # --init: tini reaps the orphans ros2 launch and px4 leave behind.
   CID=$(docker run -d --init --name "$NAME" "${NETARGS[@]}" \
         --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all \
         -e AETHER_WS=/home/aether/aether_ws --shm-size=2g \
@@ -80,7 +71,7 @@ echo "|---|---|---|---|---|---|---|---|---|"
 for ID in "${IDS[@]}"; do
   M="$RUNS/$ID/manifest.json"
   if [ ! -f "$M" ]; then
-    echo "| $ID | ? | (no manifest) | | | | | | container died before S0 (see $RUNS/$ID.docker.log) |"
+    echo "| $ID | ? | (no manifest) | | | | | | container died before the run started (see $RUNS/$ID.docker.log) |"
     WORST=2
     continue
   fi

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for aether_pilot.latch: printed position keys and the takeoff floor slab."""
 import random
 
 import pytest

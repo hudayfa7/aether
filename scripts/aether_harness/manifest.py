@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""manifest.json inputs that bind a run to its git sha, PX4 tree, gz version and host."""
 from __future__ import annotations
 
 import hashlib
@@ -8,20 +9,14 @@ import subprocess
 import time
 from typing import Dict, List, Optional
 
+from .verdict.verdict import sha256_file
+
 
 def _run(cmd: List[str], cwd: Optional[str] = None, timeout: float = 60) -> str:
     try:
         return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout).stdout.strip()
     except Exception as exc:  # noqa: BLE001
         return f"<error: {exc}>"
-
-
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 _SHA_RE = None
@@ -48,6 +43,7 @@ def git_info(ws: str) -> Dict:
             }
     status = _run(["git", "status", "--porcelain"], ws)
     diff = _run(["git", "diff", "HEAD"], ws)
+    # Include the porcelain status so untracked files change the fingerprint.
     fingerprint = hashlib.sha256((diff + "\n" + status).encode()).hexdigest() if status or diff else None
     return {
         "sha": sha,

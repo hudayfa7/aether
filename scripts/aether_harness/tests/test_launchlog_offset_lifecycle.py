@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for launch-log verdicts, frame offset, lifecycle, end conditions and preflight."""
 import numpy as np
 import pytest
 
@@ -57,7 +58,7 @@ def test_A3c_done_entry_with_live_unretired_clusters_fails():
     ca = launchlog.criterion_a(a, AIR)
     assert not ca.passed
     assert any("live=3 retired=2" in r for r in ca.reasons)
-    assert len(ca.reasons) == 1
+    assert len(ca.reasons) == 1  # held, Done, airborne: the unretired cluster is the only failure
 
 
 def test_A4_short_done_span_fails():
@@ -143,6 +144,7 @@ def test_A8_trigger2_ignores_preliftoff_takeoff_tuple_reaccepts():
     assert [h["enu"] for h in pre] == [[0.06, 0.28, 2.0]] and pre[0]["reaccepts"] == 4 and pre[0]["reaccepts_after_liftoff"] == 2 and pre[0]["actual"] is True
     ungated = launchlog.trigger2_classified(a)
     assert len(ungated["hits"]) + len(ungated["watch"]) == 2 and ungated["pre"] == []
+    # The liftoff gate keys on the invalidation time, so one 0.1 s after liftoff is in flight.
     extra2 = [(t0 + 9.6, inval_line(t0 + 9.6, tup, braking=True)), (t0 + 12.0, accept_line(t0 + 12.0, tup))]
     c2 = launchlog.trigger2_classified(_analysis(flight_log(t0, [], extra2)), liftoff_t=liftoff)
     assert len(c2["watch"]) == 1 and c2["hits"] == [] and c2["pre"] == []
@@ -154,7 +156,7 @@ def test_A8_trigger2_ignores_preliftoff_takeoff_tuple_reaccepts():
 def test_O1_offset_recovered_from_airborne_window():
     gz = tour().build()
     off = np.array([-2.4, 0.5, 0.6])
-    odom_t = gz.t[::2] + 0.004
+    odom_t = gz.t[::2] + 0.004  # 25 Hz, 4 ms skew (within the 30 ms pairing tol)
     odom_xyz = gz.xyz[::2] - off
     odom_xyz = odom_xyz.copy()
     odom_xyz[odom_t > gz.t[-1] - 10.0] += 5.0
@@ -204,12 +206,14 @@ def test_L3_grounded_while_flying_is_mission_loss():
     lc = lifecycle.lifecycle(b.build())
     assert len(lc.grounded_stretches) == 1 and lc.grounded_max_s > 10.0
     assert lc.mission_loss_t == pytest.approx(lc.grounded_stretches[0][0])
+    # A 5 s touchdown (> 2 s) is a mission loss too: the pilot never lands on purpose.
     b2 = TrackBuilder()
     takeoff(b2)
     x, y, _ = b2.pos
     b2.move_to(x, y, 0.05, speed=2.0).hold(5.0).move_to(x, y, 2.0, speed=0.5).hold(5.0)
     lc2 = lifecycle.lifecycle(b2.build())
     assert len(lc2.grounded_stretches) == 1 and lc2.mission_loss_t is not None
+    # A ~1.5 s bounce (0.8 s hold + the sub-0.3 m parts of the dip/climb) is not.
     b3 = TrackBuilder()
     takeoff(b3)
     x, y, _ = b3.pos

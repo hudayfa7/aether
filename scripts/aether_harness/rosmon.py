@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""In-process rclpy monitor of per-drone odom, vehicle status, cloud rate and /clock."""
 from __future__ import annotations
 
 import threading
@@ -26,20 +27,19 @@ class RosMonitor:
         self.status: Dict[str, Tuple] = {}
         self.cloud_count: Dict[str, int] = {}
         self.cloud_last_t: Dict[str, float] = {}
-        self.odom_count: Dict[str, int] = {}
         best_effort = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10, durability=DurabilityPolicy.VOLATILE)
         self._subs = []
         from rosgraph_msgs.msg import Clock
 
-        self.clock: Optional[Tuple[float, float]] = None
+        self.clock: Optional[Tuple[float, float]] = None  # (wall, sim)
         self._clock_first: Optional[Tuple[float, float]] = None
         self._subs.append(self.node.create_subscription(Clock, "/clock", self._on_clock, best_effort))
         self.cloud_first_t: Dict[str, float] = {}
         for ns in drone_namespaces:
             self.cloud_count[ns] = 0
-            self.odom_count[ns] = 0
             self._subs.append(self.node.create_subscription(Odometry, f"/{ns}/odom", self._mk_odom(ns), best_effort))
             self._subs.append(self.node.create_subscription(VehicleStatus, f"/{ns}/fmu/out/vehicle_status", self._mk_status(ns), best_effort))
+            # raw=True: count the large depth cloud without deserialising it in Python.
             self._subs.append(self.node.create_subscription(PointCloud2, f"/{ns}/cloud", self._mk_cloud(ns), best_effort, raw=True))
         self._exec = SingleThreadedExecutor()
         self._exec.add_node(self.node)
@@ -60,7 +60,6 @@ class RosMonitor:
             q = msg.pose.pose.orientation
             with self._lock:
                 self.odom[ns] = (time.time(), p.x, p.y, p.z, q.x, q.y, q.z, q.w)
-                self.odom_count[ns] += 1
         return cb
 
     def _mk_status(self, ns: str):
@@ -95,6 +94,7 @@ class RosMonitor:
                 self._clock_first = self.clock
 
     def rtf(self) -> Optional[float]:
+        """Real-time factor since the first /clock sample (None until 2 s)."""
         with self._lock:
             if self.clock is None or self._clock_first is None:
                 return None
@@ -118,10 +118,6 @@ class RosMonitor:
     def clouds(self, ns: str) -> Tuple[int, Optional[float]]:
         with self._lock:
             return self.cloud_count.get(ns, 0), self.cloud_last_t.get(ns)
-
-    def odoms(self, ns: str) -> int:
-        with self._lock:
-            return self.odom_count.get(ns, 0)
 
     def count_publishers(self, topic: str) -> int:
         return self.node.count_publishers(topic)

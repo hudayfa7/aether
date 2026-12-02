@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// World-keyed memory of last-known voxel states, packed 2 bits per voxel in 16³ chunks.
+// The rolling grid saves scrolled-out cells here and refills scrolled-in cells from it.
+// Keys use div_euclid/rem_euclid so negative coordinates do not alias across the origin.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -40,6 +43,7 @@ fn write_slot(chunk: &mut [u8; CHUNK_BYTES], linear: usize, state: u8) {
 
 pub struct WorldMemory {
     chunks: HashMap<ChunkKey, Chunk>,
+    /// Most recently used chunk; its key is never also in `chunks`.
     hot: Option<(ChunkKey, Chunk)>,
 }
 
@@ -75,7 +79,7 @@ impl WorldMemory {
         write_slot(chunk, linear, state);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn load(&self, gvox: [i32; 3]) -> u8 {
         let (key, linear) = split_gvox(gvox);
         if let Some((hot_key, chunk)) = &self.hot {
@@ -89,6 +93,7 @@ impl WorldMemory {
         }
     }
 
+    /// Like `load`, but moves the chunk into the hot slot; logical contents never change.
     pub(crate) fn load_hot(&mut self, gvox: [i32; 3]) -> u8 {
         let (key, linear) = split_gvox(gvox);
         if !self.hot_is(key) {
@@ -102,7 +107,7 @@ impl WorldMemory {
         read_slot(chunk, linear)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn chunk_count(&self) -> usize {
         self.chunks.len() + usize::from(self.hot.is_some())
     }
@@ -144,6 +149,7 @@ impl Default for WorldMemory {
 
 type ChunkRef<'a> = Option<&'a [u8; CHUNK_BYTES]>;
 
+/// Read-only view of a `WorldMemory`; the `Cell` cache lets a `Fn` walk predicate use it.
 pub(crate) struct MemoryReader<'a> {
     mem: &'a WorldMemory,
     last: Cell<Option<(ChunkKey, ChunkRef<'a>)>>,
@@ -381,6 +387,7 @@ mod tests {
         for i in 0..4000 {
             let c = coord(&mut rng);
             if c[0] < 16 {
+                // leave the +x chunk column absent
                 mem.store(c, if i % 3 == 0 { OCCUPIED } else { FREE });
             }
         }
@@ -432,6 +439,7 @@ mod tests {
             }
             g
         };
+        // Shifts < grid size: a full-window jump captures nothing.
         let roundtrip = |g: &mut VoxelGrid| {
             g.recenter(22.0, 10.0, 5.0);
             g.recenter(34.0, 10.0, 5.0);
@@ -481,11 +489,6 @@ mod tests {
             gain_off > gain_post,
             "memory-None gain {gain_off} not strictly above memory-ON gain {gain_post}"
         );
-
-        eprintln!(
-            "[AETHER] EX3b treadmill-kill: gain pre={gain_pre} post(mem ON)={gain_post} \
-             post(mem OFF)={gain_off} (G_min=50)"
-        );
     }
 
     #[test]
@@ -513,10 +516,6 @@ mod tests {
              over-correction is suppressing genuine UNKNOWN (the failure direction \
              U8 guards at the data level, expressed at the gain level)",
             gains[0],
-        );
-        eprintln!(
-            "[AETHER] EX3b novelty-preserved gain: {} (G_min=50)",
-            gains[0]
         );
     }
 }

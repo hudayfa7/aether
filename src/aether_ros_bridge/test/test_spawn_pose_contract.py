@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The launcher's spawn-pose formatter and the pilot's parser must agree."""
 from aether_pilot.cli import parse_spawn_pose_gz
 from n_drone_layout import compute_ring_poses, format_spawn_pose
 

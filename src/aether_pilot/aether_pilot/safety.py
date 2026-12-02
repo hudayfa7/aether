@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Voxel-grid checks that vet pilot setpoints before PX4; missing or stale grids fail open."""
 import functools
 import math
 import struct
@@ -9,7 +10,7 @@ Vec3 = Tuple[float, float, float]
 Cell = Tuple[int, int, int]
 
 
-VOXEL_RESOLUTION = 0.2
+VOXEL_RESOLUTION = 0.2          # metres
 STALE_GRID_TIMEOUT_SEC = 5.0
 WARN_THROTTLE_SEC = 1.0
 _OCCUPIED_RED_BYTE = 255
@@ -73,6 +74,7 @@ def _cells_touching(ux: float, uy: float, uz: float) -> Set[Cell]:
 def segment_supercover_cells(
     start_pos: Vec3, end_pos: Vec3, resolution: float
 ) -> Set[Cell]:
+    """Cells the closed segment touches; ties include both sides so corners cannot be cut."""
     if (
         start_pos[0] == end_pos[0]
         and start_pos[1] == end_pos[1]
@@ -126,8 +128,10 @@ def segment_supercover_cells(
     return cells
 
 
+# Walk distance from the start, in cells, inside which the dilation rule is not applied.
 K_DILATION_EXEMPT_CELLS = 2.0
 
+# Chebyshev radius in cells of the occupied-neighbour shell around traversed cells.
 R_DILATION_CELLS = 2
 
 
@@ -142,8 +146,6 @@ def dilation_shell_offsets(r_cells: int) -> Tuple[Cell, ...]:
         if (dx, dy, dz) != (0, 0, 0)
     )
 
-
-_DILATION_SHELL_OFFSETS = dilation_shell_offsets(R_DILATION_CELLS)
 
 CORRIDOR_CLEARANCE_MAX_CELLS = 8
 
@@ -171,6 +173,7 @@ BRAKE_T_REACT_S = 0.3
 BRAKE_STANDOFF_M = 0.35
 BRAKE_PROBE_CAP_M = 2.5
 BRAKE_V_FLOOR_M_S = 0.15
+# After a safety hold, wait for speed <= BRAKE_V_FLOOR_M_S, but at most this long.
 BRAKE_SHED_TIMEOUT_S = 2.0
 
 GOV_LOOKAHEAD_M = BRAKE_PROBE_CAP_M
@@ -190,6 +193,7 @@ def is_path_safe(
     r_cells: int = R_DILATION_CELLS,
     k_cells: float = K_DILATION_EXEMPT_CELLS,
 ) -> bool:
+    """True if the segment start -> target is clear to fly; fails open without a fresh grid."""
     if not have_grid:
         return True
     if grid_age_sec >= stale_timeout_sec:
@@ -424,6 +428,7 @@ def braking_arms_ok(
     r_cells: int = R_DILATION_CELLS,
     k_cells: float = K_DILATION_EXEMPT_CELLS,
 ) -> Tuple[bool, bool]:
+    """Per-arm braking-corridor verdicts: (commanded arm, actual arm)."""
     return (
         is_braking_path_safe(
             start_enu,
@@ -478,6 +483,7 @@ def free_distance_along(
     k_cells: float = K_DILATION_EXEMPT_CELLS,
     ceiling_m: Optional[float] = None,
 ) -> Optional[float]:
+    """Clear braking horizon in metres along unit(direction), or None with no usable reading."""
     if not have_grid:
         return None
     if grid_age_sec >= stale_timeout_sec:
@@ -544,6 +550,7 @@ def free_distance_along(
         horizon = lookahead_m
     else:
         horizon = min(lookahead_m, block_m - margin_m)
+    # Cap before the pull-back so a shorter probe never ends in an exempt shell-hot cell.
     if ceiling_m is not None and ceiling_m < horizon:
         horizon = ceiling_m
     moved = True
@@ -569,6 +576,7 @@ def governor_horizon(
     r_cells: int = R_DILATION_CELLS,
     k_cells: float = K_DILATION_EXEMPT_CELLS,
 ) -> Optional[float]:
+    """Pose free distance, capped by the same reading from the setpoint, which PX4 trails."""
     setpoint_h = free_distance_along(
         setpoint_enu,
         direction_enu,
@@ -663,6 +671,7 @@ HEADING_GATE_FULL_DEG = 20.0
 HEADING_GATE_FLOOR_DEG = 60.0
 HEADING_GATE_MAX_DEG = 180.0
 
+# Kept below BRAKE_V_FLOOR_M_S so the braking probe stays quiet during a pivot.
 V_HEADING_FLOOR_M_S = 0.10
 
 HEADING_GATE_MIN_XY_M = 0.3

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Ground-truth free and reachable voxel cells of a generated world, for coverage scoring."""
 import math
 from dataclasses import dataclass
 from typing import Dict, FrozenSet, List, Set, Tuple
 
 from ..world_model import WorldModel
 
+# Metres; matches the planner's voxel resolution.
 DEFAULT_RESOLUTION = 0.2
 
 Cell = Tuple[int, int, int]
@@ -52,6 +54,7 @@ def point_in_solid(model: WorldModel, x: float, y: float, z: float) -> bool:
     half = model.room_side / 2.0
     t = model.wall_thickness
     h = model.ceiling_height
+    # Walls and roof extend half a thickness past the interior at the corners.
     outer = half + t / 2.0
     inner = half - t / 2.0
 
@@ -177,6 +180,7 @@ def voxelize_free(model: WorldModel, resolution: float) -> FrozenSet[Cell]:
 def flood_fill_reachable(
     free: FrozenSet[Cell], seed_cell: Cell
 ) -> FrozenSet[Cell]:
+    """The one-cell pad keeps neighbour offsets from wrapping onto another free cell."""
     if seed_cell not in free:
         raise ValueError(
             f"reachability seed cell {seed_cell!r} is not FREE (inside a "

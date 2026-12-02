@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Placement invariants for the scenario generator's world model."""
 from aether_scenario_gen.world_model import (
     OBSTACLE_CLEARANCE,
     WALL_THICKNESS,

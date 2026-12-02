@@ -10,6 +10,7 @@ from aether_pilot.state import (
 )
 
 
+# Literal nav_state ints (mirrors VehicleStatus without importing px4_msgs).
 NAV_OFFBOARD = 14
 NAV_MANUAL = 0
 
@@ -115,6 +116,7 @@ def test_tick_slow_arms_at_exactly_n_consecutive():
         streak = update_slow_tick_streak(raw_dt, 0.05, streak)
         armed.append(is_tick_slow(streak))
     assert armed == [False, False, False, False, False, True]
+    # The fast tick reset the streak FULLY, not by one.
     assert streak == 3
 
 

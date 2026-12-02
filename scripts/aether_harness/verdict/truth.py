@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Parse gz `dynamic_pose/info` captures into per-model pose tracks."""
 from __future__ import annotations
 
 import math
@@ -16,10 +17,10 @@ WALL_DT_FLOOR_FRACTION = 0.9
 @dataclass
 class Track:
     name: str
-    t: np.ndarray
+    t: np.ndarray  # wall-clock epoch seconds
     xyz: np.ndarray
     quat: np.ndarray
-    sim_t: Optional[np.ndarray] = None
+    sim_t: Optional[np.ndarray] = None  # gz header.stamp (sim seconds), NaN where absent
 
     def __len__(self) -> int:
         return int(self.t.shape[0])
@@ -76,6 +77,7 @@ class Track:
         lo = np.clip(i - k, 0, n - 1)
         hi = np.clip(i + k, 0, n - 1)
         dt = tb[hi] - tb[lo]
+        # Floor dt so a burst of wall stamps cannot inflate a derivative; a no-op with sim time.
         floor = WALL_DT_FLOOR_FRACTION * (hi - lo) * dt_med
         dt = np.maximum(dt, np.maximum(floor, 1e-9))
         return lo, hi, dt

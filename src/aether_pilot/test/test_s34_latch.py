@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests of the target latch, run through the real AetherPilot.tick() loop."""
 import hashlib
 import json
 import math
@@ -42,7 +43,7 @@ def _load_judge():
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
+        sys.modules[name] = mod  # dataclasses resolve their module by name
         spec.loader.exec_module(mod)
     return sys.modules[name]
 
@@ -308,6 +309,7 @@ def test_l1_geometry_invalidation_latches_the_printed_tuple_for_the_flight(pilot
             assert refs[0]["pos"] == pytest.approx(target, abs=1e-12)
             line = h.refusal_lines_since(m)[0]
             assert line["cause"] == "previously-invalidated" and line["class"] == "final"
+            # The WARN is throttled to one line per second; the refusal is sent once per message.
             assert len(h.latched_warns_since(m)) == (1 if wait_s >= 1.0 else 0), wait_s
         assert h.node.last_safe_target_pos == hover
     finally:
@@ -435,7 +437,7 @@ def test_l5_hover_hold_tuples_latch_when_geometry_class(pilot_node):
         m = h.mark()
         h.tick()
         inv = h.invalidations_since(m)
-        if not inv:
+        if not inv:  # the shared warn throttle may hide this line
             h.advance(1.1)
             h.grid(_slab_across_x(0.7))
             m = h.mark()
@@ -570,6 +572,7 @@ def test_l7_the_ascent_tuple_is_never_latched(pilot_node):
     finally:
         h.close()
 
+    # The pilot's own hold target is never refused, even when its printed triple is latched.
     h = _Harness(pilot_node)
     try:
         p = (0.1, 0.1, 2.05)
@@ -678,6 +681,7 @@ def test_l9_a_both_fail_tick_is_geometry_latched_and_final(pilot_node, arm):
 
 
 def test_the_final_marker_is_the_one_the_bridge_decodes():
+    """A one-sided edit would silently turn every FINAL refusal into a TRANSIENT one."""
     hpp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "aether_ros_bridge", "include",
                        "aether_ros_bridge", "refusal_class.hpp")
     if not os.path.exists(hpp):
@@ -739,10 +743,11 @@ def _replay(module, fx):
                 h.target(T)
                 m = h.mark()
                 h.tick()
+                # An accept of the value already held logs no line, so check the held target.
                 res["offer_accepted"] = _same(h.held_enu(), T, tol=1e-6)
                 res["offer_latched"] = bool(h.latched_warns_since(m))
                 if res["offer_accepted"]:
-                    h.advance(1.1)
+                    h.advance(1.1)  # past the shared warn bucket: the line prints
                     h.odom(tuple(inv["pose"]), vel_enu=tuple(inv["vel"]))
                     h.grid(inv["occ"])
                     h.node.last_velocity = enu_to_ned_position(*inv["cmd_vel"])
@@ -815,6 +820,7 @@ def _ground_harness(module, gate_xy, capture_z):
     h.target((5.0, 5.0, 2.0))
     h.tick()
     assert not h.node.ascent_released
+    # VehicleOdometry carries float32, so the gate xy matches only to float32.
     assert h.held_enu() == pytest.approx((gate_xy[0], gate_xy[1], 2.0), abs=1e-6)
     return h
 

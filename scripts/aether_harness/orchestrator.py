@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Headless flight run: start the sim stack, arm, monitor, tear down and score the flight."""
 from __future__ import annotations
 
 import glob
@@ -27,6 +28,7 @@ from .verdict.verdict import VerdictInputs, compute_verdict, write_verdict
 EXIT_PASS, EXIT_FAIL, EXIT_INFRA = 0, 1, 2
 RENDERING_LABEL = "headless-rendering (EGL, gz sim -s --headless-rendering), unvalidated vs the operator's GUI flights"
 
+# Arm gate, metres: truth-vs-odom z, and xy vs spawn (catches only gross origin errors).
 EKF_GATE_Z_M = 0.15
 EKF_GATE_XY_M = 0.75
 EKF_GATE_POLL_S = 60.0
@@ -139,6 +141,7 @@ class Harness:
         worlds = os.path.join(self.cfg.px4_dir, "Tools", "simulation", "gz", "worlds")
         existing = os.environ.get("GZ_SIM_RESOURCE_PATH", "")
         px4_path = f"{models}:{worlds}" + (f":{existing}" if existing else "")
+        # Repo models first, so they shadow PX4's own x500_depth.
         path = self.layout.gz_resource_path(os.path.join(self.ws, "models"), px4_path)
         return child_env({"GZ_SIM_RESOURCE_PATH": path, "PX4_GZ_MODELS": models, "PX4_GZ_WORLDS": worlds, "PYTHONPATH": self._pythonpath()})
 
@@ -374,6 +377,7 @@ class Harness:
             self.manifest["px4_rootfs"][f"px4_{k}"]["params_not_allowed"] = bad
             if bad:
                 raise InfraError(f"PX4 {k}: non-default parameters outside the first-boot allowlist: {bad}")
+            # Before the ROS stack starts, so /odom is baro-referenced from its first message.
             self._apply_indoor_ekf(k)
 
     def _apply_indoor_ekf(self, k: int) -> Dict:
@@ -637,6 +641,7 @@ class Harness:
                     self._px4_param_snapshot(k, "end")
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"param snapshot {k} failed: {exc!r}")
+        # PX4 log marks are taken after the bag stop: before it is flight, after it is teardown.
         self.procs.stop("bag", sig=signal.SIGINT, timeout=30.0, group=False)
         bag_meta = os.path.join(self.run_dir, "bag", "metadata.yaml")
         self.log(f"bag metadata present: {os.path.exists(bag_meta)}")
@@ -659,6 +664,7 @@ class Harness:
             except Exception:  # noqa: BLE001
                 pass
             self.ros = None
+        # No `ros2 daemon stop`: the harness starts none, so it would hit a user's daemon.
         still = self.procs.sweep()
         table = preflight.read_proc_table()
         leftovers = preflight.find_foreign(table, {os.getpid()})
@@ -755,6 +761,7 @@ class Harness:
             self.infra_error = f"{exc!r}"
             self.log("EXCEPTION:\n" + traceback.format_exc())
         finally:
+            # BaseException: a KeyboardInterrupt in teardown must not skip the rest of cleanup.
             for attempt in range(2):
                 try:
                     self._stopping = False if attempt else self._stopping

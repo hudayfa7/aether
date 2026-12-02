@@ -1,3 +1,0 @@
-# Tracked placeholder so worlds/demo/ exists in the repo.
-# The canonical demo seed (a generated seed_N.sdf) is checked in here at C8,
-# NOT at C7. worlds/generated/ is the gitignored scratch space for seed sweeps.

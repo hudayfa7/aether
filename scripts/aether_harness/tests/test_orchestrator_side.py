@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for process-group reaping, preflight helpers, the manifest reader and shim readiness."""
 import inspect
 import json
 import os
@@ -115,6 +116,7 @@ def test_PF4_px4_param_allowlist():
     assert params["CAL_ACC0_ID"] == "1310988" and params["COM_ARM_WO_GPS"] == "1" and len(params) == 6
     assert preflight.px4_params_not_allowed(params) == {}
     params["MPC_XY_VEL_MAX"] = "3.0"
+    # The harness sets EKF2_HGT_REF and EKF2_GPS_CTRL; any other EKF2_* change is foreign.
     params["EKF2_HGT_REF"] = "0"
     params["EKF2_BARO_CTRL"] = "0"
     assert preflight.px4_params_not_allowed(params) == {"MPC_XY_VEL_MAX": "3.0", "EKF2_BARO_CTRL": "0"}
@@ -132,7 +134,7 @@ def test_PF6_foreign_pattern_and_self_markers():
     table = [
         (100, 1, "ros2 run tf2_ros static_transform_publisher 0 0 0 0 0 0 map odom"),
         (101, 1, "/usr/bin/python3 /opt/ros/humble/bin/ros2 launch aether_ros_bridge aether_n_drones_full.launch.py"),
-        (102, 1, "bash -c grep gz sim /tmp/x"),
+        (102, 1, "bash -c grep gz sim /tmp/x"),  # a shell whose cmdline contains 'grep ' is NOT self-marked
         (200, 1, "bash scripts/sim_headless.sh"),
         (300, 200, "python3 -m aether_harness"),
     ]
@@ -170,10 +172,12 @@ def _str_literals(code) -> set:
 
 def test_S5_shim_readiness_token_is_what_the_shim_logs_on_its_first_message():
     shim = pytest.importorskip("px4_odom_shim", reason="px4_odom_shim imports rclpy at module scope")
+    # Literals, not source text, so comments cannot satisfy or trip this check.
     literals = _str_literals(orchestrator.Harness.s5_launch.__code__)
     assert "stamp skew:" in literals
     assert not any("stamp anchor" in lit for lit in literals)
     assert shim.skew_report([40_000_000], 0, 1).startswith("stamp skew:")
+    # The wait is shorter than the report period, so the first observation must report.
     first = shim.SkewWindow().observe(40_000_000, 10_000_000_000)
     assert first is not None and first.startswith("stamp skew:")
     assert shim.SKEW_REPORT_PERIOD_NS > 15_000_000_000

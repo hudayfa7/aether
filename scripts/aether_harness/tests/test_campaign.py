@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Campaign aggregator tests on synthetic run directories; no ROS or git needed."""
 import json
 import os
 
@@ -45,7 +46,7 @@ def _write_run(root, run_id, sha, status, utc, world="seed_42_rooms.sdf", angle=
 def runs(tmp_path):
     root = tmp_path / "runs"
     root.mkdir()
-    (root / "not_a_run").mkdir()
+    (root / "not_a_run").mkdir()  # no manifest: must be skipped
     (root / "stray.stdout").write_text("x")
     return root
 
@@ -131,6 +132,7 @@ def test_CP5_variant_rules_name_the_missing_variant(runs):
     c2 = campaign.evaluate_claim(campaign.collect_runs(str(runs)), SHA_A)
     assert not c2.satisfied and c2.alt_spawn_attempts == 1 and c2.alt_spawn_pass == 0 and c2.alt_world_pass == 1
     assert len(c2.reasons) == 1 and "alternate spawn" in c2.reasons[0]
+    # A PASS at the alternate angle on the OTHER world is not the alternate-spawn variant.
     _write_run(runs, "v_both", SHA_A, "PASS", "2026-09-30T16:00:00Z", angle=45.0, world="seed_43_rooms.sdf")
     c3 = campaign.evaluate_claim(campaign.collect_runs(str(runs)), SHA_A)
     assert not c3.satisfied and c3.alt_spawn_pass == 0 and c3.alt_world_pass == 2
@@ -155,7 +157,7 @@ def test_CP7_pre_p3_runs_read_as_unversioned_and_never_count(runs):
     del m["judge"], m["judge_version"]
     (d / "manifest.json").write_text(json.dumps(m))
     recs = campaign.collect_runs(str(runs))
-    assert recs[0].judge_version is None and "pre-P3" in campaign.render_markdown(recs)
+    assert recs[0].judge_version is None and "unversioned" in campaign.render_markdown(recs)
     c = campaign.evaluate_claim(recs, SHA_A)
     assert c.excluded and c.excluded[0]["run_id"] == "baseline" and c.default_attempts == []
 

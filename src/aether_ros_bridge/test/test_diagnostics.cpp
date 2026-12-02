@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Tests for the AetherDiagnostics to DiagnosticArray builder; no ROS context or Rust lib.
 
 #include <gtest/gtest.h>
 
@@ -58,7 +59,7 @@ std::string value_of(const diagnostic_msgs::msg::DiagnosticStatus& s,
     return "<missing:" + key + ">";
 }
 
-}
+}  // namespace
 
 TEST(Diagnostics, KeysAndValuesProjectTheStructInContractOrder) {
     const auto s = aether_diag::build_status(sample(), 0);
@@ -198,7 +199,7 @@ TEST(Diagnostics, BridgeTimingAppendsSevenKeysAfterUnchangedC12Keys) {
 
 TEST(Diagnostics, BridgeFieldsFormatStablyAndNeverChangeLevelOrMessage) {
     aether_diag::BridgeTiming b = bridge_sample();
-    b.cloud_age_ms = -12.5f;
+    b.cloud_age_ms = -12.5f;  // cloud newer than every odom sample
     b.ring_count = static_cast<uint64_t>(1) << 40;
     b.clouds_dropped_stale = 4294967296ull;
     b.tf_drops = 0;

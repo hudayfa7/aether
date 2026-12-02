@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Odom-to-cloud pairing by stamp, a thread-safe odom ring and cloud decimation helpers.
+// Std-only (no ROS, no FFI) so the unit test can compile this header on its own.
 
 #pragma once
 
@@ -9,10 +11,13 @@
 #include <mutex>
 #include <vector>
 
+// ODOM_RING_CAPACITY: ~4 s at ~124 Hz odom, so any non-stale cloud has odom on both sides.
 constexpr size_t ODOM_RING_CAPACITY = 512;
 constexpr int64_t CLOUD_STALE_DROP_NS = 1'000'000'000;
+// CLOUD_DECIMATION_STRIDE: 2 px is 7.7 cm at 19.1 m, still under one 0.2 m cell.
 constexpr uint32_t CLOUD_DECIMATION_STRIDE = 2;
 
+/// The flattened 7-float pose the FFI consumes: x y z qx qy qz qw.
 using OdomPose = std::array<float, 7>;
 
 struct OdomPairing {
@@ -20,6 +25,7 @@ struct OdomPairing {
     bool stale_fallback;
 };
 
+/// If even the nearest odom is too old, the stream died: fall back to the latest arrival.
 inline OdomPairing select_odom_for_cloud(const int64_t* stamps_ns, size_t count,
                                          size_t last_pushed, int64_t cloud_stamp_ns,
                                          int64_t stale_bound_ns) {

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Source checks on the bridge node: refusal wiring and planner init order."""
 import re
 
 from test_odom_drain_contract import _code, _statement
@@ -93,6 +94,7 @@ def test_pilot_max_accel_is_installed_after_the_heading_gate_and_before_any_subs
 
 
 def test_on_cloud_drains_pending_refusals_before_the_planning_call():
+    """rclcpp runs the cloud callback first, so on_cloud drains refusals before planning."""
     code = _code()
     cloud = _function(code, "on_cloud")
     assert cloud.count("drain_target_refusals();") == 1

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests the RViz display group the launcher generates for each drone."""
 import importlib.util
 import os
 
@@ -32,6 +33,7 @@ def n_drones_mod():
 
 
 def _viz_topic_values(group, drone_id):
+    """A list, not a set, so duplicate displays on one topic stay visible."""
     prefix = f"/drone_{drone_id}/aether/viz/"
     return [
         d["Topic"]["Value"]

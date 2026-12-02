@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Synthetic tracks (gz frame, 50 Hz), logs and bag rows for the hermetic verdict tests."""
 from __future__ import annotations
 
 import math
@@ -20,6 +21,7 @@ T0 = 1_800_000_000.0
 SPAWN = (-2.5, 0.0, -0.013)
 CRUISE_Z = 2.0
 
+# gz frame; each room's last point is >= 2 m inside it; legs clear solids by >= 1.2 m.
 ROOM_LEGS = {
     "WEST": [(-3.5, 3.5), (-5.1, 3.5), (-6.5, 3.5), (-6.5, 0.5), (-8.0, -1.0)],
     "NORTH": [(3.5, 3.5), (3.5, 5.1), (3.5, 6.5), (0.5, 6.5), (1.0, 8.0)],
@@ -66,6 +68,7 @@ class TrackBuilder:
         return self
 
     def move_to(self, x: float, y: float, z: Optional[float] = None, speed: float = 1.5, tilt_deg: float = 0.0, accel: float = 1.5) -> "TrackBuilder":
+        """Trapezoidal speed profile, |a| <= accel, so it never trips the 4 m/s^2 jump check."""
         x0, y0, z0 = self.pos
         z = z0 if z is None else z
         d = math.dist((x0, y0, z0), (x, y, z))
@@ -220,6 +223,7 @@ def wake_line(live: int = 1, retired: int = 0) -> str:
 
 
 def flight_log(t0: float, plans: Sequence[Tuple[float, str, Tuple[float, float, float], Tuple[float, float, float]]], extra: Sequence[Tuple[float, str]] = ()) -> List[str]:
+    """Plan lines are unstamped; a stamped shim line before each lets the parser date it."""
     lines = launch_header(t0)
     items: List[Tuple[float, str]] = []
     for (t, mode, pos, tgt) in plans:

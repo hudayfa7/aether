@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Pilot refusal tests: refused planner targets are published, the pilot's own poses never."""
 import math
 
 import pytest
@@ -6,6 +7,7 @@ import pytest
 from aether_pilot.geometry import enu_to_ned_position, enu_yaw_to_ned_yaw
 from aether_pilot.safety import VOXEL_RESOLUTION, world_to_voxel_cell
 
+# A separate DDS domain keeps discovery traffic off a live sim's default domain.
 _DOMAIN_ID = 78
 _FRAME = "drone_1/map"
 
@@ -127,6 +129,7 @@ def test_held_planner_target_invalidation_is_published_once_per_emission(pilot_n
         assert len(h.refusals) == 1
         assert h.positions()[0] == pytest.approx(target, abs=1e-9)
         assert h.refusals[0].header.frame_id == _FRAME
+        # Geometry-class refusals are final: marker (x, y, z, w) = (1, 0, 0, 0).
         q = h.refusals[0].pose.orientation
         assert (q.x, q.y, q.z, q.w) == (1.0, 0.0, 0.0, 0.0)
         assert h.node.held_planner_target is None, "the hover-hold replaced it"
@@ -164,6 +167,7 @@ def test_braking_margin_invalidation_of_a_planner_target_is_published(pilot_node
         assert h.node.last_warn_time > warned_before, "premise: the probe fired"
         assert len(h.refusals) == 1
         assert h.positions()[0] == pytest.approx(target, abs=1e-9)
+        # Braking-class refusals are transient: identity orientation.
         q = h.refusals[0].pose.orientation
         assert (q.x, q.y, q.z, q.w) == (0.0, 0.0, 0.0, 1.0)
     finally:

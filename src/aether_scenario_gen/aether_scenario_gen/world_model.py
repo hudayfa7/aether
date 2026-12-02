@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+"""ROS-free world model: parameter validation, seeded obstacle sampling and placement."""
 import random
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
+# The ceiling must clear GRID_Z_EXTENT + MIN_ALT, the height a low drone perceives up to.
 GRID_Z_EXTENT: float = 10.0
 MIN_ALT: float = 1.0
 WALL_CEILING_MIN: float = 11.0
 DEFAULT_CEILING_HEIGHT: float = 12.0
 
+# A smaller room lets the planner's 8 m sample sphere reach past the walls.
 SAMPLE_RADIUS: float = 8.0
 ROOM_MIN_FACTOR: float = 3.0
 ROOM_MIN_SIDE: float = ROOM_MIN_FACTOR * SAMPLE_RADIUS
@@ -30,6 +33,7 @@ DEFAULT_WALL_DENSITY: float = 0.5
 
 DEFAULT_LAYOUT: str = "single"
 LAYOUT_CHOICES: Tuple[str, str] = ("single", "rooms")
+# Hub |x|, |y| < hub_half stays clear; the center-clear disc must fit inside it.
 DEFAULT_HUB_HALF: float = 5.0
 DEFAULT_DOORWAY_WIDTH: float = 3.0
 DOORWAY_MIN: float = 2.0
@@ -37,6 +41,8 @@ DOORWAY_MIN: float = 2.0
 
 @dataclass(frozen=True)
 class Obstacle:
+    """Floor-standing obstacle; for a box, radius is the circumscribed footprint radius."""
+
     kind: str
     x: float
     y: float
@@ -70,6 +76,7 @@ class WorldModel:
 
 
 def world_name_for_seed(seed: int) -> str:
+    """The bridge derives the gz topic path from this name, so it must stay stable."""
     return f"aether_gen_seed_{seed}"
 
 
@@ -102,14 +109,14 @@ def validate_params(
             f"room_size_range LO ({lo!r}) is below the minimum room side "
             f"{ROOM_MIN_SIDE} (ROOM_MIN_FACTOR {ROOM_MIN_FACTOR} * "
             f"SAMPLE_RADIUS {SAMPLE_RADIUS}); a smaller room lets the 8 m "
-            "sample sphere reach the walls (the WS0 20x20 failure)."
+            "sample sphere reach the walls."
         )
 
     if ceiling_height < WALL_CEILING_MIN:
         raise ValueError(
             f"ceiling_height ({ceiling_height!r}) is below WALL_CEILING_MIN "
             f"{WALL_CEILING_MIN}; a lower ceiling is overflyable "
-            "(grid_z_extent 10 + min_alt 1), reproducing WS0's open-top."
+            "(grid_z_extent 10 + min_alt 1)."
         )
 
     if center_clear_radius < 0.0:
@@ -186,6 +193,7 @@ def _build_partitions(
     doorway_width: float,
     wall_thickness: float,
 ) -> Tuple[Partition, ...]:
+    """Four arms on the hub edges, each leaving one doorway at a hub corner, one per quadrant."""
     half = room_side / 2.0
     h = hub_half
     t = wall_thickness
@@ -211,6 +219,7 @@ def _build_partitions(
 def _intrudes_hub(
     x: float, y: float, footprint_radius: float, hub_half: float
 ) -> bool:
+    """Square hub keep-out; the center-clear disc does not cover the hub corners."""
     if hub_half <= 0.0:
         return False
     dx = abs(x) - hub_half
@@ -239,6 +248,7 @@ def _intersects_partition(
 
 
 def _sample_obstacle_dims(rng: random.Random, ceiling_height: float):
+    # random.uniform can return its upper bound; the epsilon keeps height below the ceiling.
     height_hi = ceiling_height - 1e-6
     height = rng.uniform(OBSTACLE_MIN_H, height_hi)
 
@@ -329,6 +339,7 @@ def build_world_model(
     lo, hi = room_size_range
     room_side = rng.uniform(lo, hi)
 
+    # Partitions draw no random numbers, so the single layout's stream stays unchanged.
     partitions: Tuple[Partition, ...] = ()
     placement_hub_half = 0.0
     if layout == "rooms":

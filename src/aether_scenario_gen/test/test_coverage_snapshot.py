@@ -13,11 +13,13 @@ from aether_scenario_gen.coverage_eval.snapshot import (
     serialize_snapshot,
 )
 
+# Packed-rgb palette the C++ exploration node publishes.
 _RGB_OCCUPIED = 0x00FF0000
 _RGB_FREE = 0x0000C800
 
 
 def _pack_points(points, point_step=20, x_off=0, y_off=4, z_off=8, rgb_off=16):
+    """Pack (x, y, z, rgb) tuples; the padded 20-byte default stride catches offset bugs."""
     data = bytearray(len(points) * point_step)
     for n, (x, y, z, rgb) in enumerate(points):
         base = n * point_step

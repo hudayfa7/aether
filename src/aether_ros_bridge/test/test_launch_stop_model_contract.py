@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Launch contract: one max_accel value feeds every pilot and every exploration node."""
 import pytest
 
 pytest.importorskip("launch", reason="launch tests need the ROS `launch` package")
@@ -27,6 +28,7 @@ def test_max_accel_default_is_the_pilot_constant(n_drones_mod):
 
 
 def test_max_accel_default_reaches_every_pilot_once_and_every_node(n_drones_mod, world_sdf):
+    """The node declares pilot_max_accel as a double, so an int would fail at construction."""
     actions, context = _resolve_n_drones(n_drones_mod, world_sdf)
     pilots = _pilot_nodes(actions)
     assert len(pilots) == 2

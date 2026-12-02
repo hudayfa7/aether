@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
+// Viewpoint ranking for a frontier cluster whose approach point is unreachable.
+// A viewpoint is a free, shell-clear cell 1-4 m from the centroid seeing half the members.
 
 use crate::frontier::GVox;
 use crate::voxel_grid::{CorridorReach, VoxelGrid, FREE};
 
+/// Annulus a viewpoint is sampled in: horizontal metres from the centroid, inclusive.
 pub(crate) const VIEW_MIN_M: f32 = 1.0;
 pub(crate) const VIEW_MAX_M: f32 = 4.0;
 pub(crate) const VIEW_STEP_CELLS: i32 = 2;
 pub(crate) const VIEW_POINTS_MAX: usize = 32;
 pub(crate) const VIEW_SAMPLE_MEMBERS: usize = 16;
 pub(crate) const VIEW_MAX_RANGE_M: f32 = 6.0;
+/// Half vertical field of view, degrees; the vehicle's pitch is not credited.
 #[cfg(test)]
 pub(crate) const VIEW_VFOV_HALF_DEG: f32 = 29.0;
+/// tan(VIEW_VFOV_HALF_DEG), so the FOV test needs no per-ray atan2; a test pins it.
 const VIEW_VFOV_TAN: f32 = 0.554_309_05;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +24,7 @@ pub(crate) struct Viewpoint {
     pub(crate) cell: GVox,
     pub(crate) seen: u32,
     pub(crate) sampled: u32,
+    /// Horizontal distance from the centroid, metres.
     pub(crate) dist: f32,
     pub(crate) index: usize,
 }
@@ -63,6 +69,7 @@ fn member_in_view(res: f32, from: GVox, to: GVox) -> bool {
     if horiz2 + dz * dz > VIEW_MAX_RANGE_M * VIEW_MAX_RANGE_M {
         return false;
     }
+    // Squared tan comparison avoids dividing by horiz; a purely vertical offset is outside.
     dz * dz <= VIEW_VFOV_TAN * VIEW_VFOV_TAN * horiz2
 }
 
@@ -81,6 +88,7 @@ pub(crate) fn view_score_by(
         .count() as u32
 }
 
+/// Members a pose must see to pass the visibility bar: at least half.
 pub(crate) fn bar_need(n: usize) -> usize {
     n.div_ceil(2)
 }
@@ -114,6 +122,7 @@ pub(crate) fn goal_sees(
     score_at_least(grid, cell, members, reach, bar_need(members.len()))
 }
 
+/// `facing` is (yaw, half horizontal FOV) in radians; `None` skips the horizontal gate.
 pub(crate) fn sees_any(
     grid: &VoxelGrid,
     cell: GVox,
@@ -282,6 +291,7 @@ pub(crate) fn tried_viewpoints(
             .collect();
     keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.index.cmp(&b.1.index)));
     let (mut high, mut low): (Vec<Viewpoint>, Vec<Viewpoint>) = (Vec::new(), Vec::new());
+    // With the low band full, only a high-band candidate can still be tried.
     let need_high = (3 * members.len()).div_ceil(4);
     for (_, k) in keyed {
         let need = if low.len() < max {
@@ -503,6 +513,7 @@ mod tests {
         let beyond = [45, 20, 10];
         assert_eq!(g.get_voxel_world(beyond), None);
         assert_eq!(g.remembered_state(beyond), Some(FREE));
+        // A member at x 11 m behind the remembered wall at x 10 m.
         let member = [55, 20, 10];
         assert!(member_visible(&g, beyond, member, CorridorReach::Window));
         assert!(!member_visible(
@@ -630,6 +641,7 @@ mod tests {
         let mut one = sealed.clone();
         one.push([24, 14, 10]);
         assert!(sees_any(&g, from, &one, w, None), "one open member");
+        // Straight below the cell: outside the vertical field of view.
         assert!(!sees_any(&g, [24, 14, 16], &[[24, 14, 10]], w, None));
     }
 

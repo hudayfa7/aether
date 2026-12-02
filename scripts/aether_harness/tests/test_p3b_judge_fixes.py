@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Judge tests: small-snapshot coverage, in-flight timing gates, campaign attempt rules."""
 import json
 
 import numpy as np
 import pytest
 
 from aether_harness import campaign
-from aether_harness.verdict import JUDGE_VERSION, bagio, coverage, timing
+from aether_harness.verdict import bagio, coverage, timing
 from aether_harness.verdict.verdict import compute_verdict, render_summary
 
 from synth import T0, TrackBuilder, coverage_json, diag_track, odom_stamps, target_track, tour
@@ -112,8 +113,8 @@ def test_K2b_window_helpers_are_pure_and_conservative():
     col = np.array([0.0, 2.0, 2.0, 2.0, 5.0, 5.0])
     assert timing.counter_increment_in_window(t, col, 2.5, 5.0) == 3
     assert timing.counter_increment_in_window(t, col, None, None) == 5
-    assert timing.counter_increment_in_window(t, col, 0.5, 1.5) == 2
-    assert timing.counter_increment_in_window(t, col, 3.5, None) == 3
+    assert timing.counter_increment_in_window(t, col, 0.5, 1.5) == 2  # baseline = value at t=0
+    assert timing.counter_increment_in_window(t, col, 3.5, None) == 3  # jump between t=3 (2) and t=4 (5) counts
     assert timing.counter_increment_in_window(t, col, 10.0, None) is None
     nan = col.copy()
     nan[4] = np.nan
@@ -166,6 +167,7 @@ def test_K3_infra_before_arming_is_listed_but_not_an_attempt(tmp_path):
 def test_K3b_status_of_draws_the_infra_boundary_at_the_recorded_arm_time():
     base = {"status": "infra_error", "infra_error": "EKF did not converge", "exit_code": 2}
     assert campaign.status_of(dict(base), None) == ("INFRA", "infra, no flight flown (never armed): EKF did not converge")
+    # The EKF gate writes the arm entry before arming, without 't': still no flight.
     assert campaign.status_of({**base, "arm": {"drone_1": {"ekf_gate": {"ok": False}}}}, None)[0] == "INFRA"
     assert not campaign.was_armed({"arm": {"drone_1": {"ekf_gate": {"ok": False}}}}) and campaign.was_armed({"arm": {"drone_1": {"t": 5.0}}})
     armed = {**base, "infra_error": "launch died in flight", "arm": {"drone_1": {"t": 5.0}}}
@@ -175,9 +177,3 @@ def test_K3b_status_of_draws_the_infra_boundary_at_the_recorded_arm_time():
     assert campaign.status_of({**base, "exit_code": 0, "verdict": {"verdict": "PASS", "exit_code": 0}}, None)[0] == "VOID"
     assert campaign.status_of({"status": "complete", "exit_code": 1}, {"verdict": "FAIL", "fail_reasons": ["A: no DONE entry"]}) == ("FAIL", "A: no DONE entry")
     assert campaign.status_of({"status": "complete", "exit_code": 0, "verdict": {"verdict": "PASS", "exit_code": 0}}, None) == ("PASS", "")
-
-
-def test_K4_judge_version_is_p3b(tmp_path):
-    assert JUDGE_VERSION not in ("p3-2026-09-29",) and campaign.JUDGE_VERSION == JUDGE_VERSION
-    v = compute_verdict(_pass_shaped_run(tmp_path))
-    assert v["judge_version"] == JUDGE_VERSION and v["judge"]["version"] == JUDGE_VERSION

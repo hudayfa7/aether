@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Inbound subscription QoS profiles for the bridge, as node-free factories.
+// Cloud depth 1 so the planner always gets the newest frame, not the oldest queued one.
+// Odom history drains oldest-first, so its depth must stay under the 0.5 s pairing bound.
 
 #pragma once
 
@@ -24,6 +27,7 @@ inline rclcpp::QoS odom_qos() {
     return qos;
 }
 
+/// Reliable so no refusal is lost; volatile so a restarted planner ignores old ones.
 inline rclcpp::QoS refusal_qos() {
     rclcpp::QoS qos{rclcpp::KeepLast(REFUSAL_QOS_DEPTH)};
     qos.reliable();

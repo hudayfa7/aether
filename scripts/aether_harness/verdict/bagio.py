@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""rosbag2 reader; t is receive wall time (s), stamp is header.stamp sim time (s)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -156,6 +157,7 @@ def read_bag(bag_dir: str, ns: str = "drone_1", want_status: bool = True) -> Bag
     diag_topic = f"/{ns}/aether/diagnostics"
 
     summary = BagSummary(path=bag_dir)
+    # Voxel grids are GBs: count them from metadata, never stream them.
     meta = read_metadata(bag_dir)
     summary.topics = meta.get("topics", {})
     summary.voxel_grid_msgs = summary.topics.get(grid_topic, 0)
@@ -194,7 +196,7 @@ def read_bag(bag_dir: str, ns: str = "drone_1", want_status: bool = True) -> Bag
             st_rows.append([t, int(m.arming_state), int(m.nav_state), 1.0 if bool(m.failsafe) else 0.0])
         elif topic == frontier_topic:
             m = deserialize_message(raw, MarkerArray)
-            n = sum(1 for mk in m.markers if mk.action != 3)
+            n = sum(1 for mk in m.markers if mk.action != 3)  # 3 = DELETEALL
             summary.frontier_counts.append((t, n))
         elif topic == target_topic:
             m = deserialize_message(raw, PoseStamped)

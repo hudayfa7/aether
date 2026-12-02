@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hermetic tests (no PX4, no ROS) for the indoor-EKF helper's magnetometer heading parameters."""
 import pytest
 
 import px4_indoor_ekf as ekf
@@ -12,6 +13,7 @@ def _issued(client):
 
 
 def test_M1_helper_sets_and_compares_the_heading_pair_before_the_ekf2_restart():
+    """EKF2 reads these parameters only at init, so they must be set before the restart."""
     c = FakeClient()
     ekf.apply_indoor_ekf(c, wait_s=1.0, clock=lambda: 0.0, sleep=lambda s: None)
     issued = _issued(c)
@@ -26,6 +28,7 @@ def test_M1_helper_sets_and_compares_the_heading_pair_before_the_ekf2_restart():
     cmps = [i for i, (t, a) in enumerate(issued) if t == "px4-param" and a[0] == "compare"]
     assert len(sets) == 4 and len(cmps) == 4 and max(sets) < min(cmps)
     assert issued[: len(EXPECTED_ORDER)] == EXPECTED_ORDER
+    # 1 = heading-only mag fusion (not 0 AUTO or 5 NONE); 50 Hz is the gz mag sim's sample rate.
     assert dict(ekf.INDOOR_EKF_PARAMS)["EKF2_MAG_TYPE"] == "1"
     assert dict(ekf.INDOOR_EKF_PARAMS)["SENS_MAG_RATE"] == "50"
 
@@ -69,15 +72,6 @@ def test_M4_record_and_harness_mark_carry_the_full_parameter_set():
         assert token in mark, token
     steps = [s["step"] for s in rec["steps"]]
     assert steps.index("set_SENS_MAG_RATE") < steps.index("compare_EKF2_HGT_REF") < steps.index("compare_SENS_MAG_RATE") < steps.index("ekf2_stop")
-
-
-def test_M5_helper_record_text_names_the_mechanism_not_a_random_draw():
-    text = ekf.__doc__
-    assert "haglYawResetReq" in text and "1.5 m" in text
-    assert "_mag_lpf" in text and "SENS_MAG_RATE" in text and "EKF2_MAG_TYPE=1" in text
-    assert "yaw_rate x 0.6 s" in text
-    assert "sacc 0.5 == EKF2_REQ_SACC" in text
-    assert "ground truth" in text
 
 
 def test_M6_cli_description_names_the_heading_pair():

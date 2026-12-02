@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Hermetic tests for px4_odom_shim: stamp conversion, skew telemetry and on_odom wiring.
+# PX4 stamps samples in the host wall epoch; the node clock is sim time running at RTF.
 
 import random
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from px4_odom_shim import (  # noqa: E402
     stamp_from_sample,
 )
 
+# W0: wall epoch ns at the fixture origin; S0: sim clock ns at that same instant.
 W0 = 1_790_000_000_000_000_000
 S0 = 5_000_000_000
 RTF_NUM, RTF_DEN = 99_637, 100_000
@@ -46,6 +49,7 @@ def test_stamp_tracks_sim_clock_under_rate_difference():
         assert latency == jitter_ns
         max_err_ns = max(max_err_ns, abs(stamp - true_sim_sample))
 
+        # Contrast: a one-time anchor drifts with the rate difference.
         if parent_anchor is None:
             parent_anchor = sim_now - sample_us * 1000
         parent_err_ns = sample_us * 1000 + parent_anchor - true_sim_sample
@@ -101,6 +105,7 @@ def test_fail_open_on_degenerate_clocks():
     assert stamp_from_sample(sample_us, 0, wall_ok) == (0, None)
     assert stamp_from_sample(0, 200_000_000_000, wall_ok) == (200_000_000_000, None)
     assert stamp_from_sample(sample_us, 200_000_000_000, 0) == (200_000_000_000, None)
+    # sim clock 30 ms old, latency 40 ms: subtracting would go negative.
     assert stamp_from_sample(sample_us, 30_000_000, wall_ok) == (30_000_000, None)
     assert stamp_from_sample(sample_us, 40_000_000, wall_ok) == (0, 40_000_000)
 
@@ -114,6 +119,7 @@ def test_real_vehicle_identity_sim_equals_wall():
 
 
 def test_stamp_arithmetic_integer_exact():
+    """Epoch-scale ns exceed float64's exact range, so no float may sit in the stamp path."""
     sim_now = 1_780_000_000_000_000_001
     sample_us = 1_789_999_999_960_000
     wall_now = sample_us * 1000 + 40_000_777
@@ -216,11 +222,13 @@ def test_node_excursion_falls_back_to_node_clock(monkeypatch):
 
 
 def test_node_source_has_no_anchor_state_and_reads_the_wall_clock():
+    """Samples are wall-epoch stamps, so on_odom must not use a monotonic clock."""
     import inspect
 
     src = inspect.getsource(px4_odom_shim)
     assert "self.anchor_ns" not in src
     assert "anchor_ns" not in inspect.signature(stamp_from_sample).parameters
+    # Bytecode names, so comments cannot satisfy or trip this check.
     names = px4_odom_shim.PX4OdomShim.on_odom.__code__.co_names
     assert "time_ns" in names
     assert "monotonic_ns" not in names and "monotonic" not in names

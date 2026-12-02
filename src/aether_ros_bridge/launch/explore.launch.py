@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# The planner node alone, for a drone that brings its own /odom and /cloud.
+# The namespace arg and the drone_id param are independent; set them consistently.
 
 import os
 import sys
@@ -9,8 +11,10 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+# Import only the ROS-free altitude module; pilot_node would need px4_msgs sourced.
 from aether_pilot.altitude import MAX_ALT_M_ENU, MIN_ALT_M_ENU
 
+# ros2 launch does not put this file's directory on sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from n_drone_layout import px4_owned_str_to_bool  # noqa: E402  (import after sys.path setup, by design)
@@ -82,22 +86,18 @@ def generate_launch_description():
             default_value='0.0',
             description=(
                 'Gain-band carve margin, metres (planner-only quantity). '
-                'The Rust core derives the gain band as [flight_min - '
-                'margin, flight_max + margin]; the launch layer does NO '
-                'band arithmetic. Launch-arg literal default 0.0 (DEC-5 '
-                'mechanism; value amended 1.0 -> 0.0 by run-4 FIX-1).'
+                'The planner derives the gain band as [flight_min - '
+                'margin, flight_max + margin].'
             ),
         ),
         DeclareLaunchArgument(
             'gain_band_enabled',
-            default_value='false',
+            default_value='true',
             description=(
-                'DEFAULT FALSE: bare explore.launch.py keeps the legacy '
-                'mode-0 planner behaviour (3D gain) as a negative '
-                'control. true -> gain_band_mode 1 (band-aware UNKNOWN '
-                'counting). Strict bool vocabulary true/false/1/0, '
-                'case-insensitive; any other token ABORTS the launch '
-                '(fail-loud).'
+                'true (default) -> gain_band_mode 1 (gain counts only '
+                'UNKNOWN voxels inside the gain band). false -> mode 0 (3D gain). '
+                'Strict true/false/1/0, case-insensitive; any other value '
+                'aborts the launch.'
             ),
         ),
         OpaqueFunction(function=_launch_setup),

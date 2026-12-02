@@ -1,13 +1,9 @@
-# ROS 2 colcon build artifacts
+# Build output
 build/
 install/
 log/
-
-# Rust
 src/aether_core/target/
 **/*.rs.bk
-
-# CUDA
 *.o
 *.a
 *.so
@@ -15,7 +11,7 @@ src/aether_core/target/
 *.fatbin
 *.ptx
 
-# IDE
+# Editors and OS
 .vscode/
 .idea/
 *.swp
@@ -23,31 +19,17 @@ src/aether_core/target/
 *~
 .cache/
 compile_commands.json
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Claude Code auto-memory + personal working notes (don't commit)
-.claude/
-*.local.md
-
-# Phase-history archive (personal notes, preserved for retrospective reference)
-docs/archive/
-
-# Python bytecode (pytest / import side effects)
+# Python caches
 __pycache__/
 *.pyc
 .pytest_cache/
 
-# Scenario-generator scratch worlds (seed sweeps during tuning).
-# worlds/demo/ stays TRACKED (the canonical demo seed lives there); only
-# worlds/generated/ is throwaway.
-worlds/generated/
-
-# Demo rosbags (roomsA_p00/, roomsB_p05/ ...) — odom captures, not source.
-rooms*_p*/
-
-# Local flight evidence / operator sim logs (analysis lives in *.local.md notes)
-n1_flightcheck/
+# Local only: assistant settings, working notes, flight data, scratch worlds
+.claude/
+*.local.md
+docs/archive/
 logs_local/
+worlds/generated/

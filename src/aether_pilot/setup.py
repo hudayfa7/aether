@@ -16,8 +16,8 @@ setup(
     maintainer="Hudayfa Sarfaraz",
     maintainer_email="221856717+hudayfa7@users.noreply.github.com",
     description=(
-        "AETHER pilot: converts /aether/target (PoseStamped, ENU) into "
-        "PX4 OFFBOARD TrajectorySetpoints (NED)."
+        "Turns AETHER planner targets into PX4 offboard setpoints, with "
+        "obstacle and speed safety checks."
     ),
     license="Apache-2.0",
     tests_require=["pytest"],

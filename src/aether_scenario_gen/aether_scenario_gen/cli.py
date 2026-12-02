@@ -148,7 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     except ValueError as exc:
         parser.error(str(exc))
-        return 2
+        return 2  # parser.error exits; unreachable, kept for type-checkers.
 
     print(f"wrote {path}")
     return 0

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# One-command N-drone sim bring-up: MicroXRCEAgent, N PX4 SITL instances, one gz bridge,
+# and per drone the TF anchors, odom shim, pilot and exploration node; optional RViz.
+# Each drone's ROS side starts only after its indoor EKF helper exits 0.
 
 import os
 import sys
@@ -21,6 +24,7 @@ from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+# Import only the ROS-free pilot modules; pilot_node would need px4_msgs at launch time.
 from aether_pilot.altitude import (
     MAX_ALT_M_ENU,
     MIN_ALT_M_ENU,
@@ -34,6 +38,7 @@ from aether_pilot.safety import (
 )
 from aether_pilot.smoothing import MAX_ACCEL_MPS2
 
+# ros2 launch does not put launch/ on sys.path; needed to import n_drone_layout.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from n_drone_layout import (  # noqa: E402  (import after sys.path setup, by design)
@@ -54,12 +59,14 @@ from n_drone_layout import (  # noqa: E402  (import after sys.path setup, by des
 )
 
 
+# Workspace root for scripts/ and models/, which live outside the installed package.
 WS_ROOT = os.environ.get("AETHER_WS", os.path.expanduser("~/aether_ws"))
 
 SHIM_DIR = os.path.join(WS_ROOT, "scripts")
 
 DEFAULT_MODELS_DIR = os.path.join(WS_ROOT, "models")
 
+# Camera mount offset chained from the x500, OakD-Lite and StereoOV7251 SDFs; no rotation.
 CAM_X, CAM_Y, CAM_Z = "0.13233", "0", "0.26078"
 
 _TARGET_POSE_COLORS = [
@@ -405,6 +412,7 @@ def _make_drone_entries(
             parameters=[{"use_sim_time": use_sim_time}],
             output="screen",
         ),
+        # Values stay native-typed: YAML inference would hand an int to a declare_parameter<double>.
         Node(
             package="aether_ros_bridge",
             executable="exploration_node",
@@ -496,6 +504,7 @@ def _make_sim_entries(num_drones, world_name, poses, px4_dir, models_dir, drone_
 
     for k in range(1, num_drones + 1):
         px4_env = {
+            # Repo models first so they win; PX4 appends its own dirs.
             "GZ_SIM_RESOURCE_PATH": resource_path,
             "PX4_UXRCE_DDS_NS": f"drone_{k}",
             "PX4_SYS_AUTOSTART": "4002",
@@ -529,17 +538,20 @@ def _launch_setup(context, *args, **kwargs):
     radius = float(LaunchConfiguration("radius").perform(context))
     spawn_angle_deg = float(LaunchConfiguration("spawn_angle").perform(context))
     px4_dir = os.path.expanduser(LaunchConfiguration("px4_dir").perform(context))
+    # Absolute: gz resolves resource paths from PX4's cwd (px4_dir), so a relative one misses.
     models_dir = os.path.abspath(
         os.path.expanduser(LaunchConfiguration("models_dir").perform(context))
     )
     use_sim_time = LaunchConfiguration("use_sim_time")
     swarm_penalty = LaunchConfiguration("swarm_penalty")
 
+    # Native floats: a raw `max_alt:=4` would reach rclcpp as an int and fail a double param.
     max_alt = float(LaunchConfiguration("max_alt").perform(context))
     takeoff_alt = float(LaunchConfiguration("takeoff_alt").perform(context))
     gain_band_margin_z = float(
         LaunchConfiguration("gain_band_margin_z").perform(context)
     )
+    # Strict parse: a typo must abort, not silently turn the gain band off.
     gain_band_mode = (
         1
         if px4_owned_str_to_bool(
@@ -604,6 +616,7 @@ def _launch_setup(context, *args, **kwargs):
             max_accel,
         )
 
+    # Sim side before the bridge; owned mode defers each drone's ROS side to its EKF helper.
     if px4_owned:
         actions = _make_sim_entries(num_drones, world_name, poses, px4_dir, models_dir, drone_entries)
         actions.append(bridge)
@@ -637,28 +650,26 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "num_drones",
             default_value="2",
-            description="Number of drones (1-indexed; N=2 reproduces WS2).",
+            description="Number of drones.",
         ),
         DeclareLaunchArgument(
             "world",
             description=(
-                "Path to the SDF world file. REQUIRED — no default. Its "
-                "<world name=...> is parsed in BOTH modes to build the bridge "
-                "gz topic paths. With px4_owned:=true (default) the world is "
-                "loaded by drone-1 PX4 via PX4_GZ_WORLD (SA-3: <name>.sdf must "
-                "be on PX4's worlds dir / GZ_SIM_RESOURCE_PATH); with "
-                "px4_owned:=false the operator loads it via their manual PX4. "
-                "Missing <world name=...> aborts launch (fail-loud)."
+                "Path to the SDF world file (required). Its <world name=...> "
+                "names the bridged gz topics; a file without one aborts the "
+                "launch. With px4_owned:=true drone 1's PX4 loads it via "
+                "PX4_GZ_WORLD, so <name>.sdf must be in PX4's worlds dir or on "
+                "GZ_SIM_RESOURCE_PATH; with px4_owned:=false your own PX4 "
+                "loads it."
             ),
         ),
         DeclareLaunchArgument(
             "swarm_penalty",
             default_value="0.5",
             description=(
-                "C3 gain-penalty scale. Valid range [0.0, 1.0] inclusive. "
-                "A/B test: 0.0 = penalty disabled (control), 0.5 = spec "
-                "default (with swarm coordination). Applied to all drones "
-                "symmetrically (homogeneous-parameters assumption)."
+                "Gain reduction, 0.0 to 1.0, for a candidate another drone "
+                "has claimed (gain * (1 - penalty)); 0.0 = off. Same value "
+                "for every drone."
             ),
         ),
         DeclareLaunchArgument(
@@ -694,8 +705,7 @@ def generate_launch_description():
                 "ONLY (a planner quantity; the pilot has no margin). The "
                 "Rust core derives the gain band as [flight_min - margin, "
                 "flight_max + margin]; the launch layer does NO band "
-                "arithmetic. Launch-arg literal default 0.0 (DEC-5 "
-                "mechanism; value amended 1.0 -> 0.0 by run-4 FIX-1)."
+                "arithmetic."
             ),
         ),
         DeclareLaunchArgument(
@@ -703,12 +713,9 @@ def generate_launch_description():
             default_value="true",
             description=(
                 "true (default) -> gain_band_mode 1 on every exploration "
-                "node: band-aware UNKNOWN counting is ARMED (the EX6 live "
-                "flip). false -> mode 0 (legacy 3D gain — the negative "
-                "control that reproduces the pre-fix park). Strict bool "
-                "vocabulary true/false/1/0, case-insensitive; any other "
-                "token ABORTS the launch (fail-loud: a typo must never "
-                "silently run band-off)."
+                "node (gain counts only UNKNOWN voxels inside the gain "
+                "band). false -> mode 0 (3D gain). Strict true/false/1/0, "
+                "case-insensitive; any other value aborts the launch."
             ),
         ),
         DeclareLaunchArgument(
@@ -716,11 +723,11 @@ def generate_launch_description():
             default_value=str(R_DILATION_CELLS),
             description=(
                 "Corridor clearance shell radius, Chebyshev CELLS, for BOTH "
-                "the planner's dilated corridor walk (F4, GLOBAL final hop, "
-                "anchor, ranking) and the pilot's path guard. Default is the "
+                "the planner's dilated corridor walk and the pilot's path "
+                "guard. Default is the "
                 "pilot constant aether_pilot.safety.R_DILATION_CELLS (2 = "
-                "0.4 m at 0.2 m for the 0.35 m rotor disk). 0 = no dilation "
-                "(the EX9 supercover walk). Valid 0..8; larger is refused "
+                "0.4 m at 0.2 m for the 0.35 m rotor disk). 0 = no dilation. "
+                "Valid 0..8; larger is refused "
                 "FATAL by both consumers."
             ),
         ),
@@ -780,7 +787,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "use_sim_time",
             default_value="true",
-            description="Use Gazebo sim clock (WS2 always runs in sim).",
+            description="Use the Gazebo sim clock.",
         ),
         DeclareLaunchArgument(
             "rviz",
@@ -791,15 +798,15 @@ def generate_launch_description():
             "px4_owned",
             default_value="true",
             description=(
-                "true (default, C6b) = launcher owns the sim layer (1 "
+                "true (default) = launcher owns the sim layer (1 "
                 "MicroXRCEAgent + N PX4 ExecuteProcess; one-command "
-                "bring-up) and, per PX4 instance K, runs the P0 indoor EKF "
+                "bring-up) and, per PX4 instance K, runs the indoor EKF "
                 "height reference + heading (scripts/px4_indoor_ekf.py --instance K: "
                 "EKF2_HGT_REF=0 + EKF2_GPS_CTRL=5 + EKF2_MAG_TYPE=1 + SENS_MAG_RATE=50 "
                 "+ ekf2 restart, ~55 s) on "
                 "its 'Ready for takeoff!' line, and starts drone K's ROS side "
                 "(cam TF, odom shim, pilot, AETHER node) ONLY after that helper "
-                "exits 0 -- the log line '[P0] drone_K: indoor EKF applied ... "
+                "exits 0 -- the log line 'drone_K: indoor EKF applied ... "
                 "safe to arm' marks it; the planner's first /odom is then "
                 "baro-referenced. A failed helper shuts the launch down with "
                 "no ROS side started. false = launcher spawns NEITHER the "
@@ -807,53 +814,48 @@ def generate_launch_description():
                 "in N terminals for a per-drone pxh> console AND, after each "
                 "PX4 prints 'Ready for takeoff!' and BEFORE launching, runs "
                 "`python3 scripts/px4_indoor_ekf.py --instance K` by hand "
-                "(the headless harness does this itself at S3b); the ROS side "
+                "(the headless harness does this itself); the ROS side "
                 "is eager in this mode. The bridge and RViz are identical and "
                 "eager in both modes; the per-drone set is the same entities "
                 "in both, deferred behind the helper when owned; world:= stays "
                 "REQUIRED and is parsed in both. "
-                "Bool-like, case-insensitive (true/false/1/0); fail-loud on a "
-                "typo. Spec-adjacent escape hatch."
+                "Bool-like, case-insensitive (true/false/1/0); a typo aborts "
+                "the launch."
             ),
         ),
         DeclareLaunchArgument(
             "radius",
             default_value="2.5",
             description=(
-                "Ring-layout spawn radius in metres (C6b). Drones spawn on a "
-                "circle of this radius; radius=2.5 with num_drones=2 reproduces "
-                "the WS2 poses (-2.5,0,0.1)/(2.5,0,0.1). Tune up per world to "
-                "avoid spawn-in-wall (feeds C7/C8). Spec-adjacent escape hatch."
+                "Spawn ring radius, metres: drones spawn on a circle of this "
+                "radius about the world origin. Raise it if a drone would "
+                "spawn inside a wall."
             ),
         ),
         DeclareLaunchArgument(
             "spawn_angle",
             default_value="0.0",
             description=(
-                "Rigid rotation of the spawn ring about the world origin, "
-                "degrees (PATH_TO_BAR P3). 0.0 (default) reproduces the "
-                "pre-P3 ring exactly; e.g. 90 puts drone 1 (N=1, radius 2.5) "
-                "at (0,-2.5,0.1). Rotates every drone identically, including "
-                "N=1; the commanded PX4_GZ_MODEL_POSE and every pilot's "
-                "declared --expected-spawn-gz read the same rotated list. A "
-                "campaign initial-condition knob; zero planner/FFI change. "
-                "Spec-adjacent escape hatch."
+                "Rotation of the spawn ring about the world origin, degrees; "
+                "e.g. 90 puts drone 1 (N=1, radius 2.5) at (0,-2.5,0.1). "
+                "PX4_GZ_MODEL_POSE and every pilot's --expected-spawn-gz use "
+                "the same rotated ring."
             ),
         ),
         DeclareLaunchArgument(
             "px4_dir",
             default_value="~/PX4-Autopilot",
             description=(
-                "PX4-Autopilot checkout dir (C6b); cwd for each PX4 SITL "
-                "ExecuteProcess (`./build/px4_sitl_default/bin/px4 -i K`). "
-                "Tilde-expanded. Spec-adjacent escape hatch."
+                "PX4-Autopilot checkout; each PX4 SITL instance runs "
+                "./build/px4_sitl_default/bin/px4 -i K from it. "
+                "Tilde-expanded."
             ),
         ),
         DeclareLaunchArgument(
             "models_dir",
             default_value=DEFAULT_MODELS_DIR,
             description=(
-                "Repo dir of the vendored gz models (C10: models/OakD-Lite "
+                "Repo dir of the vendored gz models (models/OakD-Lite "
                 "with per-model topic scoping + models/x500_depth including "
                 "model://OakD-Lite). Put FIRST on GZ_SIM_RESOURCE_PATH for "
                 "every owned-mode PX4 process so the gz server drone 1 "

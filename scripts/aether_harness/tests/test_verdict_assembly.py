@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Verdict assembly tests on a synthetic artifact set (no bag, no ROS)."""
 import json
 import os
 
@@ -88,7 +89,7 @@ def test_V3_void_conditions_never_pass_or_fail(tmp_path):
 
 def test_V4_coverage_threshold_is_inclusive_at_90_on_the_integers(tmp_path):
     den = 410185
-    exact = 90 * den // 100 + (1 if (90 * den) % 100 else 0)
+    exact = 90 * den // 100 + (1 if (90 * den) % 100 else 0)  # smallest passing count
     inp = _pass_shaped_run(tmp_path, pct=90.0)
     (tmp_path / "coverage.json").write_text(json.dumps(coverage_json(90.0, covered=exact - 1)))
     v_lo = compute_verdict(inp)
@@ -110,6 +111,7 @@ def test_V2b_pxh_failsafe_is_a_hard_m3_fail(tmp_path):
 
 
 def test_V2c_failsafe_authority_is_time_bounded():
+    """Teardown's failsafe is logged after the bag stops; only time-bounded channels decide."""
     from aether_harness.verdict.verdict import bag_status_spans, failsafe_decision
     import numpy as np
     v, src, w, c = failsafe_decision(pxh_count_truncated=1, pxh_count_full=1, bag_inflight_events=0, bag_spans=True, mark_present=False)

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Timing and registration verdict rows (pure numpy); a threshold change bumps JUDGE_VERSION."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -65,6 +66,7 @@ def percentiles_in_window(t: np.ndarray, values: np.ndarray, t_from: Optional[fl
 
 
 def counter_increment_in_window(t: np.ndarray, counter: np.ndarray, t_from: Optional[float], t_to: Optional[float]) -> Optional[int]:
+    """Counter is cumulative; baseline is 0 with no pre-window sample, so no drop is hidden."""
     t = np.asarray(t, dtype=float)
     c = np.asarray(counter, dtype=float)
     fin = np.isfinite(c)
@@ -80,6 +82,7 @@ def counter_increment_in_window(t: np.ndarray, counter: np.ndarray, t_from: Opti
 
 
 def stamp_bias(odom_t: np.ndarray, odom_stamp: np.ndarray, tgt_t: np.ndarray, tgt_stamp: np.ndarray) -> Optional[Percentiles]:
+    """Signed odom stamp bias in s; odom outside the target span is skipped to avoid false bias."""
     ot = np.asarray(odom_t, dtype=float)
     os_ = np.asarray(odom_stamp, dtype=float)
     tt = np.asarray(tgt_t, dtype=float)

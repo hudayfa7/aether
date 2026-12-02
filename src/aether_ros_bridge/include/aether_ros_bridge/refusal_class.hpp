@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Decodes a controller refusal's class from the orientation of a target_refused pose.
+// FINAL: orientation exactly (1, 0, 0, 0), never accepted again; anything else is TRANSIENT.
+// Exact float compare is intended: the marker is literal 1.0 / 0.0; NaN reads as TRANSIENT.
 
 #pragma once
 

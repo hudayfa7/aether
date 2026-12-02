@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""False-pass vectors: PASS-shaped runs with one fault that must read FAIL or VOID."""
 import json
 import math
 import os
@@ -115,6 +116,7 @@ def test_burst_wall_stamps_do_not_corroborate_a_near_miss(tmp_path):
     assert v["contacts"]["derivative_basis"] == "sim"
     assert v["contacts"]["contacts"] == 0 and v["contacts"]["near_misses"] == 1
     assert v["contacts"]["accel_excursions"] == []
+    # Fixture cruise is 1.5 m/s; the bound allows 10 %.
     parsed = truth.parse_truth_file(inp.gz_truth)["x500_depth_1"]
     assert parsed.speed().max() < 1.65 and parsed.accel_mag().max() < 4.0
     assert parsed.t[-1] == pytest.approx(wall[-1], abs=1e-5)
@@ -205,7 +207,7 @@ def test_room_observed_census_requires_sensed_rooms(tmp_path):
     snap = tmp_path / "snapshot.txt"
     rows = ["# aether-coverage-snapshot v1", "# resolution: 0.2"]
     off = (-2.4, 0.5, 0.6)
-    for (x, y) in [(-9.0, -3.0), (9.0, 3.0), (3.0, -9.0), (0.0, 0.0)]:
+    for (x, y) in [(-9.0, -3.0), (9.0, 3.0), (3.0, -9.0), (0.0, 0.0)]:  # WEST, EAST, SOUTH, HUB (world) -> odom = world - off
         rows.append(f"{x - off[0]!r},{y - off[1]!r},{2.1 - off[2]!r},FREE")
     rows.append(f"{1.0 - off[0]!r},{9.0 - off[1]!r},{2.1 - off[2]!r},OCCUPIED")
     snap.write_text("\n".join(rows) + "\n")
@@ -251,6 +253,7 @@ def test_R8_bag_status_ending_early_does_not_silence_px4_failsafes(tmp_path, mon
     off = np.array([-2.5, 0.0, 0.11])
     t_od = np.arange(float(tk.t[0]), float(tk.t[-1]), 1.0 / 125.0)
     xyz_od = np.stack([np.interp(t_od, tk.t, tk.xyz[:, k]) for k in range(3)], axis=1) - off
+    # Without odom stamps, target and diag, the bag-derived rows read VOID.
     odom = bagio.OdomTrack(t_od, xyz_od, np.tile([0, 0, 0, 1.0], (len(t_od), 1)), odom_stamps(t_od, float(tk.t[0]), mode="corrected"))
 
     def fake_bag(status_t):

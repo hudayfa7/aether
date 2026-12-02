@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""aether_pilot CLI parser; kept free of ROS and PX4 imports."""
 import argparse
 import math
 import re
@@ -63,7 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--namespace",
         default="",
-        help="Drone namespace (e.g. 'drone_1' for WS2). Empty = single-drone root paths.",
+        help="Drone namespace (e.g. 'drone_1'). Empty = single-drone root paths.",
     )
     parser.add_argument(
         "--drone-id",
@@ -91,7 +92,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-velocity",
         type=float,
         default=2.0,
-        help="Per-tick displacement cap, m/s (Euclidean). Default 2.0 per spec Table 4.",
+        help="Per-tick displacement cap, m/s (Euclidean). Default 2.0.",
     )
     parser.add_argument(
         "--max-accel",
@@ -124,7 +125,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             f"ENU altitude ceiling, m (positive-up). Target z above this is "
             f"clamped down into the band [MIN_ALT_M_ENU, max_alt]. "
-            f"SPEC-ADJACENT default {MAX_ALT_M_ENU} (floor 1.0 + clean "
+            f"Default {MAX_ALT_M_ENU} (floor 1.0 + clean "
             f"mid-room band, under the ~12 m roofed-world ceiling). Must be "
             f"strictly greater than the 1.0 m floor."
         ),
@@ -136,7 +137,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             f"ENU takeoff altitude, m (positive-up). The ascent gate holds "
             f"the captured spawn (x, y) and climbs to this altitude before "
-            f"releasing horizontal control. SPEC-ADJACENT default "
+            f"releasing horizontal control. Default "
             f"{TAKEOFF_ALT_M_ENU} (inside the band [1.0, max_alt])."
         ),
     )
@@ -147,8 +148,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=R_DILATION_CELLS,
         help=(
             f"Path-guard clearance shell radius, Chebyshev CELLS "
-            f"(0 = no dilation, core supercover rule only). SPEC-ADJACENT "
-            f"default {R_DILATION_CELLS} (= 0.4 m at 0.2 m for the 0.35 m "
+            f"(0 = no dilation, core supercover rule only). Default "
+            f"{R_DILATION_CELLS} (= 0.4 m at 0.2 m for the 0.35 m "
             f"rotor disk). Single-sourced with the planner's "
             f"corridor_clearance_cells via the launch."
         ),
@@ -161,7 +162,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"Path-guard start-anchored walk exemption, CELLS: traversed "
             f"cells first touched within this walk distance of the start "
             f"skip the shell rule (the target cell never borrows it). "
-            f"SPEC-ADJACENT default {K_DILATION_EXEMPT_CELLS}. "
+            f"Default {K_DILATION_EXEMPT_CELLS}. "
             f"Single-sourced with the planner's "
             f"corridor_start_exempt_cells via the launch."
         ),
@@ -173,7 +174,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=HEADING_GATE_FULL_DEG,
         help=(
             f"Heading gate: full speed while the travel bearing is within "
-            f"this many degrees of the published yaw. SPEC-ADJACENT default "
+            f"this many degrees of the published yaw. Default "
             f"{HEADING_GATE_FULL_DEG} (73 deg HFOV depth camera). Set BOTH "
             f"heading-gate args to 0 to disable the gate (LiDAR); a lone 0 "
             f"here with a nonzero floor is rejected (it is a stricter gate, "
@@ -189,8 +190,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             f"Heading gate: at or beyond this many degrees of travel-heading "
             f"error the commanded speed is held at the 0.10 m/s floor (the "
-            f"vehicle pivots first); linear in between. SPEC-ADJACENT "
-            f"default {HEADING_GATE_FLOOR_DEG}. 0 (with the full arg 0) = "
+            f"vehicle pivots first); linear in between. Default "
+            f"{HEADING_GATE_FLOOR_DEG}. 0 (with the full arg 0) = "
             f"gate OFF. Must satisfy 0 <= full <= floor <= 180, and full > 0 "
             f"unless both are 0."
         ),
@@ -202,13 +203,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Declared gz-world spawn pose 'x,y,z' of this vehicle -- the "
-            "PX4_GZ_MODEL_POSE string (in px4_owned:=false bring-ups, "
-            "paste the value typed in Terminal 2). Feeds the MAP FRAME "
-            "banner line only. Unset -> the banner prints 'expected "
-            "spawn gz=UNKNOWN' (no fabricated zeros). Malformed or "
-            "non-finite -> usage error (fail-loud, SA-O4)."
+            "PX4_GZ_MODEL_POSE string. Feeds the MAP FRAME banner line "
+            "only. Unset -> the banner prints 'expected spawn gz=UNKNOWN' "
+            "(no fabricated zeros). Malformed or non-finite -> usage error."
         ),
     )
+    # Private argparse API: lets negative 'x,y,z' poses parse as values, not as options.
     parser._negative_number_matcher = re.compile(
         r"^-\d+$|^-\d*\.\d+$|^-[\d.]+(,\s*-?[\d.]+){2}$"
     )

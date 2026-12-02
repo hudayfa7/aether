@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Pure kinematic smoothing functions that turn planner targets into bounded setpoints."""
 import math
 from typing import Optional, Tuple
 
 
 Vec3 = Tuple[float, float, float]
 
+# Default pilot acceleration clamp; the planner's stop model uses the same deceleration.
 MAX_ACCEL_MPS2 = 2.0
 
 
+# Floor keeps dt positive (tick() divides by it); ceiling bounds catch-up after a stall.
 MEASURED_DT_FLOOR_FACTOR = 0.5
 MEASURED_DT_MAX_SEC = 0.25
 

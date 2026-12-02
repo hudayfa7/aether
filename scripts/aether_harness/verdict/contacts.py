@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Wall-contact detection from simulator ground truth against the world's solids."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Room-size checks: the room must be big enough that the sample sphere stays inside."""
 import pytest
 
 from aether_scenario_gen.world_model import (

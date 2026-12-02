@@ -1,6 +1,6 @@
 [package]
 name = "aether_core"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "AETHER exploration planner core: graph routing, voxel grid, CUDA bridge"
@@ -10,28 +10,19 @@ keywords = ["robotics", "ros2", "exploration", "drone", "cuda"]
 categories = ["science::robotics"]
 
 [lib]
-# staticlib produces a .a that CMake can link directly
+# A static library that the C++ node links through CMake.
 crate-type = ["staticlib"]
 
 [dependencies]
-# Phase 5: Zenoh for swarm P2P. Exact-version pin (not caret) per
-# policy for external networking deps — an unintended 1.10+ bump
-# would cross an unaudited API change. Re-verify `max_stable` on
-# crates.io before any manual bump.
+# Exact version on purpose: a newer zenoh may change the API.
 zenoh = "=1.9.0"
 
 [dev-dependencies]
-# P4: reader for testdata/corridor_parity_golden.json (the cross-language
-# corridor-rule golden emitted by the pilot's test_corridor_parity_golden.py).
-# Tests only — never linked into the staticlib. Already in Cargo.lock as a
-# zenoh transitive dependency, so this pins no new crate.
+# Tests only: reads the JSON test data.
 serde_json = "1"
-
-[build-dependencies]
-# Nothing yet — NVCC invocation added in Phase 3
 
 [profile.release]
 opt-level = 3
-lto = "thin"        # Link-time optimization
-codegen-units = 1   # Single codegen unit for max optimization
-strip = "symbols"   # Smaller binary for Jetson
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Puts this package on sys.path so pytest can import it without an install or colcon build."""
 import os
 import sys
 

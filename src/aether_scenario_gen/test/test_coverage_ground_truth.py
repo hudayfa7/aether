@@ -22,6 +22,7 @@ RES = 0.2
 
 
 def _hand_world(obstacles=(), partitions=()):
+    """Room sized so no cell center lies on a solid face."""
     return WorldModel(
         seed=0,
         world_name="hand",
@@ -36,6 +37,7 @@ def _hand_world(obstacles=(), partitions=()):
     )
 
 
+# Closed ring of full-height arms sealing a 4x4-cell pocket per slice.
 _RING_SEALED = (
     Partition("ring_w", 0.45, 0.95, 0.2, 1.2),
     Partition("ring_e", 1.45, 0.95, 0.2, 1.2),
@@ -118,6 +120,7 @@ def test_reachability_excludes_sealed_pocket_and_rejects_solid_seed():
     )
     assert _POCKET <= truth.free
     assert truth.reachable == truth.free - _POCKET
+    # This seed's cell center lies inside the ring's south-west corner solid.
     with pytest.raises(ValueError):
         build_ground_truth(
             _hand_world(partitions=_RING_SEALED),

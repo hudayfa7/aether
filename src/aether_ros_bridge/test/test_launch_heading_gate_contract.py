@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Launch contract: the heading-gate band reaches every pilot, only the floor reaches nodes."""
 import pytest
 
 pytest.importorskip("launch", reason="launch tests need the ROS `launch` package")

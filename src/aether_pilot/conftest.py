@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Puts this package on sys.path so tests run without colcon build or pip install."""
 import os
 import sys
 

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Launch tests: spawn_angle rotates the declared and commanded spawn poses together."""
 import pytest
 
 pytest.importorskip("launch", reason="P3 launch tests need the ROS `launch` package")
@@ -62,5 +63,6 @@ def test_n1_at_90_degrees_lands_on_the_negative_y_axis(n_drones_mod, world_sdf):
     actions, context = _resolve(n_drones_mod, {"world": world_sdf, "px4_owned": "false", "rviz": "false", "num_drones": "1", "spawn_angle": "90"})
     (pilot,) = _pilot_nodes(actions)
     declared = _flag_value(_text_argv(pilot, context), "--expected-spawn-gz")
+    # cos(3pi/2) is about -1.8e-16, so x may format as "-0.000000".
     assert declared in ("0.000000,-2.500000,0.100000", "-0.000000,-2.500000,0.100000")
     assert declared == format_spawn_pose(compute_ring_poses(1, 2.5, 0.1, 90.0)[0])

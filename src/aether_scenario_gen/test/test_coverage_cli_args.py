@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hermetic tests of the coverage_eval CLI; no ROS needed."""
 import json
 
 import pytest
@@ -104,6 +105,7 @@ def test_main_end_to_end_exact_numbers(tmp_path):
     assert rc == 0
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["aggregate"] == {
+        # Of the three observed layers only k=2 lands in the band.
         "covered": n * n * 1,
         "denominator": n * n * len(band_slices),
         "pct": f"{100.0 * 1 / 7:.2f}",
@@ -111,6 +113,7 @@ def test_main_end_to_end_exact_numbers(tmp_path):
     assert data["band"]["band_min"] == 1.0
     assert data["band"]["band_max"] == 3.5
     assert "band-qualified coverage" in data["labels"]["headline"]
+    # Margin 0.0 makes gain band equal flight band, so both shell groups are empty.
     assert data["groups"]["below_flight_floor"] == {
         "covered": 0,
         "denominator": 0,

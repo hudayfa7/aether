@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Functional tests for the workspace cleanup script (hermetic: no ROS, no GPU)."""
 import hashlib
 import os
 import shutil
@@ -9,12 +10,13 @@ import time
 import pytest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clean_workspace.sh")
-OLD = ("--days", "0")
+OLD = ("--days", "0")  # age is inode change time, which a test cannot back-date
 
 pytestmark = pytest.mark.skipif(shutil.which("zstd") is None, reason="clean_workspace.sh needs zstd")
 
 
 def script_in(ws):
+    """A copy inside the throwaway tree, so a broken script cannot clean the real workspace."""
     copy = ws / "scripts" / "clean_workspace.sh"
     if not copy.exists():
         copy.parent.mkdir()
@@ -221,6 +223,7 @@ def test_an_archive_that_does_not_reproduce_the_bag_is_discarded_and_the_bag_is_
     damaged[-1] ^= 0xFF
     (ws / "damaged.bin").write_bytes(damaged)
     subprocess.run(["zstd", "-q", str(ws / "damaged.bin"), "-o", str(ws / "damaged.zst")], check=True)
+    # a zstd whose compressor "succeeds" with that archive; every other call is the real zstd
     path = shim(ws, "zstd", (
         f'case " $* " in *" -o "*) ;; *) exec "{shutil.which("zstd")}" "$@" ;; esac\n'
         'prev=; for a; do [ "$prev" = -o ] && out=$a; prev=$a; done\n'
@@ -237,6 +240,7 @@ def test_an_archive_that_does_not_reproduce_the_bag_is_discarded_and_the_bag_is_
 def test_a_partial_view_of_logs_local_is_refused(ws, stage, runs):
     target = make_target(stage / "a")
     db = make_bag(runs / "r1")
+    # a container that mounts only the runs folder: no keep file, no shared lock
     inside_container = shim(ws, "mountpoint", "exit 0\n")
 
     res = run(ws, "--apply", *OLD, PATH=inside_container)

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Launch-log parser: per-drone events; unstamped [AETHER] lines take the last seen stamp."""
 from __future__ import annotations
 
 import re
@@ -10,6 +11,7 @@ _PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_]+-\d+)\]")
 _NUM = r"([-\d.]+)"
 _ARROW = r"(?:→|->|-\>|\S)"
 
+# Anchored to [AETHER] so a pilot or shim line quoting planner text never counts.
 _AETHER = r"\[AETHER\] "
 PLAN_RE = re.compile(
     _AETHER + r"Plan\[(Local|Global|Done)\]: pos=\(" + _NUM + r", " + _NUM + r", " + _NUM
@@ -101,7 +103,7 @@ class LaunchLogAnalysis:
     n_lines: int = 0
     t_first_stamp: Optional[float] = None
     t_last_stamp: Optional[float] = None
-    t0: Optional[float] = None
+    t0: Optional[float] = None  # pilot banner
     pilot: Dict = field(default_factory=dict)
     map_frame_spawn: Optional[Tuple[float, float, float]] = None
     node_init: Optional[Dict] = None
@@ -136,7 +138,7 @@ _COUNTED = [
     ("arrived", ARRIVED_RE),
     ("global_reroute_unroutable", GLOBAL_REROUTE_UNROUTABLE_RE),
     ("streak_unroutable_staying_local", STREAK_UNROUTABLE_RE),
-    ("unroutable", None),
+    ("unroutable", None),  # sum of the two (kept for older readers)
     ("proc_died", PROC_DIED_RE),
     ("route_invalidated", ROUTE_INVAL_RE),
     ("backstop", BACKSTOP_RE),
@@ -177,6 +179,7 @@ _COUNTED = [
 
 
 def classify_invalidation_tail(tail: str) -> Tuple[str, str, Optional[Tuple[int, int, int]]]:
+    """(class, cause, cell) from the text after the ENU tuple; unknown tails count as geometry."""
     m = _INVAL_TAIL_RE.match(tail)
     if m is None:
         cm = _INVAL_CELL_RE.match(tail)
@@ -434,6 +437,7 @@ def criterion_a(
     hover_dev = None
     if done_plans:
         hover_dev = max(max(abs(p.target[k] - p.pos[k]) for k in range(3)) for p in done_plans)
+    # retired is a subset of live; give-ups are reported, never a failure.
     if live != retired:
         reasons.append(f"last DONE entry has live={live} retired={retired} (a live unretired cluster remains; DONE requires live == retired)")
     if wakes_after:
@@ -484,6 +488,8 @@ TRIGGER2_RULE = ("p3c (user decision U1): an exact 2-dp re-accept after an in-fl
 
 
 def trigger2_classified(a: LaunchLogAnalysis, tol_m: float = 0.005, liftoff_t: Optional[float] = None) -> Dict[str, List[Dict]]:
+    """Invalidations later re-accepted at the same tuple: hits, watch, governed, pre-liftoff."""
+
     def same(p, q) -> bool:
         return all(abs(p[k] - q[k]) < tol_m for k in range(3))
 
@@ -528,6 +534,7 @@ def trigger2_reaccepts(a: LaunchLogAnalysis, tol_m: float = 0.005, liftoff_t: Op
 
 
 def invalidation_storm(a: LaunchLogAnalysis, t_air0: Optional[float], t_air1: Optional[float], window_s: float = 60.0) -> float:
+    """Max sliding-window rate (per s) of held-target invalidations airborne."""
     ts = sorted(e.t for e in a.invalidations if (t_air0 is None or e.t >= t_air0) and (t_air1 is None or e.t <= t_air1))
     best = 0
     j = 0

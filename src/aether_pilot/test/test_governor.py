@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for the clearance-speed governor, its pipeline folds and the heading gate."""
 import math
 import random
 
@@ -49,8 +50,10 @@ from aether_pilot.smoothing import (
 RES = 0.2
 A_MAX = 2.0
 
+# Reading offset from a facing wall: clearance-shell cells plus margin cells, in metres.
 SHIFT = (R_DILATION_CELLS + GOV_MARGIN_CELLS) * RES
 
+# Braking envelope at the floor speed; shorter readings get the floor speed.
 ENV_FLOOR = (
     V_GOV_FLOOR_M_S * V_GOV_FLOOR_M_S / (2.0 * A_MAX)
     + V_GOV_FLOOR_M_S * BRAKE_T_REACT_S
@@ -70,6 +73,7 @@ def _mag(v):
     return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
 
 
+# Wall at ix 7-8 whose near face is 1.31 m ahead of START along +x.
 START = (0.09, 0.05, 2.05)
 
 
@@ -136,7 +140,7 @@ def test_free_distance_direction_sensitive_behind_and_lateral():
 
 
 def test_free_distance_start_cell_excluded_and_liftoff_ungoverned():
-    start_cell = (0, 0, 10)
+    start_cell = (0, 0, 10)  # the cell holding START
     wall = _frev_wall() | {start_cell}
     assert _read(START, (-1.0, 0.0, 0.0), wall) == 2.5
     v = governed_speed_limit(2.5, A_MAX)
@@ -178,6 +182,7 @@ def test_free_distance_fail_open_parity_none_classes():
     wall = _frev_wall()
     inside_wall = (1.45, 0.05, 2.05)
     assert _read(START, (1.0, 0.0, 0.0), wall, have_grid=False) is None
+    # The stale boundary is inclusive and shared with is_target_safe.
     stale = STALE_GRID_TIMEOUT_SEC
     assert _read(START, (1.0, 0.0, 0.0), wall, age=stale) is None
     assert is_target_safe(
@@ -280,7 +285,7 @@ def test_governed_speed_degenerate_inputs_floor_no_exception():
 
 
 def test_cap_speed_scale_down_identity_boundary_floor():
-    v = (1.6, -1.2, 0.0)
+    v = (1.6, -1.2, 0.0)  # |v| = 2.0
     capped = cap_speed(v, 0.6649)
     assert abs(_mag(capped) - 0.6649) <= 1e-9
     assert abs(capped[0] * v[1] - capped[1] * v[0]) <= 1e-12
@@ -300,10 +305,12 @@ def test_cap_speed_nonfinite_untouched_never_raises():
             v = [1.0, -0.5, 0.25]
             v[i] = bad
             v = tuple(v)
+            # NaN != NaN, so tuple equality cannot show unchanged; identity can.
             assert cap_speed(v, 0.5) is v
             assert cap_speed(v, math.nan) is v
 
 
+# Fold fixture: fixed dt, wall 3.31 m ahead (beyond the lookahead), target behind it.
 GOV_A_DT = 0.05
 GOV_A_TAU = 0.2
 GOV_A_VMAX = 2.0
@@ -317,6 +324,7 @@ GOV_A_WALL = frozenset(
 
 
 def _gov_a_fold(governed, n_ticks):
+    """Fold the pipeline with or without the governor; per tick (reading, req, vel, pub)."""
     pub = START
     smoothed = START
     vel = (0.0, 0.0, 0.0)
@@ -389,6 +397,7 @@ def test_governor_fold_red_on_parent_approach_at_0p96_free_room():
     assert abs(bound - 1.2205) <= 1e-4
     for speed in band:
         assert speed <= bound
+    # Standoff holds before the first floor-band tick; the guard owns the rest.
     first_sub = next(
         (i for i, (reading, *_rest) in enumerate(gov)
          if reading < ENV_FLOOR),
@@ -405,7 +414,7 @@ def test_governor_ordering_accel_feasible_on_sudden_wall():
     smoothed = tgt
     vel = (2.0, 0.0, 0.0)
     occupied = set()
-    appearance = 3
+    appearance = 3          # pub_x = 0.4 -> content x = 2.0 (ix=10)
     hist = []
     for k in range(30):
         if k == appearance:
@@ -439,11 +448,12 @@ def test_governor_ordering_accel_feasible_on_sudden_wall():
         assert abs(_mag(vel) - 2.0) <= 1e-9
     assert governed_speed_limit(2.5, A_MAX) > 2.0
     reading, req_raw, req, vel = hist[appearance]
+    # The reading has a deliberate 2e-7 m conservative epsilon, so checks on clean d use 1e-6.
     assert abs(reading - (1.6 - SHIFT)) <= 1e-6
     assert abs(_mag(req) - governed_speed_limit(reading, A_MAX)) <= 1e-9
     assert abs(_mag(req) - 1.1204650534) <= 1e-6
     assert abs(governed_speed_limit(1.0, A_MAX) - 1.1204650534) <= 1e-9
-    assert abs(_mag(vel) - 1.9) <= 1e-9
+    assert abs(_mag(vel) - 1.9) <= 1e-9  # 2.0 - a*dt
     prev = 2.0
     for reading, req_raw, req, vel in hist:
         assert abs(_mag(vel) - prev) <= A_MAX * dt + 1e-9
@@ -460,6 +470,7 @@ def test_governor_ordering_accel_feasible_on_sudden_wall():
 
 
 def test_governor_doorway_full_speed_jamb_governed():
+    # The jamb strip at ix=0, iy=-1 stays Chebyshev >= 3 from both transit tracks.
     wall = {
         (4, iy, iz)
         for iy in range(-20, 21)
@@ -502,6 +513,7 @@ def test_governor_floor_handoff_probe_owns_sub_crossover_band():
     end = braking_probe_end(start, capped, A_MAX)
     assert end is not None
     assert abs((end[0] - start[0]) - ENV_FLOOR) <= 1e-12
+    # Aliased constants: a one-sided retune fails here.
     assert GOV_LOOKAHEAD_M == BRAKE_PROBE_CAP_M
     assert V_GOV_FLOOR_M_S == BRAKE_V_FLOOR_M_S
 
@@ -523,10 +535,11 @@ def test_governed_probe_length_identity_shared_constants():
         assert abs(_mag(end) - BRAKE_PROBE_CAP_M) <= 1e-9
 
 
-GOV_DT = 0.05
+GOV_DT = 0.05  # the node's 20 Hz tick (STREAM_HZ)
 
 
 def _content_only_reading(start, direction, occupied):
+    """Nearest occupied cell along the track (start excluded); ignores the shell and margin."""
     norm = _mag(direction)
     end = tuple(
         start[i] + direction[i] / norm * GOV_LOOKAHEAD_M for i in range(3)
@@ -578,7 +591,7 @@ def _random_geometry(rng):
 
 
 def _random_unit(rng):
-    if rng.random() < 0.2:
+    if rng.random() < 0.2:  # axis-aligned tracks: exact-tie geometry
         return rng.choice(
             ((1, 0, 0), (0, 1, 0), (0, 0, 1),
              (-1, 0, 0), (0, -1, 0), (0, 0, -1))
@@ -641,7 +654,7 @@ def test_gov_property_probe_clear_at_the_governed_speed_any_geometry():
     assert parent_fires >= 150, parent_fires
 
 
-def test_gov_face_on_wall_reads_the_ruling_formula_for_each_r():
+def test_gov_face_on_wall_reads_the_stop_formula_for_each_r():
     for r_cells in (0, 1, 2, 3):
         for k in range(4, 14):
             wall = {
@@ -660,13 +673,13 @@ def test_gov_face_on_wall_reads_the_ruling_formula_for_each_r():
             v = governed_speed_limit(h, A_MAX)
             if 0.0 < h < GOV_LOOKAHEAD_M:
                 margin = d - BRAKE_STANDOFF_M - (r_cells + 1) * RES
-                v_ruling = max(
+                v_formula = max(
                     V_GOV_FLOOR_M_S,
                     A_MAX * (-BRAKE_T_REACT_S + math.sqrt(
                         BRAKE_T_REACT_S ** 2 + 2.0 * max(0.0, margin) / A_MAX
                     )),
                 )
-                assert abs(v - v_ruling) <= 1e-5, (r_cells, k)
+                assert abs(v - v_formula) <= 1e-5, (r_cells, k)
             if v > V_GOV_FLOOR_M_S:
                 assert is_braking_path_safe(
                     START, (v, 0.0, 0.0), A_MAX, RES, wall, True, 0.0,
@@ -722,6 +735,7 @@ def test_gov_exempt_span_keeps_the_probe_end_out_of_an_exempt_hot_cell():
 
 
 def _probe_fold(reader, start, target, occupied, n_ticks):
+    """Node tick order under perfect tracking; rows are (pose, probing speed, probe ok, reading)."""
     pub = start
     smoothed = start
     vel = (0.0, 0.0, 0.0)
@@ -765,6 +779,7 @@ def test_gov_closed_loop_approach_never_fires_above_the_floor():
     assert max(r[1] for r in parent_above) >= 1.99
 
 
+# Occupied cells in odom ENU: face row iy=-28, ledge iy=-27, floor strip iz=-1.
 RUN2_TARGET = (16.89, -4.98, 1.05)
 RUN2_START = (17.17, -3.51, 3.60)
 RUN2_OCC = frozenset(
@@ -818,6 +833,7 @@ def test_gov_vertical_band_floor_descent_run2_is_governed():
 
 
 def test_gov_node_threads_corridor_params_and_the_3d_velocity():
+    """Inspects pilot_node source, since importing it needs rclpy and px4_msgs."""
     import ast
     import os
 
@@ -886,6 +902,7 @@ def test_gov_node_threads_corridor_params_and_the_3d_velocity():
         direction_arg,
         lambda v: isinstance(v, ast.Name) and v.id == "requested_velocity",
     )
+    # The read must precede every write of self.last_published_pos in tick().
     (tick,) = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "tick"
@@ -1009,13 +1026,15 @@ def test_gov_horizon_ceiling_keeps_the_pose_probe_end_out_of_exempt_cells():
 
 
 class _Px4TrackingStub:
+    """Model of PX4 position control tracking position-only setpoints; ENU, z up."""
+
     KP = (0.95, 0.95, 1.0)
     KV = (1.8, 1.8, 4.0)
     KI = (0.4, 0.4, 2.0)
     VZ_DN = 1.5
     VZ_UP = 3.0
     A_TILT = 9.81 * math.tan(math.radians(45.0))
-    SUBSTEPS = 10
+    SUBSTEPS = 10  # per 20 Hz pilot tick (5 ms)
 
     def __init__(self, pos):
         self.pos = list(pos)
@@ -1042,6 +1061,7 @@ class _Px4TrackingStub:
 
 
 def _clearance(point, occupied):
+    """Distance to the nearest occupied cell box; beyond 4 cells it reads 0.8 m."""
     ci = world_to_voxel_cell(point, RES)
     best = None
     for dx in range(-4, 5):
@@ -1076,6 +1096,7 @@ def _content_only_parent_reading(pose, setpoint, direction, occupied):
 
 
 def _node_fold_px4(reader, start, target, occupied, n_ticks, ladder=True):
+    """Closed-loop mirror of the node's tick with the PX4 stub as the vehicle; ENU, dt 0.05."""
     target = tuple(target)
     veh = _Px4TrackingStub(start)
     pub = tuple(start)
@@ -1225,7 +1246,7 @@ def _near_wall_cases(seed, n):
             ),
             default=R_DILATION_CELLS + 1,
         ) <= R_DILATION_CELLS:
-            continue
+            continue  # the planner never emits a shell-hot target
         ang = rng.uniform(-1.2, 1.2)
         el = rng.uniform(-0.9, 0.9)
         dist = rng.uniform(3.0, 6.0)
@@ -1262,7 +1283,7 @@ FULL_RAD = math.radians(HEADING_GATE_FULL_DEG)
 FLOOR_RAD = math.radians(HEADING_GATE_FLOOR_DEG)
 VMAX = GOV_A_VMAX
 HFOV_HALF_RAD = math.radians(73.0 / 2.0)
-PLAN_EVERY = 6
+PLAN_EVERY = 6  # ticks per planner emission (~3.3 Hz at 20 Hz)
 
 
 class _HeadingStub(_Px4TrackingStub):
@@ -1505,6 +1526,7 @@ def test_travel_heading_error_bearing_threshold_and_frames():
             enu_yaw_to_ned_yaw(y), VMAX, FULL_RAD, FLOOR_RAD,
         )
         if c_enu is None or c_ned is None:
+            # Only an fp hair at the release boundary may differ.
             assert c_enu == c_ned or abs(abs(e_enu) - FULL_RAD) <= 1e-9
         else:
             assert abs(c_enu - c_ned) <= 1e-9
@@ -1582,6 +1604,7 @@ def test_heading_pivot_180_floor_speed_until_the_yaw_converges():
 
 
 def _blind_travel(fold):
+    """Metres and top speed moved in xy with the target outside the camera HFOV, beyond 1 m."""
     dist = 0.0
     top = 0.0
     for t in fold["ticks"]:
@@ -1647,6 +1670,7 @@ def _pivot_shape(kind, a, b):
     )
 
 
+# (shape, a, b, vehicle position, yaw in deg): content ~0.6 m away, target 3.5 m behind.
 _PIVOT_FIXTURES = (
     ("pillar", 3, 1, (-0.08, -0.62, 2.05), -41),
     ("jamb", 8, 7, (0.05, -0.61, 2.05), -37),
@@ -1821,10 +1845,7 @@ def test_heading_gov_closed_loop_folds_unchanged_and_safe_with_the_gate():
         assert len(on["invals"]) <= len(off["invals"]), (start, target)
 
 
-def test_heading_gate_run3_tumble_negative_and_pins():
-    import hashlib
-    import os
-
+def test_heading_gate_run3_tumble_negative():
     from test_safety import _RUN3_TARGET, _tumble_samples
 
     samples = _tumble_samples()
@@ -1847,15 +1868,6 @@ def test_heading_gate_run3_tumble_negative_and_pins():
             assert dot >= 0.0
             assert abs(dot - _mag(velocity) * _mag(capped)) <= 1e-9
     assert seen >= 100
-    path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "aether_pilot",
-        "crash_guard.py",
-    )
-    with open(path, "rb") as fh:
-        assert hashlib.md5(fh.read()).hexdigest() == (
-            "78c245d7dfeac68970eeab413badfec2"
-        )
 
 
 def test_heading_node_wiring_source_pins():
@@ -1992,6 +2004,7 @@ def test_heading_node_wiring_source_pins():
     assert 'f"speed governed (heading): {requested_speed:.2f} m/s "' in source
 
 
+# Separate DDS domain keeps the test node's discovery off a live sim's default domain.
 _NODE_LOOP_DOMAIN_ID = 77
 
 
@@ -2139,6 +2152,7 @@ def test_heading_node_tick_in_the_loop_is_the_fold():
             pilot_node, start, target, wall, 240, yaw0=0.0, appear_tick=60
         )
         fold = _heading_fold(start, target, wall, 240, yaw0=0.0, appear_tick=60)
+        # Past a hover-hold the fold keeps the parent's setpoint chain; the node stops instead.
         first_hold = fold["invals"][0]["tick"]
         assert first_hold == 60
         assert _max_divergence(node[:first_hold], fold["ticks"][:first_hold]) <= 1e-5

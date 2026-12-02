@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Hermetic tests for odom_pairing.hpp (std and gtest only, no ROS or GPU):
+// stamp-nearest odom selection, OdomRing, stale-cloud drop and cloud decimation.
 
 #include <gtest/gtest.h>
 
@@ -16,12 +18,13 @@
 #include "aether_ros_bridge/odom_pairing.hpp"
 
 namespace {
-constexpr int64_t MS = 1'000'000;
+constexpr int64_t MS = 1'000'000;  // ns per millisecond
 
-constexpr int64_t ODOM_PERIOD_NS = 8'035'000;
+constexpr int64_t ODOM_PERIOD_NS = 8'035'000;  // 1 / 124.46 Hz
 constexpr int64_t HALF_PERIOD_NS = 4'020'000;
 constexpr int ODOM_PER_CLOUD_CYCLE = 46;
 
+// x holds the sample index, so a torn stamp/pose copy shows as a mismatch.
 OdomPose pose_of(int64_t k) {
     OdomPose p{};
     p[0] = static_cast<float>(k);
@@ -161,6 +164,7 @@ TEST(OdomRing, FedAtFullRateWhileConsumerIsInsideItsCloudCycle) {
     EXPECT_EQ(s.pose[0], 20.0f);
 }
 
+// The consumer yields every 16 selections so an unfair futex cannot starve the producer.
 TEST(OdomRing, ConcurrentPushAndSelectStayConsistent) {
     constexpr int64_t N = 4'096;
     OdomRing ring(ODOM_RING_CAPACITY);
@@ -199,7 +203,7 @@ TEST(OdomRing, ConcurrentPushAndSelectStayConsistent) {
         const bool stamp_is_a_sample = (s.paired_stamp_ns % ODOM_PERIOD_NS) == 0;
         const int64_t k_of_stamp = s.paired_stamp_ns / ODOM_PERIOD_NS;
         if (!stamp_is_a_sample) ++inconsistent;
-        if (s.pose[0] != static_cast<float>(k_of_stamp)) ++inconsistent;
+        if (s.pose[0] != static_cast<float>(k_of_stamp)) ++inconsistent;  // torn copy
         if (s.count == 0 || s.count > ODOM_RING_CAPACITY) ++inconsistent;
         if (static_cast<size_t>(s.pairing.index) >= s.count) ++inconsistent;
         if (s.oldest_stamp_ns > s.paired_stamp_ns || s.paired_stamp_ns > s.newest_stamp_ns) {
@@ -310,6 +314,7 @@ TEST(CloudDecimation, OrganizedStrideTwoKeepsEvenRowsAndColumnsExactly) {
 }
 
 TEST(CloudDecimation, OddDimsFlatCloudStrideOneAndEmptyEdges) {
+    // 5 wide × 3 high: rows {0,2} × cols {0,2,4} = 6; far corner (2,4) = 14.
     EXPECT_EQ(decimated_point_count(5, 3, 2), 6u);
     EXPECT_EQ(decimated_point_index(5, 5, 3, 2), 14u);
     EXPECT_EQ(decimated_point_index(2, 5, 3, 2), 4u);
@@ -329,6 +334,7 @@ TEST(CloudDecimation, OddDimsFlatCloudStrideOneAndEmptyEdges) {
     EXPECT_EQ(decimated_point_count(640, 0, 2), 0u);
     EXPECT_EQ(decimated_point_count(0, 0, 2), 0u);
 
+    // Stride 0 clamps to 1 (identity), never a division by zero.
     EXPECT_EQ(decimated_point_count(4, 3, 0), 12u);
     EXPECT_EQ(decimated_point_index(7, 4, 3, 0), 7u);
 }

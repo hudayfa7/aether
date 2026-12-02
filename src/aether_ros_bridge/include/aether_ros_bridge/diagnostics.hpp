@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Builds the per-drone aether/diagnostics DiagnosticArray from AetherDiagnostics.
+// Header-only and free of rclcpp so it can be tested without a ROS context.
 
 #pragma once
 
@@ -21,6 +23,7 @@ constexpr float CYCLE_BUDGET_MS = 100.0f;
 
 constexpr const char* STATUS_NAME = "aether_planner";
 
+// Must cover every FFI mode code; an unknown code shows as UNKNOWN(n) and raises WARN.
 inline std::string mode_name(uint8_t mode) {
     switch (mode) {
         case 0: return "LOCAL";
@@ -45,7 +48,9 @@ inline diagnostic_msgs::msg::KeyValue kv(const char* key, const std::string& val
     return out;
 }
 
+// Bridge-side cycle stats; the drop and refusal counters are cumulative since node start.
 struct BridgeTiming {
+    // Newest ring odom stamp minus cloud stamp; negative when the cloud is newer.
     float cloud_age_ms = 0.0f;
     float odom_pair_dt_ms = 0.0f;
     float ring_span_ms = 0.0f;
@@ -122,4 +127,4 @@ inline diagnostic_msgs::msg::DiagnosticArray build_array(
     return arr;
 }
 
-}
+}  // namespace aether_diag

@@ -5,7 +5,8 @@ OAK-D Lite depth camera). Upstream, `x500_depth` pulls the camera from Fuel
 (`https://fuel.gazebosim.org/1.0/RudisLaboratories/models/OakD-Lite`) and
 that camera's depth sensor carries a flat `<topic>depth_camera</topic>`, so
 every drone in a multi-drone world publishes its cloud on the SAME gz topic
-(`/depth_camera/points`) and the per-drone bridges collide. This directory holds the two models with that fixed:
+(`/depth_camera/points`) and the per-drone bridges collide. This directory
+holds the two models with that fixed:
 
 | Model | Source | Change |
 |-------|--------|--------|
@@ -42,9 +43,8 @@ A pristine or absent Fuel cache works.
   vendoring time: `license_id 2`, `license_name "Creative Commons Attribution
   4.0 International"`, version 1, uploaded 2022-09-04.
 * **x500_depth** — from PX4-Autopilot v1.14.3 (`Tools/simulation/gz/models/x500_depth/`),
-  Copyright (c) PX4 Development Team, BSD-3-Clause
-  (<https://github.com/PX4/PX4-Autopilot/blob/v1.14.3/LICENSE>). Modified
-  as described above.
+  Copyright (c) PX4 Development Team, BSD-3-Clause. The licence text is in
+  `x500_depth/LICENSE.BSD-3-Clause`. Modified as described above.
 
-These files are third-party content redistributed under their own licenses;
+These files are third-party content redistributed under their own licences;
 they are not covered by AETHER's Apache-2.0 licence.

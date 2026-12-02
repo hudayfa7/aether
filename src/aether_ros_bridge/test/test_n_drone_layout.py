@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hermetic tests for the N-drone launcher helpers in n_drone_layout."""
 import math
 
 import pytest
@@ -74,6 +75,7 @@ def test_camera_frame_for_drone_one_is_one_indexed():
 
 
 def test_target_sys_id_is_drone_id_plus_one():
+    """PX4 instance -i N runs with MAV_SYS_ID N+1."""
     assert [target_sys_id_for(k) for k in (1, 2, 3, 4)] == [2, 3, 4, 5]
 
 
@@ -173,6 +175,7 @@ def test_ring_poses_spawn_angle_is_a_rigid_rotation_of_the_whole_ring():
                 assert abs(math.hypot(x, y) - 2.5) < 1e-9
     x, y, z = compute_ring_poses(1, 2.5, 0.1, 90.0)[0]
     assert abs(x) < 1e-9 and abs(y + 2.5) < 1e-9 and z == 0.1
+    # cos(3pi/2) is -1.8e-16, which the .6f formatter renders as -0.000000.
     assert format_spawn_pose((x, y, z)) in ("0.000000,-2.500000,0.100000", "-0.000000,-2.500000,0.100000")
 
 

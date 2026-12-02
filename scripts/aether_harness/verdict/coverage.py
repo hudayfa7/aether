@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Coverage criterion: run coverage_eval and decide pass, fail or void."""
 from __future__ import annotations
 
 import json
@@ -19,6 +20,7 @@ EXPECTED_RESOLUTION = 0.2
 
 
 def passes_threshold(covered: int, denominator: int, threshold_pct: float = COVERAGE_THRESHOLD_PCT) -> bool:
+    """Integer comparison, since the tool's 2-dp pct string can round a fail up to 90.00."""
     if denominator <= 0:
         return False
     if float(threshold_pct).is_integer():

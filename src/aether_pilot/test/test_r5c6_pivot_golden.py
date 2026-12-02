@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Generates and pins the reversal-pivot golden replayed by the Rust stall-clock test."""
 import json
 import math
 import os
@@ -133,6 +134,7 @@ def _generate():
         "plan_every": PLAN_EVERY,
         "behind_m": BEHIND_M,
         "heading_gate_floor_deg": _q(FLOOR_DEG),
+        # The Rust replay asserts the planner's copies of these two constants equal.
         "heading_gate_min_xy_m": _q(HEADING_GATE_MIN_XY_M),
         "heading_gate_max_deg": _q(HEADING_GATE_MAX_DEG),
         "cases": cases,
@@ -162,7 +164,7 @@ def test_r5c6_pivot_golden_cases_are_genuine_reversals():
         dpsi0 = travel_heading_error((x0, y0, z0), target, yaw0)
         assert abs(abs(dpsi0) - math.pi) < 1e-3, dpsi0
         d = [math.dist(t[:3], target) for t in ticks]
-        assert max(d) > d[0] + 1.0, "no overshoot: not the refuter's reversal"
+        assert max(d) > d[0] + 1.0, "no overshoot: not the reversal case"
         errs = [travel_heading_error(t[:3], target, t[3]) for t in ticks]
         pivot = [e for e in errs if e is not None and abs(e) >= FLOOR_RAD]
         assert len(pivot) * dt >= 1.5

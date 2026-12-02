@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""PX4 console log (pxh or daemon stdout): ANSI-stripped response tokens."""
 from __future__ import annotations
 
 import re
@@ -47,6 +48,7 @@ class PxhAnalysis:
     bridge_world: Optional[str] = None
     bridge_model: Optional[str] = None
     lines_with: Dict[str, List[int]] = field(default_factory=dict)
+    # Token counts after the flight-end mark, up to the first 'Landing detected'.
     post_mark_counts: Optional[Dict[str, int]] = None
 
     def count(self, key: str) -> int:
@@ -92,6 +94,7 @@ def analyze_pxh_text(text: str) -> PxhAnalysis:
 
 
 def analyze_pxh_log(path: str, end_offset: Optional[int] = None) -> PxhAnalysis:
+    """`end_offset` (bytes) cuts the log at flight end, before PX4's teardown events."""
     with open(path, "rb") as fh:
         raw = fh.read()
     post = None

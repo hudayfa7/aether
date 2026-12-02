@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Band-sliced coverage metric and its deterministic text and JSON reports."""
 import json
 import math
 from collections import Counter
@@ -17,6 +18,7 @@ from .snapshot import (
 )
 
 
+# Puts a point exactly on a bin boundary into the upper cell, so binning is deterministic.
 BIN_TIE_BREAK_M = 1e-5
 
 
@@ -27,6 +29,7 @@ def _pct(covered: int, denominator: int) -> str:
 
 
 def _slice_k_range(band_min: float, band_max: float, resolution: float) -> Tuple[int, int]:
+    """Rounds to 9 dp first so float dust (4.4/0.2 = 21.999...) cannot drop a boundary slice."""
     k_lo = math.floor(round(band_min / resolution, 9))
     k_hi = math.floor(round(band_max / resolution, 9))
     return k_lo, k_hi
@@ -42,6 +45,7 @@ def evaluate_coverage(
     frame_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     world_params: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
+    """frame_offset is (dx, dy, dz) with world = odom + offset."""
     resolution = truth.resolution
     for snap in snapshots:
         if snap.resolution != resolution:

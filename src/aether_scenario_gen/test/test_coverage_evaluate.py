@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Coverage metric tests; the hand world has 484 free cells per slice, 10 in-band slices."""
 import math
 import random
 
@@ -84,7 +85,7 @@ def test_out_of_band_observed_never_counts():
     truth = _truth(model)
     base_cells = _rows(truth, {1, 2, 3, 4})
     extra_cells = dict(base_cells)
-    extra_cells[(0.1, 0.1, 0.1)] = STATE_FREE
+    extra_cells[(0.1, 0.1, 0.1)] = STATE_FREE  # in-interior, below band_min
     extra_cells[(0.5, 0.5, 2.5)] = STATE_FREE
     extra_cells[(0.5, 0.5, -0.3)] = STATE_FREE
     r_base = evaluate_coverage(
@@ -115,7 +116,7 @@ def test_observed_outside_truth_excluded_and_diagnosed():
     snap = Snapshot(
         RES,
         {
-            (0.1, 0.1, 0.5): STATE_FREE,
+            (0.1, 0.1, 0.5): STATE_FREE,  # inside the box solid (in-band z)
             (0.5, 0.5, 2.5): STATE_FREE,
         },
     )
@@ -171,6 +172,7 @@ def test_unreachable_free_in_neither_denominator_nor_numerator():
     )
     model = _hand_world(partitions=ring)
     truth = _truth(model)
+    # 448 reachable cells per in-band slice (484 - 20 ring - 16 pocket).
     base_cells = _rows(truth, {4})
     pocket_cells = dict(base_cells)
     for i in (3, 4, 5, 6):

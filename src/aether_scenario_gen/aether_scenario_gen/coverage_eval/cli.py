@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""CLI for the band-sliced coverage evaluator: `evaluate` and `bag2snapshot`."""
 import argparse
 import math
 import os
@@ -23,6 +24,9 @@ from .ground_truth import DEFAULT_RESOLUTION, build_ground_truth
 from .snapshot import LatticeUnion, decode_cloud, parse_snapshot, serialize_snapshot
 
 DEFAULT_TOPIC = "/drone_1/aether/viz/voxel_grid"
+
+
+# _density_arg and _float_pair copy the generator CLI's parsers; keep them in sync.
 
 
 def _density_arg(text: str) -> float:
@@ -191,8 +195,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         metavar="PATH",
         help="Observed-coverage snapshot file (from bag2snapshot). Repeatable; "
-        "multiple snapshots union together (e.g. one per drone for the N=4 "
-        "A/B). At least one is required.",
+        "multiple snapshots union together (e.g. one per drone). At least "
+        "one is required.",
     )
     ev.add_argument(
         "--resolution",
@@ -206,7 +210,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_GAIN_MARGIN,
         help="Gain-band carve margin, metres; band = [flight_min - margin, "
         f"flight_max + margin]. Default {DEFAULT_GAIN_MARGIN} (mirrors the "
-        "launch gain_band_margin_z literal, DEC-5).",
+        "launch's gain_band_margin_z).",
     )
     ev.add_argument(
         "--flight-band",
@@ -350,6 +354,7 @@ def _cmd_evaluate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
 def _cmd_bag2snapshot(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> int:
+    # ROS imports stay lazy so `evaluate` and the tests import without ROS.
     try:
         from rclpy.serialization import deserialize_message
         from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
@@ -411,6 +416,7 @@ def _cmd_bag2snapshot(
         parser.error(str(exc))
         return 2
 
+    # The harness parses this exact line.
     print(f"wrote {args.output} ({union.bins} cells from {messages} messages)")
     return 0
 

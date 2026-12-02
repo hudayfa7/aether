@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests the launch hook that runs the indoor EKF helper before each drone's ROS side."""
 import os
 
 import pytest
@@ -175,7 +176,7 @@ def test_owned_mode_ros_side_is_deferred_until_the_helper_exits_zero(n_drones_mo
     expected_all = _drone_side_fingerprints(unowned, ctx_u)
     assert expected_all, "un-owned mode starts the ROS side eagerly"
     per_drone_n = len(expected_all) // 2
-    assert per_drone_n * 2 == len(expected_all) and per_drone_n >= 4
+    assert per_drone_n * 2 == len(expected_all) and per_drone_n >= 4  # cam TF + shim + pilot + AETHER node per drone
     expected = {1: expected_all[:per_drone_n], 2: expected_all[per_drone_n:]}
     assert expected[1] != expected[2]
 
@@ -195,6 +196,7 @@ def test_owned_mode_ros_side_is_deferred_until_the_helper_exits_zero(n_drones_mo
         assert len(res) == 1 + len(got), "nothing but the banner and the per-drone set"
         returned[k] = got
     assert returned[1] + returned[2] == expected_all
+    # The pilot for drone K (the process that arms) is among the deferred entities.
     for k in (1, 2):
         assert any(fp[0] == "Node" and fp[1] == "aether_pilot" and str(k) == fp[5][fp[5].index("--drone-id") + 1] for fp in returned[k])
 
@@ -208,7 +210,7 @@ def test_unowned_mode_has_no_hook_and_no_helper_and_an_eager_ros_side(n_drones_m
     eager = _drone_side_fingerprints(actions, context)
     assert len([fp for fp in eager if fp[0] == "Node" and fp[1] == "aether_pilot"]) == 2
     assert len([fp for fp in eager if fp[0] == "Node" and fp[1] == "aether_ros_bridge"]) == 2
-    assert len([fp for fp in eager if fp[0] == "ExecuteProcess"]) == 2
+    assert len([fp for fp in eager if fp[0] == "ExecuteProcess"]) == 2  # the two odom shims
     from launch.actions import DeclareLaunchArgument
     desc = next(e.description for e in n_drones_mod.generate_launch_description().entities if isinstance(e, DeclareLaunchArgument) and e.name == "px4_owned")
     assert "px4_indoor_ekf.py --instance K" in desc and "Ready for takeoff!" in desc

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Process registry: each child in its own process group, PIDs on disk, ordered graceful stop."""
 from __future__ import annotations
 
 import os
@@ -17,10 +18,12 @@ def ros_setup_files(ws: str) -> List[str]:
 
 
 ROS_SETUP = ros_setup_files(os.environ.get("AETHER_WS", os.path.expanduser("~/aether_ws")))
+# Build without the workspace's own install, or colcon overlays the workspace on itself.
 ROS_SETUP_BUILD = ROS_SETUP[:2]
 
 
 def ros_wrap(cmd: Sequence[str], setup: Sequence[str] = ROS_SETUP) -> List[str]:
+    """Run `cmd` under the ROS source order; exec so the PID is the command itself."""
     src = " && ".join(f"source {s}" for s in setup)
     return ["bash", "-c", f"{src} && exec \"$@\"", "ros-wrap", *cmd]
 
@@ -45,7 +48,7 @@ def proc_pgid(pid: int) -> Optional[int]:
         with open(f"/proc/{pid}/stat", "r") as fh:
             stat = fh.read()
         fields = stat.rsplit(")", 1)[1].split()
-        return int(fields[2])
+        return int(fields[2])  # after ')' : state ppid pgrp ...
     except (OSError, ValueError, IndexError):
         return None
 
@@ -105,6 +108,7 @@ class ProcessRegistry:
             list(cmd), cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL if stdin_devnull else None, start_new_session=True,
         )
+        # start_new_session => setsid() in the child => pgid == sid == pid.
         pgid = popen.pid
         p = Proc(name=name, cmd=list(cmd), popen=popen, log_path=log_path, started_t=time.time(), pgid=pgid, log_fh=fh if log_path else None)
         self.procs[name] = p
@@ -144,6 +148,7 @@ class ProcessRegistry:
                     self.log(f"[procs] {name} still alive; SIGKILL group {p.pgid}")
                     self._signal(p, signal.SIGKILL, True)
                     self._wait(p, 3.0)
+        # Reap stragglers via the recorded pgid; a reaped leader's pgid cannot be looked up.
         left = self._group_alive(p)
         if left:
             self.log(f"[procs] {name}: {len(left)} straggler(s) in pgid {p.pgid}: {left}; SIGTERM")
@@ -228,9 +233,6 @@ class ProcessRegistry:
                 os.killpg(g, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-
-    def alive_names(self) -> List[str]:
-        return [n for n, p in self.procs.items() if p.alive()]
 
     def pids(self) -> Dict[str, int]:
         return {n: p.pid for n, p in self.procs.items()}

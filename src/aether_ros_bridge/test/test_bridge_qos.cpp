@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Tests for the bridge's subscription QoS factories.
+// No rclcpp::init or node, so the test never joins a running sim's DDS discovery.
 
 #include <gtest/gtest.h>
 
@@ -40,6 +42,7 @@ TEST(BridgeQos, CloudTakesNewestFrameOnly) {
     expect_parity_except_depth(c, s);
 }
 
+// Odom is drained oldest-first, so its queue must span at most the 0.5 s stale bound.
 TEST(BridgeQos, OdomDepthIsModestJitterAbsorberDifferingFromCloudOnlyInDepth) {
     const rmw_qos_profile_t o = aether_qos::odom_qos().get_rmw_qos_profile();
     const rmw_qos_profile_t c = aether_qos::cloud_qos().get_rmw_qos_profile();
@@ -52,7 +55,7 @@ TEST(BridgeQos, OdomDepthIsModestJitterAbsorberDifferingFromCloudOnlyInDepth) {
 
     EXPECT_GT(aether_qos::ODOM_QOS_DEPTH, aether_qos::CLOUD_QOS_DEPTH);
     constexpr int64_t ODOM_PERIOD_NS = 8'035'000;
-    constexpr int64_t PAIRING_FAIL_OPEN_NS = 500'000'000;
+    constexpr int64_t PAIRING_FAIL_OPEN_NS = 500'000'000;  // ODOM_STALE_FALLBACK_NS
     EXPECT_LE(static_cast<int64_t>(aether_qos::ODOM_QOS_DEPTH) * ODOM_PERIOD_NS,
               PAIRING_FAIL_OPEN_NS);
 

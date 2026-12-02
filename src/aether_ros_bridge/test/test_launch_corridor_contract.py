@@ -28,6 +28,7 @@ def test_corridor_defaults_equal_pilot_safety_constants(n_drones_mod):
 def test_one_corridor_override_feeds_every_pilot_argv_and_every_node_dict(
     n_drones_mod, world_sdf
 ):
+    """Values must arrive as native int/float; a string breaks declare_parameter at node start."""
     actions, context = _resolve_n_drones(
         n_drones_mod,
         world_sdf,

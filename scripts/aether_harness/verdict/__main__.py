@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Offline verdict CLI; exits 0 on PASS, 1 on FAIL, 2 on VOID or error."""
 from __future__ import annotations
 
 import argparse

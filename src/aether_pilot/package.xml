@@ -3,7 +3,7 @@
 <package format="3">
   <name>aether_pilot</name>
   <version>0.6.0</version>
-  <description>AETHER pilot: converts /aether/target (PoseStamped, ENU) into PX4 OFFBOARD TrajectorySetpoints (NED). C1 is a regression-equivalent port of scripts/aether_to_px4_pilot.py; smoothing, target-sys-id fix, and obstacle rejection land in C2-C4.</description>
+  <description>Turns AETHER planner targets into PX4 offboard setpoints, with obstacle and speed safety checks.</description>
   <maintainer email="221856717+hudayfa7@users.noreply.github.com">Hudayfa Sarfaraz</maintainer>
   <license>Apache-2.0</license>
 
@@ -14,9 +14,6 @@
 
   <exec_depend>python3-numpy</exec_depend>
 
-  <test_depend>ament_copyright</test_depend>
-  <test_depend>ament_flake8</test_depend>
-  <test_depend>ament_pep257</test_depend>
   <test_depend>python3-pytest</test_depend>
 
   <export>

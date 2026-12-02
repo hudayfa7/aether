@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for the flight and gain band sources and their validation."""
 import os
 import sys
 

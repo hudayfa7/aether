@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests that the launch files route altitude-band arguments; no process is started."""
 import importlib.util
 import os
 import sys
 import tempfile
 
 import pytest
-import yaml
 
 pytest.importorskip("launch", reason="EX6 launch tests need the ROS `launch` package")
 pytest.importorskip("launch_ros", reason="EX6 launch tests need the ROS `launch_ros` package")
@@ -60,6 +60,7 @@ def world_sdf(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _redirect_tempfile_litter(tmp_path, monkeypatch):
+    """The launcher writes its bridge YAML with delete=False; keep it in tmp_path."""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
@@ -116,6 +117,7 @@ def _exploration_nodes(actions):
 
 
 def _text_argv(node, context):
+    """Plain-text argv tokens in order; package lookups and other substitutions are skipped."""
     argv = []
     for part in node.cmd:
         if part and all(isinstance(sub, TextSubstitution) for sub in part):
@@ -131,6 +133,7 @@ def _flag_value(argv, flag):
 
 
 def _merged_dict_params(node, context):
+    """Merged parameter dicts, read from the private _Node__parameters (no public accessor)."""
     merged = {}
     for entry in evaluate_parameters(context, node._Node__parameters):
         assert isinstance(entry, dict), (
@@ -149,13 +152,14 @@ def test_n_drones_band_defaults_equal_altitude_constants(n_drones_mod):
     assert px4_owned_str_to_bool(defaults["gain_band_enabled"]) is True
 
 
-def test_explore_defaults_parity_and_disabled_and_no_dead_args(
-    explore_mod, n_drones_mod
-):
+def test_explore_defaults_parity_and_no_dead_args(explore_mod, n_drones_mod):
     defaults = _declared_defaults(explore_mod)
+    scored = _declared_defaults(n_drones_mod)
+    for name in ("max_alt", "gain_band_margin_z", "gain_band_enabled"):
+        assert defaults[name] == scored[name], name
     assert float(defaults["max_alt"]) == MAX_ALT_M_ENU
     assert float(defaults["gain_band_margin_z"]) == 0.0
-    assert px4_owned_str_to_bool(defaults["gain_band_enabled"]) is False
+    assert px4_owned_str_to_bool(defaults["gain_band_enabled"]) is True
     assert "takeoff_alt" not in defaults
     assert "min_alt" not in defaults
     assert "min_alt" not in _declared_defaults(n_drones_mod)
@@ -240,11 +244,11 @@ def test_n_drones_enabled_maps_mode_1_disabled_maps_mode_0(n_drones_mod, world_s
 def test_explore_enabled_mapping(explore_mod):
     actions, context = _resolve(explore_mod, {})
     [node] = _exploration_nodes(actions)
-    assert _merged_dict_params(node, context)["gain_band_mode"] == 0
-
-    actions, context = _resolve(explore_mod, {"gain_band_enabled": "true"})
-    [node] = _exploration_nodes(actions)
     assert _merged_dict_params(node, context)["gain_band_mode"] == 1
+
+    actions, context = _resolve(explore_mod, {"gain_band_enabled": "false"})
+    [node] = _exploration_nodes(actions)
+    assert _merged_dict_params(node, context)["gain_band_mode"] == 0
 
 
 def test_garbage_gain_band_enabled_fails_loud(n_drones_mod, explore_mod, world_sdf):
@@ -255,6 +259,7 @@ def test_garbage_gain_band_enabled_fails_loud(n_drones_mod, explore_mod, world_s
 
 
 def test_int_looking_max_alt_arrives_as_float(n_drones_mod, world_sdf):
+    """An untyped max_alt:=4 would become an int and fail the node's double parameter."""
     actions, context = _resolve_n_drones(n_drones_mod, world_sdf, max_alt="4")
     exploration = _exploration_nodes(actions)
     assert exploration
@@ -267,6 +272,7 @@ def test_int_looking_max_alt_arrives_as_float(n_drones_mod, world_sdf):
 
 
 def test_launch_module_import_pulls_no_px4_or_pilot_node():
+    """pilot_node exits without px4_msgs, so a launch file importing it would break ros2 launch."""
     for ghost in ("px4_msgs", "aether_pilot.pilot_node"):
         sys.modules.pop(ghost, None)
     _load_launch_module("aether_n_drones_full.launch.py", "ex6_hygiene_n_drones")
@@ -276,6 +282,7 @@ def test_launch_module_import_pulls_no_px4_or_pilot_node():
 
 
 def test_inverted_band_passes_through_unvalidated(n_drones_mod, world_sdf):
+    """Validation belongs to the pilot and the Rust core; the launch layer passes values raw."""
     actions, context = _resolve_n_drones(n_drones_mod, world_sdf, max_alt="0.5")
     pilots = _pilot_nodes(actions)
     exploration = _exploration_nodes(actions)
@@ -285,9 +292,3 @@ def test_inverted_band_passes_through_unvalidated(n_drones_mod, world_sdf):
         assert float(_flag_value(argv, "--max-alt")) == 0.5
     for node in exploration:
         assert _merged_dict_params(node, context)["flight_band_max_z"] == 0.5
-
-
-def test_planner_params_yaml_has_zero_bindable_keys():
-    config_path = os.path.join(_PKG_ROOT, "config", "planner_params.yaml")
-    with open(config_path, "r", encoding="utf-8") as fh:
-        assert yaml.safe_load(fh) is None

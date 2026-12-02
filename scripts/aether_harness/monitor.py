@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Live end-of-flight tracker: crash, DONE held, grounded, settled or time cap."""
 from __future__ import annotations
 
 import math
@@ -83,6 +84,7 @@ class EndConditionTracker:
             self.crash = "vehicle_status.failsafe == true"
 
     def observe_odom(self, now: float, x: float, y: float, z: float) -> None:
+        """Feeds only the settle window; EKF z is offset, so altitude rules use truth z."""
         self.window.append((now, x, y, z))
         while self.window and now - self.window[0][0] > self.settle_s + 1.0:
             self.window.popleft()

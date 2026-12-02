@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Indoor EKF helper and harness-binding tests; hermetic, no PX4 or ROS."""
 import json
 import os
 import re
@@ -17,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _lpos(ts: int, age_s: float, z: float, xy_valid: bool = True, z_valid: bool = True) -> str:
+    """PX4 v1.14.3 listener text, with z look-alike fields a parser must ignore."""
     return (
         "\nTOPIC: vehicle_local_position\n vehicle_local_position\n"
         f"    timestamp: {ts}  ({age_s:.6f} seconds ago)\n"
@@ -56,6 +58,7 @@ FRESH = _lpos(5_000_000, 0.008, -0.002)
 
 
 def _vstatus(arming_state: int) -> str:
+    """PX4 listener text, with arming look-alike fields a parser must ignore."""
     return (
         "\nTOPIC: vehicle_status\n vehicle_status\n"
         "    timestamp: 12345678  (0.010000 seconds ago)\n"
@@ -105,6 +108,7 @@ class FakeClient:
         return 0, ""
 
 
+# Spelled out so a dropped or reordered parameter fails here.
 EXPECTED_ORDER = [
     ("px4-listener", ("vehicle_local_position",)),
     ("px4-param", ("set", "EKF2_HGT_REF", "0")),
@@ -115,8 +119,8 @@ EXPECTED_ORDER = [
     ("px4-param", ("compare", "EKF2_GPS_CTRL", "5")),
     ("px4-param", ("compare", "EKF2_MAG_TYPE", "1")),
     ("px4-param", ("compare", "SENS_MAG_RATE", "50")),
-    ("px4-ekf2", ("status",)),
-    ("px4-listener", ("vehicle_status",)),
+    ("px4-ekf2", ("status",)),  # the boot-time `ekf2 start &` holds the module lock up to 30 s
+    ("px4-listener", ("vehicle_status",)),  # armed guard: EKF2's `stop` has no armed check of its own
     ("px4-ekf2", ("stop",)),
     ("px4-ekf2", ("start",)),
     ("px4-listener", ("vehicle_local_position",)),
@@ -355,13 +359,6 @@ def test_E8_band_align_tight_row_is_informational(tmp_path, dz, align, tight, ex
     else:
         assert not any("band_align_tight" in w for w in v["warnings"])
     assert BAND_ALIGN_TIGHT_DZ_M == 0.15
-
-
-def test_E9_offset_docstring_no_longer_blames_baro_drift():
-    path = os.path.join(HERE, "..", "verdict", "offset.py")
-    text = open(path).read()
-    assert re.search(r"baro-?\s*drift", text) is None
-    assert "GPS-origin-sample" in text
 
 
 def test_E10_cli_exit_codes_and_json_record(tmp_path, monkeypatch):

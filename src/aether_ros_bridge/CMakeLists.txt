@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
 project(aether_ros_bridge)
 
@@ -14,10 +15,7 @@ find_package(diagnostic_msgs REQUIRED)  # C12: aether/diagnostics
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
 
-# CUDA runtime — libaether_core.a bundles the raycast kernel .o plus the
-# Rust wrappers in cuda_bridge.rs, both of which call into libcudart. When
-# consumed as a staticlib, build.rs's rustc-link-lib directives don't flow
-# through to this CMake link step, so we resolve cudart ourselves.
+# The static library does not carry its CUDA runtime link, so resolve cudart here.
 find_package(CUDAToolkit QUIET)
 if(NOT CUDAToolkit_FOUND)
     if(EXISTS "/usr/local/cuda/lib64/libcudart.so")
@@ -30,12 +28,11 @@ else()
     set(CUDA_RUNTIME_LIB CUDA::cudart)
 endif()
 
-# ============================================================
-# Step 1: Build the Rust crate via Cargo (produces libaether_core.a)
-# ============================================================
+# Build the Rust crate with Cargo (libaether_core.a).
 set(AETHER_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../aether_core")
 set(RUST_LIB_DIR "${AETHER_CORE_DIR}/target/release")
 set(RUST_LIB "${RUST_LIB_DIR}/libaether_core.a")
+file(GLOB AETHER_CORE_RS CONFIGURE_DEPENDS ${AETHER_CORE_DIR}/src/*.rs)
 
 add_custom_command(
     OUTPUT ${RUST_LIB}
@@ -43,17 +40,7 @@ add_custom_command(
     WORKING_DIRECTORY ${AETHER_CORE_DIR}
     COMMENT "Building aether_core Rust library (release)"
     DEPENDS
-        ${AETHER_CORE_DIR}/src/lib.rs
-        ${AETHER_CORE_DIR}/src/planner.rs
-        ${AETHER_CORE_DIR}/src/voxel_grid.rs
-        ${AETHER_CORE_DIR}/src/sampler.rs
-        ${AETHER_CORE_DIR}/src/cuda_bridge.rs
-        ${AETHER_CORE_DIR}/src/graph.rs
-        ${AETHER_CORE_DIR}/src/swarm.rs
-        ${AETHER_CORE_DIR}/src/world_memory.rs
-        ${AETHER_CORE_DIR}/src/frontier.rs
-        ${AETHER_CORE_DIR}/src/viewpoint.rs
-        ${AETHER_CORE_DIR}/src/residue.rs
+        ${AETHER_CORE_RS}
         ${AETHER_CORE_DIR}/cuda/raycast_kernel.cu
         ${AETHER_CORE_DIR}/cuda/cuda_wrapper.h
         ${AETHER_CORE_DIR}/Cargo.toml
@@ -62,9 +49,7 @@ add_custom_command(
 
 add_custom_target(aether_core_build DEPENDS ${RUST_LIB})
 
-# ============================================================
-# Step 2: Build the C++ ROS 2 node, linking the Rust static lib
-# ============================================================
+# The C++ node, linked against the Rust static library.
 add_executable(exploration_node
     src/exploration_node.cpp
 )
@@ -95,9 +80,6 @@ ament_target_dependencies(exploration_node
     tf2_sensor_msgs
 )
 
-# ============================================================
-# Install
-# ============================================================
 install(TARGETS exploration_node
     DESTINATION lib/${PROJECT_NAME}
 )
@@ -112,41 +94,23 @@ install(DIRECTORY config/
     OPTIONAL
 )
 
-# ============================================================
-# Tests (R5C1) — hermetic gtest for the pure odom-pairing header.
-# Compiles ONLY test/test_odom_pairing.cpp against include/; links no
-# Rust lib, no cudart, needs no ROS context or GPU (brief S7). This
-# block adds the gtest target ONLY — the pre-existing ament_lint
-# test_depends in package.xml stay deliberately UNWIRED (W-2: no new
-# lint gates).
-# ============================================================
+# Hermetic gtests: no Rust library, CUDA, ROS context or GPU.
 if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
     ament_add_gtest(test_odom_pairing test/test_odom_pairing.cpp)
     target_include_directories(test_odom_pairing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    # C12: hermetic gtest for the pure diagnostics builder. Links the
-    # diagnostic_msgs typesupport only — no Rust lib, no cudart, no ROS
-    # context (the cbindgen header is included for the struct layout;
-    # no FFI function is called).
     ament_add_gtest(test_diagnostics test/test_diagnostics.cpp)
     target_include_directories(test_diagnostics PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     ament_target_dependencies(test_diagnostics diagnostic_msgs)
-    # P2: hermetic gtest for the subscription QoS factories. Links rclcpp
-    # for the rclcpp::QoS type only — no rclcpp::init, no node, no RMW
-    # participant (never joins a co-running sim's discovery).
     ament_add_gtest(test_bridge_qos test/test_bridge_qos.cpp)
     target_include_directories(test_bridge_qos PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     ament_target_dependencies(test_bridge_qos rclcpp)
-    # S3-3: hermetic gtest for the refusal-class decode. Links the
-    # geometry_msgs typesupport only — no Rust lib, no cudart, no ROS
-    # context (the cbindgen header supplies the two class constants; no
-    # FFI function is called).
     ament_add_gtest(test_refusal_class test/test_refusal_class.cpp)
     target_include_directories(test_refusal_class PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The proximity cap slows the vehicle, not only the setpoint."""
 import functools
 import hashlib
 import json
@@ -14,6 +15,7 @@ from test_r5c6_refusal import _Harness, _wall, pilot_node  # noqa: F401 (fixture
 _FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "p1c_s43b_pillar.json")
 START, TARGET = (-3.9, 0.1, 2.05), (9.1, 0.1, 2.05)
 PASS_S = 10.0
+# A_SHED: deceleration (m/s^2) allowed once the cap is in force; TOL: speed tolerance (m/s).
 A_SHED, TOL = 1.0, 0.15
 
 

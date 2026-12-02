@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Pilot-generated golden the Rust corridor rule must match; run this file to regenerate."""
 import json
 import math
 import os
@@ -26,12 +27,14 @@ GOLDEN_PATH = os.path.normpath(
 
 SEED = 20260929
 RANDOM_CASES = 200
+# Cases must fit this window: the Rust core reads cells outside it as free.
 WINDOW_ORIGIN_M = (-20.0, -20.0, -5.0)
 WINDOW_SIZE_M = (40.0, 40.0, 10.0)
 POLICIES = ((2, 2.0), (0, 0.0), (1, 2.0), (3, 2.0), (2, 0.0), (2, 3.0))
 
 
 def _q(x):
+    """Quantise to 1/1024 m -- exactly representable in f32 AND f64."""
     return round(x * 1024.0) / 1024.0
 
 
@@ -87,6 +90,7 @@ def _hand_picked():
     cases.append(
         _case("exact_lattice_endpoints_shell", res, (1.0, 1.0, 1.0), (3.0, 2.0, 1.0), [(11, 7, 5)])
     )
+    # Endpoints on cell planes catch a port that divides by an f32 res or offsets by the origin.
     corner = (1.0, 1.0, 1.0)
     cases.append(_case("lattice_start_occupied_own_cell", res, corner, (3.0, 1.5, 1.0), [(5, 5, 5)]))
     cases.append(_case("lattice_start_occupied_tie_cell", res, corner, (3.0, 1.5, 1.0), [(4, 4, 4)]))

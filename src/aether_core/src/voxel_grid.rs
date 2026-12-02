@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Dense 3D voxel grid for the local map.
+// Flat u8 array indexed z * dim_y * dim_x + y * dim_x + x.
 
 use crate::world_memory::{MemoryReader, WorldMemory};
 
@@ -6,14 +8,19 @@ pub const UNKNOWN: u8 = 0;
 pub const FREE: u8 = 1;
 pub const OCCUPIED: u8 = 2;
 
+// pub(crate), not pub: cbindgen exports every pub const into the FFI header.
 pub(crate) const EVIDENCE_HIT: u8 = 2;
 pub(crate) const EVIDENCE_MISS: u8 = 1;
+/// Evidence at or above which an OCCUPIED cell stops rays.
 pub(crate) const EVIDENCE_SOLID: u8 = 3;
 pub(crate) const EVIDENCE_MAX: u8 = 8;
 pub(crate) const STOP_EXEMPT_CELLS: usize = 2;
 
+/// Box (min, max) covering every voxel one sensor update changed; world voxels, inclusive.
 pub type DirtyBox = ([i32; 3], [i32; 3]);
 
+/// Corridor walk policy: shell radius R and start exemption K in cells, target anchor, reach.
+/// K stays f64 end to end so it equals the pilot's Python float bit for bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CorridorPolicy {
     pub(crate) clearance_cells: u32,
@@ -22,6 +29,8 @@ pub(crate) struct CorridorPolicy {
     pub(crate) reach: CorridorReach,
 }
 
+/// How a corridor walk reads out-of-window cells: transparent (Window) or world memory
+/// (Remembered). In-window cells always read the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CorridorReach {
     Window,
@@ -60,6 +69,8 @@ pub(crate) const CORRIDOR_CLEARANCE_MAX_CELLS: u32 = 8;
 
 const CORRIDOR_TIE_EPS: f64 = 1e-6;
 
+/// The f64 with the f32's shortest decimal (0.2f32 -> 0.2), as the pilot's Python floats use.
+/// Widening the f32 bits would shift coordinates by more than the tie epsilon.
 fn pilot_f64(v: f32) -> f64 {
     v.to_string().parse::<f64>().unwrap_or(v as f64)
 }
@@ -72,6 +83,7 @@ fn corridor_cell_at(p: [f32; 3], res: f64) -> [i64; 3] {
     ]
 }
 
+/// Lexicographic-min cell among candidates within `window` of the first t; feed t in order.
 struct FirstTied {
     best: Option<([i64; 3], f64)>,
     window: f64,
@@ -311,9 +323,12 @@ pub struct VoxelGrid {
     origin_y: f32,
     origin_z: f32,
     memory: Option<WorldMemory>,
+    /// Occupancy evidence per cell, same index as `data`; nonzero only for OCCUPIED cells.
     evidence: Vec<u8>,
     miss_epoch: Vec<u8>,
     epoch: u8,
+    /// Deferred endpoint hits: flat index in the low 31 bits;
+    /// bit 31 set = stopped ray, credit only if the cell is already OCCUPIED.
     pending_hits: Vec<u32>,
 }
 
@@ -353,7 +368,7 @@ impl VoxelGrid {
         self.data[self.index(ix, iy, iz)]
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn set_voxel(&mut self, ix: usize, iy: usize, iz: usize, value: u8) {
         if !self.in_bounds(ix, iy, iz) {
             return;
@@ -365,7 +380,7 @@ impl VoxelGrid {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn evidence(&self, ix: usize, iy: usize, iz: usize) -> u8 {
         if !self.in_bounds(ix, iy, iz) {
             return 0;
@@ -406,7 +421,7 @@ impl VoxelGrid {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn grid_to_world(&self, ix: usize, iy: usize, iz: usize) -> (f32, f32, f32) {
         let wx = self.origin_x + (ix as f32 + 0.5) * self.resolution;
         let wy = self.origin_y + (iy as f32 + 0.5) * self.resolution;
@@ -436,6 +451,7 @@ impl VoxelGrid {
         &self.data
     }
 
+    /// Call after `set_origin`; re-enabling replaces the store with an empty one.
     pub fn enable_world_memory(&mut self) {
         self.memory = Some(WorldMemory::new());
     }
@@ -448,8 +464,10 @@ impl VoxelGrid {
         ]
     }
 
+    /// Reads the window at world voxel `gv`; None outside it, never UNKNOWN.
     pub fn get_voxel_world(&self, gv: [i32; 3]) -> Option<u8> {
         let origin_voxel = self.origin_voxel();
+        // i64 arithmetic: gv - origin_voxel cannot overflow for any i32 pair.
         let ix = i64::from(gv[0]) - i64::from(origin_voxel[0]);
         let iy = i64::from(gv[1]) - i64::from(origin_voxel[1]);
         let iz = i64::from(gv[2]) - i64::from(origin_voxel[2]);
@@ -463,11 +481,12 @@ impl VoxelGrid {
         Some(self.data[self.index(ix, iy, iz)])
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn world_memory(&self) -> Option<&WorldMemory> {
         self.memory.as_ref()
     }
 
+    /// In-window state, else world memory's last-known state (None when memory is disabled).
     pub(crate) fn remembered_state(&self, gv: [i32; 3]) -> Option<u8> {
         match self.get_voxel_world(gv) {
             Some(state) => Some(state),
@@ -501,6 +520,8 @@ impl VoxelGrid {
         (ix, iy, iz)
     }
 
+    /// Ray-casts the interleaved xyz `cloud` from `origin`; non-finite points are dropped.
+    /// Returns the inclusive world-voxel box of origin and endpoints, clipped to the window.
     pub fn insert_cloud(&mut self, cloud: &[f32], origin: &[f32; 3]) -> Option<DirtyBox> {
         if !origin[0].is_finite() || !origin[1].is_finite() || !origin[2].is_finite() {
             return None;
@@ -697,6 +718,7 @@ impl VoxelGrid {
 
     const HIT_STOPPED_FLAG: u32 = 1 << 31;
 
+    /// Stopped rays credit only already-OCCUPIED endpoints, so shielded surface cells don't decay.
     fn apply_pending_hits(&mut self) {
         for &word in &self.pending_hits {
             let idx = (word & !Self::HIT_STOPPED_FLAG) as usize;
@@ -723,6 +745,7 @@ impl VoxelGrid {
         self.data[self.index(ix, iy, iz)] == OCCUPIED
     }
 
+    /// Only OCCUPIED blocks; UNKNOWN stays transparent so early graph edges can form.
     pub fn line_of_sight(&self, a: [f32; 3], b: [f32; 3]) -> bool {
         let (x0, y0, z0) = self.world_to_grid_signed(a[0], a[1], a[2]);
         let (x1, y1, z1) = self.world_to_grid_signed(b[0], b[1], b[2]);
@@ -948,6 +971,7 @@ impl VoxelGrid {
             .is_some_and(|idx| self.data[idx] == FREE)
     }
 
+    /// The first blocking world-voxel cell along a → b; may differ for b → a.
     pub(crate) fn corridor_first_block(
         &self,
         a: [f32; 3],
@@ -1024,6 +1048,7 @@ impl VoxelGrid {
         self.corridor_clear_with(a, b, policy, solid, solid)
     }
 
+    /// `core_blocks` tests traversed cells except cell(a); `shell_blocks` the Chebyshev-R shell.
     fn corridor_first_block_with<C, S>(
         &self,
         a: [f32; 3],
@@ -1042,6 +1067,7 @@ impl VoxelGrid {
         let res = self.corridor_res;
         let aw = [a[0] as f64, a[1] as f64, a[2] as f64];
         let bw = [b[0] as f64, b[1] as f64, b[2] as f64];
+        // Same operations in the same order as the pilot's check, so cells match exactly.
         let ua = [aw[0] / res, aw[1] / res, aw[2] / res];
         let d = [
             bw[0] / res - ua[0],
@@ -1138,6 +1164,7 @@ impl VoxelGrid {
         self.corridor_clear_with(a, b, policy, blocks, blocks)
     }
 
+    /// Fast path: a blocking cell within R of an anchored target blocks without the walk.
     fn corridor_clear_with<C, S>(
         &self,
         a: [f32; 3],
@@ -1259,6 +1286,8 @@ impl VoxelGrid {
             || (extent_z - wz) < margin_z
     }
 
+    /// Re-centre on (cx, cy, cz): leaving cells go to memory, entering cells load from it.
+    /// The origin snaps to the voxel lattice so f32 drift cannot corrupt cell keys.
     pub fn recenter(&mut self, cx: f32, cy: f32, cz: f32) {
         let new_origin_x = cx - (self.dim_x as f32 * self.resolution) / 2.0;
         let new_origin_y = cy - (self.dim_y as f32 * self.resolution) / 2.0;
@@ -1281,6 +1310,7 @@ impl VoxelGrid {
         let old_origin_voxel = self.origin_voxel();
 
         if let Some(mem) = memory.as_mut() {
+            // Zero overlap means an odometry jump: skip capture so no garbage is stored.
             let zero_overlap = shift_x.unsigned_abs() >= self.dim_x
                 || shift_y.unsigned_abs() >= self.dim_y
                 || shift_z.unsigned_abs() >= self.dim_z;
@@ -1318,6 +1348,7 @@ impl VoxelGrid {
             old_origin_voxel[1] + shift_y as i32,
             old_origin_voxel[2] + shift_z as i32,
         ];
+        // Memory keeps no evidence, so a remembered OCCUPIED cell restores at EVIDENCE_SOLID.
         let mut new_data = vec![UNKNOWN; self.data.len()];
         let mut new_evidence = vec![0_u8; self.data.len()];
         for nz in 0..dim_z {
@@ -1352,6 +1383,7 @@ impl VoxelGrid {
         self.evidence = new_evidence;
         self.miss_epoch.fill(0);
         self.memory = memory;
+        // Snap after the shift: a bare += accumulates f32 drift off the lattice.
         self.origin_x += shift_x as f32 * self.resolution;
         self.origin_y += shift_y as f32 * self.resolution;
         self.origin_z += shift_z as f32 * self.resolution;
@@ -1360,6 +1392,7 @@ impl VoxelGrid {
         self.origin_z = Self::snap_to_lattice(self.origin_z, self.resolution);
     }
 
+    /// Exactly half a voxel is allowed: an unaligned user-set origin re-anchors once.
     fn snap_to_lattice(origin: f32, resolution: f32) -> f32 {
         let snapped = (origin / resolution).round() * resolution;
         debug_assert!(
@@ -1373,6 +1406,7 @@ impl VoxelGrid {
     }
 }
 
+/// Test helper: mark UNKNOWN cells along a -> b FREE, as the sensor would; walls stay.
 #[cfg(test)]
 pub(crate) fn observe_leg(grid: &mut VoxelGrid, a: [f32; 3], b: [f32; 3]) {
     let res = grid.resolution();
@@ -1615,10 +1649,7 @@ mod tests {
 
         let origin = [0.1_f32, 0.1, 0.1];
 
-        let cloud = [
-            0.9_f32, 0.1, 0.1,
-            0.1, 0.9, 0.1,
-        ];
+        let cloud = [0.9_f32, 0.1, 0.1, 0.1, 0.9, 0.1];
 
         grid.insert_cloud(&cloud, &origin);
 
@@ -1763,6 +1794,7 @@ mod tests {
         let (mx, my, mz) = grid.grid_to_world(50, 50, 25);
         grid.set_voxel(50, 50, 25, OCCUPIED);
 
+        // Alternating equal steps cancel exactly in f32, so none here.
         const CHAIN: [i32; 21] = [
             -5, 3, 13, -5, 7, -3, -7, -5, -3, 5, -5, 13, -3, -7, -9, 9, 9, 7, -7, 5, -7,
         ];
@@ -1862,6 +1894,7 @@ mod tests {
 
     #[test]
     fn test_los_passes_through_unknown() {
+        // UNKNOWN must stay transparent, or a fresh graph could not create edges.
         let grid = VoxelGrid::new(10, 10, 5, 0.2);
         assert!(
             grid.line_of_sight([0.1, 0.1, 0.1], [1.9, 0.1, 0.1]),
@@ -1892,6 +1925,7 @@ mod tests {
         g
     }
 
+    /// Each step stays under the grid dim; a larger jump trips the odom-jump guard.
     fn scroll_away_and_back_x(grid: &mut VoxelGrid) {
         grid.recenter(22.0, 10.0, 5.0);
         grid.recenter(34.0, 10.0, 5.0);
@@ -2012,7 +2046,7 @@ mod tests {
     fn test_recenter_in_window_data_authoritative_over_stale_memory() {
         let mut grid = mem_grid();
         let w = [5.1_f32, 10.1, 5.1];
-        let gvox = [25, 50, 25];
+        let gvox = [25, 50, 25]; // floor(w / 0.2) per axis
         let (ix, iy, iz) = grid.world_to_grid(w[0], w[1], w[2]).unwrap();
         grid.set_voxel(ix, iy, iz, FREE);
         scroll_away_and_back_x(&mut grid);
@@ -2106,6 +2140,7 @@ mod tests {
             "precondition: memory starts empty"
         );
 
+        // Shift exactly dim_x (100 voxels = 20 m): the zero-overlap edge.
         grid.recenter(30.0, 10.0, 5.0);
 
         let mem = grid.world_memory().unwrap();
@@ -2134,7 +2169,7 @@ mod tests {
     #[test]
     fn test_odom_jump_garbage_window_does_not_poison_memory() {
         let mut grid = mem_grid();
-        let w_occ = [5.1_f32, 10.1, 5.1];
+        let w_occ = [5.1_f32, 10.1, 5.1]; // gvox [25,50,25]
         let w_free = [5.3_f32, 10.1, 5.1];
         let (ix, iy, iz) = grid.world_to_grid(w_occ[0], w_occ[1], w_occ[2]).unwrap();
         grid.set_voxel(ix, iy, iz, OCCUPIED);
@@ -2197,7 +2232,7 @@ mod tests {
         grid.set_voxel(5, 50, 25, OCCUPIED);
         grid.set_voxel(50, 50, 25, FREE);
 
-        grid.recenter(12.0, 10.0, 5.0);
+        grid.recenter(12.0, 10.0, 5.0); // shift +10 voxels on x
 
         let mem = grid.world_memory().unwrap();
         assert_eq!(
@@ -2341,6 +2376,7 @@ mod tests {
         );
     }
 
+    /// Returns the changed-voxel count so callers can reject a vacuous check.
     fn assert_changed_voxels_covered(grid: &VoxelGrid, before: &[u8], dirty: DirtyBox) -> usize {
         let (dim_x, dim_y, _) = grid.dims();
         let ov = grid.origin_voxel();
@@ -2376,13 +2412,8 @@ mod tests {
 
         let sensor = [0.1_f32, 0.1, 0.1];
         let cloud = [
-            3.1_f32, 0.1, 0.1,
-            -2.9, 0.1, 0.1,
-            0.1, 3.1, 0.1,
-            0.1, -2.9, 0.1,
-            0.1, 0.1, 2.1,
-            0.1, 0.1, -1.9,
-            15.1, 0.1, 0.1,
+            3.1_f32, 0.1, 0.1, -2.9, 0.1, 0.1, 0.1, 3.1, 0.1, 0.1, -2.9, 0.1, 0.1, 0.1, 2.1, 0.1,
+            0.1, -1.9, 15.1, 0.1, 0.1, // beyond the +x face → partial ray
         ];
         let dirty = grid
             .insert_cloud(&cloud, &sensor)
@@ -2501,7 +2532,7 @@ mod tests {
         let mut grid = mem_grid();
         let before: Vec<u8> = grid.data().to_vec();
         let sensor = [10.1_f32, 10.1, 5.1];
-        let cloud = [60.1_f32, 10.1, 5.1];
+        let cloud = [60.1_f32, 10.1, 5.1]; // 50 m past the +x face (20 m)
         let dirty = grid
             .insert_cloud(&cloud, &sensor)
             .expect("partial in-window ray must yield a box");
@@ -2713,6 +2744,7 @@ mod tests {
     #[test]
     fn test_supercover_blocks_corner_tunnel_bresenham_passes() {
         let mut grid = VoxelGrid::new(20, 20, 4, 0.2);
+        // The diagonal path never enters a wall cell; it crosses the wall only at a cell corner.
         for i in 6..=15 {
             grid.set_voxel(i, 21 - i, 0, OCCUPIED);
         }
@@ -2759,6 +2791,7 @@ mod tests {
         assert!(!grid.supercover_line_of_sight([1.1, 2.1, 0.3], [f32::INFINITY, 1.1, 0.3]));
     }
 
+    /// Tiny deterministic LCG for fixture jitter (no rand dependency).
     struct Lcg(u64);
     impl Lcg {
         fn next_u32(&mut self) -> u32 {
@@ -2768,11 +2801,13 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (self.0 >> 33) as u32
         }
+        /// Uniform in [-half, +half].
         fn jitter(&mut self, half: f32) -> f32 {
             (self.next_u32() as f32 / u32::MAX as f32) * 2.0 * half - half
         }
     }
 
+    /// Rays from `sensor` at 10-20 deg to a wall face 1.3 m away, +-5 cm range noise, shuffled.
     fn grazing_frame(
         rng: &mut Lcg,
         sensor: [f32; 3],
@@ -2816,6 +2851,7 @@ mod tests {
         const N_ANGLES: usize = 240;
         let mut rng = Lcg(0xC0FF_EE00_5EED);
 
+        // Two cells in from each end, so every face cell checked gets many endpoints per frame.
         let y_far = sensor[1] - 1.3 / 10.0_f32.to_radians().tan();
         let y_near = sensor[1] - 1.3 / 20.0_f32.to_radians().tan();
         let iy_lo = (y_far / 0.2).floor() as usize + 2;
@@ -2862,10 +2898,6 @@ mod tests {
             );
             assert_eq!(occ_in_face, n_face, "frame {frame}: face incomplete");
         }
-        eprintln!(
-            "[AETHER] grazing fixture: {n_face} face cells OCC after every one of 12 frames \
-             (iy {iy_lo}..={iy_hi} x 3 rows), min evidence seen {min_evidence_seen}"
-        );
         assert!(
             min_evidence_seen >= EVIDENCE_SOLID,
             "face dropped to weak ({min_evidence_seen}) — the shadow-mode credit is not \
@@ -2891,6 +2923,7 @@ mod tests {
         let iy_of = |deg: f32| ((sensor[1] - 1.3 / deg.to_radians().tan()) / 0.2).floor() as usize;
         let iy_hi = iy_of(20.0) - 2;
         let iy_lo_final = iy_of(10.0) + 2;
+        // Band-edge events: (first frame of the wider window, edge row).
         let edges = [(1_usize, iy_of(15.0)), (5_usize, iy_of(12.0))];
         for (_, edge) in edges {
             assert!(
@@ -2898,6 +2931,7 @@ mod tests {
                 "fixture: band edge {edge} not strictly inside the stretch {iy_lo_final}..={iy_hi}"
             );
         }
+        // Per band edge, Bresenham enters the wall column ~dy/(2 dx) cells before the endpoint.
         let (sensor_ix, sensor_iy, _) =
             grid.world_to_grid(sensor[0], sensor[1], sensor[2]).unwrap();
         let dx = (WALL_IX - sensor_ix) as f32;
@@ -2984,19 +3018,6 @@ mod tests {
             }
             prev_holes = Some(holes);
         }
-        let holes = prev_holes.unwrap();
-        eprintln!(
-            "[AETHER] growth fixture: seen stretch iy {iy_lo_final}..={iy_hi} x 3 rows; band \
-             edges at iy {:?} with entry-offset bounds {:?} cells per row; seam cells after \
-             event 1 {holes_after_event1:?}, after event 2 {holes:?} ({} of {} cells, {} per \
-             row against a bound of {})",
-            edges.map(|(_, e)| e),
-            edges.map(|(_, e)| entry_offset(e)),
-            holes.len(),
-            3 * (iy_hi - iy_lo_final + 1),
-            holes.len() / 3,
-            seam_bound_by(12)
-        );
         assert!(
             !holes_after_event1.is_empty(),
             "the fixture no longer exercises the band-edge seam — if the stop rule was \
@@ -3344,7 +3365,7 @@ mod tests {
             EVIDENCE_MAX,
             "precondition: capped"
         );
-        grid.recenter(12.0, 10.0, 5.0);
+        grid.recenter(12.0, 10.0, 5.0); // +10 voxels x: the cell stays in-window
         let e = grid.world_to_grid(7.1, 10.1, 5.1).unwrap();
         let b = grid.world_to_grid(7.3, 10.1, 5.1).unwrap();
         assert_eq!(e, (25, 50, 25), "fixture: cell index after the shift");
@@ -3368,6 +3389,9 @@ mod tests {
         );
     }
 
+    // Timing bench, ignored by default: run with --release -- --ignored.
+
+    /// 320x240 depth cloud of a box room from `sensor`, looking +x.
     fn decimated_room_cloud(sensor: [f32; 3]) -> Vec<f32> {
         const COLS: usize = 320;
         const ROWS: usize = 240;
@@ -3378,6 +3402,7 @@ mod tests {
         let mut cloud = Vec::with_capacity(COLS * ROWS * 3);
         for r in 0..ROWS {
             for c in 0..COLS {
+                // Camera ray in world axes: forward +x, left +y, up +z.
                 let dx = 1.0_f32;
                 let dy = -((c as f32 + 0.5) - COLS as f32 / 2.0) / fx;
                 let dz = -((r as f32 + 0.5) - ROWS as f32 / 2.0) / fy;
@@ -3409,6 +3434,7 @@ mod tests {
         let cloud = decimated_room_cloud(sensor);
         assert_eq!(cloud.len(), 320 * 240 * 3);
 
+        // Same cloud each time: every endpoint is already evidenced, as for a hovering sensor.
         grid.insert_cloud(&cloud, &sensor);
         let mut samples_us: Vec<u128> = Vec::new();
         for _ in 0..40 {
@@ -3418,16 +3444,8 @@ mod tests {
             assert!(dirty.is_some());
         }
         samples_us.sort_unstable();
-        let p50 = samples_us[samples_us.len() / 2];
         let p95 = samples_us[(samples_us.len() * 95) / 100];
-        let max = *samples_us.last().unwrap();
-        let occ = grid.data().iter().filter(|&&v| v == OCCUPIED).count();
-        let free = grid.data().iter().filter(|&&v| v == FREE).count();
-        eprintln!(
-            "[AETHER] insert_cloud 76.8k-point decimated cloud: p50={p50} us p95={p95} us \
-             max={max} us (n={}, OCC={occ}, FREE={free})",
-            samples_us.len()
-        );
+        // Release only: debug builds run about 10x slower.
         if !cfg!(debug_assertions) {
             assert!(
                 p95 < 50_000,
@@ -3443,6 +3461,7 @@ mod tests {
         grid
     }
 
+    /// Set a cell by world-voxel index, not window index.
     fn set_world_cell(grid: &mut VoxelGrid, gv: [i32; 3], state: u8) {
         let ov = grid.origin_voxel();
         let ix = gv[0] - ov[0];
@@ -3694,6 +3713,7 @@ mod tests {
             );
             set_world_cell(&mut grid, *occ, UNKNOWN);
         }
+        // (start, target, OCC cells, expected first block, core-pierced?)
         type Pair = ([f32; 3], [f32; 3], &'static [[i32; 3]], [i32; 3], bool);
         let pairs: [Pair; 5] = [
             (
@@ -3785,7 +3805,7 @@ mod tests {
 
     #[test]
     fn test_corridor_unknown_and_out_of_window_transparent_non_finite_blocked() {
-        let mut grid = VoxelGrid::new(20, 20, 4, 0.2);
+        let mut grid = VoxelGrid::new(20, 20, 4, 0.2); // window [0,4)×[0,4)×[0,0.8) m
         assert!(clear(&grid, [0.3, 1.1, 0.3], [3.7, 2.9, 0.5], DILATED));
         grid.set_voxel(19, 7, 1, OCCUPIED);
         let a = [0.3_f32, 1.1, 0.3];
@@ -3820,6 +3840,7 @@ mod tests {
         first_block: Vec<Option<[i32; 3]>>,
     }
 
+    /// (R, K) policies, window origin and size in metres, and the cases.
     type Golden = (Vec<(u32, f64)>, [f32; 3], [f32; 3], Vec<GoldenCase>);
 
     fn load_golden() -> Golden {
@@ -3829,6 +3850,7 @@ mod tests {
         let defaults = &golden["defaults"];
         assert_eq!(defaults["clearance_cells"].as_u64(), Some(2));
         assert_eq!(defaults["start_exempt_cells"].as_f64(), Some(2.0));
+        // K stays f64 to match the pilot's float exactly.
         let policies: Vec<(u32, f64)> = golden["policies"]
             .as_array()
             .unwrap()
@@ -4237,6 +4259,7 @@ mod tests {
     fn test_corridor_500_dilated_walks_cost() {
         let mut grid = VoxelGrid::new(100, 100, 50, 0.2);
         grid.set_origin(-10.0, -10.0, -5.0);
+        // Room shell + four pillars + a partition with a doorway.
         for i in 0..100 {
             for iz in 0..50 {
                 grid.set_voxel(i, 2, iz, OCCUPIED);
@@ -4280,16 +4303,6 @@ mod tests {
             }
         }
         let elapsed = t0.elapsed();
-        eprintln!(
-            "P4 F4 cost: 500 dilated walks in {:.2} ms ({} blocked) [{}]",
-            elapsed.as_secs_f64() * 1e3,
-            blocked,
-            if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            }
-        );
         assert!(
             blocked > 50 && blocked < 450,
             "fixture must mix verdicts, got {blocked}"
@@ -4378,7 +4391,6 @@ mod tests {
                 }
             }
         }
-        println!("S3-1-V1: observed {same_obs}, literal-blocked {blocked_lit}, weak {weak_clear}, solid {solid_same}");
         assert!(
             same_obs > 500 && blocked_lit > 100 && weak_clear > 500 && solid_same > 500,
             "non-vacuous: observed {same_obs}, literal-blocked {blocked_lit}, weak {weak_clear}, solid {solid_same}"
@@ -4389,6 +4401,7 @@ mod tests {
     fn test_s31_observed_implies_clear_implies_evidenced_clear() {
         let mut grid = parity_grid(0.2);
         let mut lcg = Lcg(0x0531_C0DE_u64);
+        // next_u32 yields 31 bits: normalise to [0, 1).
         let u = |l: &mut Lcg| l.next_u32() as f32 / (1u64 << 31) as f32;
         let ov = grid.origin_voxel();
         for gx in -30..30 {
@@ -4446,7 +4459,6 @@ mod tests {
             assert!(!lo || l, "{i}: observed LOS must be LOS");
             los_gap += usize::from(l && !lo);
         }
-        println!("S3-1-V2: observed-clear {obs_clear}, obs gap {obs_gap}, weak gap {weak_gap}, LOS gap {los_gap}");
         assert!(
             obs_clear > 20 && obs_gap > 100 && weak_gap > 100 && los_gap > 100,
             "every gap exercised: observed-clear {obs_clear}, obs gap {obs_gap}, weak gap {weak_gap}, LOS gap {los_gap}"
@@ -4543,7 +4555,7 @@ mod tests {
         g.set_voxel(6, 5, 5, FREE);
         let inside = [20, 20, 5];
         g.set_voxel(20, 20, 5, FREE);
-        g.set_voxel(29, 7, 5, OCCUPIED);
+        g.set_voxel(29, 7, 5, OCCUPIED); // just beyond the next window's edge
         s35_recenter_to(&mut g, [30, 0, 0]);
         let mem = g.world_memory().expect("memory");
         let (chunks, snap) = (mem.chunk_count(), mem.snapshot_for_test());
@@ -4638,8 +4650,8 @@ mod tests {
                     0.8 + 0.4 * rng.next_f32(),
                 ]
             };
-            let a = pt(&mut rng, 4.8, 7.0);
-            let b = pt(&mut rng, 0.8, 3.6);
+            let a = pt(&mut rng, 4.8, 7.0); // A ∩ B (x 4.0 .. 7.8 m)
+            let b = pt(&mut rng, 0.8, 3.6); // A \ B (x 0 .. 4.0 m)
             let p = CorridorPolicy::dilated((i % 3) as u32, 2.0);
             walks.push((a, b, p));
         }
@@ -4670,12 +4682,6 @@ mod tests {
             .zip(&window_after)
             .filter(|(b, a)| b.1 && !a.1)
             .count();
-        let blocked_after = window_after.iter().filter(|v| !v.1).count();
-        println!(
-            "S3-5-V2: {} walks, {blocked_after} blocked after the recenter; parent (Window \
-             reach) read {parent_flips} of them clear before it",
-            walks.len()
-        );
         assert!(
             parent_flips >= 200,
             "RED on the parent: its window-only verdict flips on the recenter ({parent_flips})"
@@ -4743,7 +4749,6 @@ mod tests {
                 "no memory: Remembered on the plain grid IS the parent's walk"
             );
         }
-        println!("S3-5-V3: 3000 walks, {stricter} blocked only by remembered cells, {inside} wholly in the window");
         assert!(
             stricter >= 100 && inside >= 50,
             "non-vacuous: {stricter} / {inside}"
@@ -4773,6 +4778,7 @@ mod tests {
         };
         assert!(evidenced(&g, r), "in the window a weak cell is transparent");
         assert!(!pilot(&g, r), "the pilot's rule is blocked by it");
+        // Memory keeps the departing cell as OCCUPIED but drops its evidence.
         s35_recenter_to(&mut g, [10, 0, 0]);
         assert_eq!(g.get_voxel_world([8, 21, 5]), None);
         assert_eq!(g.remembered_state([8, 21, 5]), Some(OCCUPIED));

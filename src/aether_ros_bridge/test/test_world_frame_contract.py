@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests that the N-drone launch hangs each drone's map frame under a shared world frame."""
 import importlib.util
 import os
 import sys
@@ -140,6 +141,7 @@ def test_one_world_anchor_per_drone_with_distinct_map_children(n_drones_mod, wor
 
 
 def test_anchor_translation_is_the_declared_spawn_pose_identity_rotation(n_drones_mod, world_sdf):
+    """Identity rotation: the EKF's ENU axes coincide with the gz world axes."""
     actions, context = _resolve_n(n_drones_mod, world_sdf, 4)
     poses = compute_ring_poses(4, 2.5, 0.1)
     anchors = _world_anchors(actions, context)
@@ -151,6 +153,7 @@ def test_anchor_translation_is_the_declared_spawn_pose_identity_rotation(n_drone
         assert xyz == _flag_value(_text_argv(pilot, context), "--expected-spawn-gz")
         for rot in ("--roll", "--pitch", "--yaw", "--qx", "--qy", "--qz", "--qw"):
             assert rot not in argv
+        # launch appends its own --ros-args tail, so the anchor args are an exact prefix.
         expected = world_anchor_tf_args(k, poses[k - 1])
         assert argv[:len(expected)] == expected
     x1 = float(_flag_value(anchors[0][0], "--x"))
@@ -221,6 +224,7 @@ def test_spawn_angle_rotates_the_world_anchor_with_the_commanded_spawn(n_drones_
         assert _flag_value(argv, "--child-frame-id") == map_frame_for(k)
         for rot in ("--roll", "--pitch", "--yaw", "--qx", "--qy", "--qz", "--qw"):
             assert rot not in argv
+    # Owned mode defers the anchor; the eager PX4 env must carry the same pose string.
     owned, ctx2 = _resolve(n_drones_mod, {"world": world_sdf, "px4_owned": "true", "rviz": "false", "num_drones": "2", "spawn_angle": angle})
     commanded = {}
     for a in owned:

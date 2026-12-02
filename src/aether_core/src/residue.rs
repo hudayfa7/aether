@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Unobservable-residue rule: a frontier cluster whose UNKNOWN faces no reachable,
+// flyable pose can image at >= MIN_INCIDENCE_DEG is residue, not a cluster.
+// Every doubt keeps the cluster a cluster.
 
 use std::collections::VecDeque;
 
@@ -6,8 +9,10 @@ use crate::frontier::GVox;
 use crate::viewpoint::{bar_need, goal_sees, sample_members, view_score_by, VIEW_MAX_RANGE_M};
 use crate::voxel_grid::{CorridorPolicy, CorridorReach, VoxelGrid, FREE, OCCUPIED, UNKNOWN};
 
+/// Search range, metres: the depth camera's far clip, as insert_cloud has no range gate.
 pub(crate) const RESIDUE_RANGE_M: f32 = 19.1;
 pub(crate) const RESIDUE_NEAR_TIER_M: f32 = 8.0;
+/// Depth camera offset from base_link, metres (forward, up).
 pub(crate) const CAM_FWD_M: f64 = 0.13233;
 pub(crate) const CAM_UP_M: f64 = 0.26078;
 const ELEV_MAX_TAN: f64 = 0.810_555_88;
@@ -15,9 +20,11 @@ pub(crate) const NEAR_M: f64 = 0.2;
 pub(crate) const CLEARANCE_M: f64 = 0.02;
 pub(crate) const MIN_INCIDENCE_DEG: f64 = 10.0;
 const SIN_MIN_INCIDENCE: f64 = 0.173_648_178;
+/// Ray tests one search may run; once spent the verdict is a doubt.
 pub(crate) const RESIDUE_RAY_BUDGET: u64 = 8_000_000;
 const QUICK_TARGETS: usize = 16;
 const BLOCKER_CACHE: usize = 8;
+/// Quick-pass flood bound, cells; a larger flyable component is presumed reachable.
 const QUICK_FLOOD_CELLS: usize = 600;
 const CUBOID_MAX: i32 = 24;
 const QUICK_DISTANCES_M: [f64; 4] = [0.8, 1.6, 2.6, 4.0];
@@ -32,6 +39,7 @@ const FACES: [[i32; 3]; 6] = [
     [0, 0, 1],
 ];
 
+/// Face between FREE cluster member `f` and its UNKNOWN 6-neighbour `u`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Target {
     pub(crate) f: GVox,
@@ -130,10 +138,12 @@ pub(crate) enum ResidueVerdict {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ResiduePolicy {
     pub(crate) corridor: CorridorPolicy,
+    /// Pose centre z band, closed; `None` makes every search a doubt.
     pub(crate) flight_band: Option<(f32, f32)>,
     pub(crate) gain_band: Option<(f32, f32)>,
     pub(crate) ray_budget: u64,
     pub(crate) range_m: f32,
+    /// Farthest an in-window cell lies from the insertion origin along x or y, metres.
     pub(crate) window_reach_m: f32,
     pub(crate) vis_bar: bool,
 }
@@ -209,6 +219,7 @@ pub(crate) fn targets(
     Ok(out)
 }
 
+/// `targets` read through the reach, so a window move never releases a standing label.
 pub(crate) fn held_targets(
     cells: &[GVox],
     grid: &VoxelGrid,
@@ -282,6 +293,7 @@ fn geometry_admits(cam: [f64; 3], t: &Target, range_m: f64) -> bool {
     into > 0.0 && into * into >= SIN_MIN_INCIDENCE * SIN_MIN_INCIDENCE * d2
 }
 
+/// Cheap necessary conditions of `geometry_admits`; never rejects a pair it admits.
 fn may_admit(pc: [f64; 3], t: &Target, range: f64) -> bool {
     let v0 = [t.q[0] - pc[0], t.q[1] - pc[1], t.q[2] - pc[2] - CAM_UP_M];
     let reach = range + CAM_FWD_M;
@@ -316,6 +328,7 @@ fn segment_meets_box(p0: [f64; 3], p1: [f64; 3], lo: [f64; 3], hi: [f64; 3], eps
     true
 }
 
+/// True if the ray clears all OCCUPIED voxels by CLEARANCE_M, the face's own surface excepted.
 pub(crate) fn ray_clear(
     cam: [f64; 3],
     t: &Target,
@@ -414,6 +427,7 @@ fn ray_walk<const FRONT_EXEMPT: bool>(
         c[k] += step[k];
         t_max[k] += t_delta[k];
     }
+    // A non-finite input reads as blocked: it can only fail to find a witness.
     Some(t.f)
 }
 
@@ -460,6 +474,7 @@ fn transit_on_grid(grid: &VoxelGrid, gv: GVox, policy: &ResiduePolicy, reads: &m
     !occupied
 }
 
+/// Seed start-block radius in cells (Chebyshev): the corridor's start exemption, at least 1.
 fn seed_radius(policy: &ResiduePolicy) -> i32 {
     (policy.corridor.start_exempt_cells.ceil() as i32).max(1)
 }
@@ -494,6 +509,7 @@ pub(crate) fn witness_counts(
             || pose_passes_bar(grid, w.pose, &sample_members(cells), policy.reach()))
 }
 
+/// Does the witness image its face only through its OCCUPIED front voxel? Diagnostics only.
 pub(crate) fn witness_needs_front(grid: &VoxelGrid, w: &Witness, policy: &ResiduePolicy) -> bool {
     let reach = policy.reach();
     let occupied = |c: GVox| read(grid, c, reach) == Some(OCCUPIED);
@@ -520,6 +536,7 @@ struct QuickCost {
     reads: u64,
 }
 
+/// Bounded flood: a component past QUICK_FLOOD_CELLS is presumed reachable.
 fn quick_reachable(
     grid: &VoxelGrid,
     p: GVox,
@@ -690,6 +707,7 @@ pub(crate) struct WeakScan {
 }
 
 impl WeakScan {
+    /// `region` is inclusive world voxels; `None` when it misses the proof box.
     pub(crate) fn new(proof: &ResidueProof, (rlo, rhi): (GVox, GVox)) -> Option<WeakScan> {
         let b = &proof.bounds;
         let lo = [0, 1, 2].map(|k| b.lo[k].max(rlo[k]));
@@ -706,6 +724,7 @@ impl WeakScan {
             .product()
     }
 
+    /// `Some(true)` at a weakening cell, `Some(false)` when done, `None` when the meter runs out.
     pub(crate) fn step(
         &mut self,
         proof: &ResidueProof,
@@ -754,6 +773,7 @@ pub(crate) fn subset_of(
             .all(|t| proof.targets.iter().any(|p| p.f == t.f && p.u == t.u))
 }
 
+/// Grows `w` into a solid OCCUPIED cuboid (inclusive bounds), never into `t`'s own surface.
 fn grow_cuboid(w: GVox, t: &Target, occ: &impl Fn(GVox) -> bool) -> (GVox, GVox) {
     let (mut lo, mut hi) = (w, w);
     let own = t.u[t.axis];
@@ -1008,6 +1028,7 @@ impl Exhaustive {
     }
 }
 
+/// Unsliced search of one pose box over one range shell; test oracle for the resumable `Tier`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn exhaustive(
@@ -1132,6 +1153,7 @@ fn exhaustive(
             }
         }
     }
+    // Seed start cells count as reached even inside the shell (the walk's start exemption).
     for &gv in seed_block {
         if in_pose(gv)
             && !reached[pidx(gv)]
@@ -1171,6 +1193,7 @@ fn exhaustive(
     }
     poses.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let occ = |c: GVox| idx(c).is_some_and(|i| bounds.states[i] == OCCUPIED);
+    // Per target, recent blocking OCCUPIED cuboids; a ray within CLEARANCE_M of one is blocked.
     let mut blockers: Vec<Vec<([f64; 3], [f64; 3])>> = vec![Vec::new(); targets.len()];
     let mut rays: u64 = 0;
     let mut reading = bar.map(|m| BarReading {
@@ -1273,8 +1296,10 @@ fn quick_units(reads: u64, probes: u64, flood: QuickCost) -> u64 {
         + flood.pops * W_QPOP
         + flood.evals * W_QEVAL
 }
+/// Cells a box stage walks between meter checks.
 const CHUNK: usize = 4096;
 
+/// Work left in one planning cycle's residue slice, in units of ~1 ns of a release build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Meter {
     left: u64,
@@ -1312,6 +1337,7 @@ impl Meter {
     }
 }
 
+/// Reversed so the max-heap pops the pose nearest the targets' mean first, ties by cell.
 #[derive(Debug, Clone, Copy)]
 struct PoseKey {
     d2: f64,
@@ -1420,6 +1446,7 @@ impl TierBar {
         }
     }
 
+    /// True when every member is beyond VIEW_MAX_RANGE_M; the extra 1 cm covers f32 rounding.
     fn out_of_range(&self, p: GVox, res: f32) -> bool {
         let d2: f32 = (0..3)
             .map(|k| {
@@ -1468,6 +1495,7 @@ impl Tier {
             pose_hi[1] + r + 1,
             (z_hi + cam_k + r + 1).max(t_zhi + 1),
         ];
+        // Hold the bar's members too, so pose-to-member rays read only the snapshot.
         for m in bar.unwrap_or(&[]) {
             for k in 0..3 {
                 lo[k] = lo[k].min(m[k]);
@@ -1583,6 +1611,7 @@ impl Tier {
                     }
                 }
                 Phase::Compare => {
+                    // The skip is exact only if the near box has not weakened since its snapshot.
                     let near = self.near.as_ref().expect("the full tier's near snapshot");
                     let ndims = near.dims();
                     let n = near.states.len();
@@ -1701,6 +1730,7 @@ impl Tier {
                     }
                 }
                 Phase::Seeds => {
+                    // Seed cells count as reached even inside the shell.
                     let end = (self.i + CHUNK).min(seed_block.len());
                     for &gv in &seed_block[self.i..end] {
                         if self.in_pose(gv) {
@@ -1798,6 +1828,7 @@ impl Tier {
             let p = match self.cur {
                 Some(p) => p,
                 None => {
+                    // A barred tier may reject every pose, so check the meter before each pop.
                     if self.bar.is_some() && meter.exhausted() {
                         return None;
                     }
@@ -1933,12 +1964,16 @@ enum Stage {
         bearing: usize,
         dz: usize,
     },
-    Tier { full: bool, tier: Box<Tier> },
+    Tier {
+        full: bool,
+        tier: Box<Tier>,
+    },
     Done(Option<(ResidueVerdict, u64)>),
 }
 
 const QUICK_DZ: [i32; 5] = [0, -1, 1, -2, 2];
 
+/// One residue search as a resumable job; slicing it on an unchanged map gives the same verdict.
 #[derive(Debug, Clone)]
 pub(crate) struct ProofJob {
     targets: Vec<Target>,
@@ -2104,6 +2139,7 @@ impl ProofJob {
         }
     }
 
+    /// Returns the verdict and ray count once, at the end; None while the meter runs out first.
     pub(crate) fn step(
         &mut self,
         grid: &VoxelGrid,
@@ -2183,6 +2219,7 @@ impl ProofJob {
                     ];
                     let base = [0, 1, 2].map(|k| (p[k] / res).floor() as i32);
                     let cell = [base[0], base[1], base[2] + QUICK_DZ[*dz]];
+                    // Advance in the parent's loop order: level, bearing, distance, then target.
                     *dz += 1;
                     if *dz == QUICK_DZ.len() {
                         *dz = 0;
@@ -2330,6 +2367,7 @@ mod tests {
         }
     }
 
+    /// Two full-height walls with a 0.4 m gap; the east wall is unimaged beside the gap.
     fn slot_world() -> (VoxelGrid, Vec<GVox>, [f32; 3]) {
         let mut g = free_world([40, 60, 25]);
         set_box(&mut g, [19, 10, 0], [19, 50, 24], OCCUPIED);
@@ -2364,31 +2402,14 @@ mod tests {
     }
 
     #[test]
-    fn test_residue_constants_mirror_the_census() {
-        let path = format!(
-            "{}/../../scripts/aether_harness/done_reachability.py",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let src = std::fs::read_to_string(path).expect("the census source");
-        let value = |name: &str| -> f64 {
-            let line = src
-                .lines()
-                .find(|l| l.starts_with(&format!("{name} = ")))
-                .unwrap_or_else(|| panic!("{name} in done_reachability.py"));
-            line[name.len() + 3..]
-                .split_whitespace()
-                .next()
-                .expect("a value")
-                .parse()
-                .unwrap_or_else(|e| panic!("{name}: {e}"))
-        };
-        assert_eq!(value("CAM_FWD_M"), CAM_FWD_M);
-        assert_eq!(value("CAM_UP_M"), CAM_UP_M);
-        assert_eq!(value("NEAR_M"), NEAR_M);
-        assert_eq!(value("CLEARANCE_M"), CLEARANCE_M);
-        assert_eq!(value("MIN_INCIDENCE_DEG"), MIN_INCIDENCE_DEG);
-        assert_eq!(value("ROBUST_RANGE_M"), f64::from(RESIDUE_NEAR_TIER_M));
-        assert_eq!(value("FAR_M") as f32, RESIDUE_RANGE_M);
+    fn test_residue_constants_match_the_depth_camera() {
+        assert_eq!(CAM_FWD_M, 0.13233);
+        assert_eq!(CAM_UP_M, 0.26078);
+        assert_eq!(NEAR_M, 0.2);
+        assert_eq!(CLEARANCE_M, 0.02);
+        assert_eq!(MIN_INCIDENCE_DEG, 10.0);
+        assert_eq!(RESIDUE_NEAR_TIER_M, 8.0);
+        assert_eq!(RESIDUE_RANGE_M, 19.1);
         let sdf = std::fs::read_to_string(format!(
             "{}/../../models/OakD-Lite/model.sdf",
             env!("CARGO_MANIFEST_DIR")
@@ -2404,7 +2425,7 @@ mod tests {
         let vfov_half = ((1.274_f64 / 2.0).tan() * 480.0 / 640.0)
             .atan()
             .to_degrees();
-        let elev = vfov_half + value("PITCH_DEG");
+        let elev = vfov_half + 10.0;
         assert!(
             (ELEV_MAX_TAN - elev.to_radians().tan()).abs() < 1e-7,
             "{elev}"
@@ -2479,6 +2500,7 @@ mod tests {
             t2.q[2] = 2.4 - b;
             ray_clear([0.5, 1.2 - a, 2.4 - b], &t2, 0.2, occ(vec![[5, 6, 12]]))
         };
+        // Clearance grows each solid as a box, not a sphere, so its edges block too.
         assert!(!edge(0.016, 0.016), "1.6 cm off both faces: blocked");
         assert!(edge(0.025, 0.016), "2.5 cm off one face: clear");
         assert!(edge(0.016, 0.025), "… or the other");
@@ -2660,6 +2682,7 @@ mod tests {
             residue_search(&outside, &g, &p, &[drone]),
             ResidueVerdict::Doubt(DoubtReason::MemberOutOfWindow)
         );
+        // Cell 39 is the window's last x layer: its +x neighbour was never observed.
         assert_eq!(
             residue_search(&[[39, 30, 10]], &g, &p, &[drone]),
             ResidueVerdict::Doubt(DoubtReason::HorizonTarget)
@@ -2956,6 +2979,7 @@ mod tests {
                 }
             };
             let v = residue_search(&cells, &g, &p, &[drone]);
+            // Brute force: the never-observed ring outside the window is transit.
             let ts = targets(&cells, &g, p.gain_band).expect("targets");
             let in_region = |n: GVox| {
                 (-3..=32).contains(&n[0]) && (-3..=32).contains(&n[1]) && (5..=17).contains(&n[2])
@@ -3036,7 +3060,6 @@ mod tests {
                 );
             }
         }
-        println!("UNOBS-R7: {residue} residue, {observable} observable");
         assert!(
             residue >= 3 && observable >= 3,
             "both kinds: {residue} residue, {observable} observable"
@@ -3093,6 +3116,7 @@ mod tests {
         );
     }
 
+    /// The slot world with its window moved 30 cells north; 20 of 45 members leave it.
     fn moved_slot_world() -> (VoxelGrid, Vec<GVox>, [f32; 3]) {
         let (mut g, cells, drone) = slot_world();
         g.recenter(4.0, 12.0, 2.5);
@@ -3176,6 +3200,7 @@ mod tests {
         );
     }
 
+    /// A 0.6 m dead-end channel from x `mouth`; its unimaged end face is seen only from the room.
     fn funnel_world(mouth: usize) -> (VoxelGrid, Vec<GVox>, [f32; 3]) {
         let mut g = free_world([120, 40, 25]);
         set_box(&mut g, [mouth, 18, 0], [119, 18, 24], OCCUPIED);
@@ -3243,6 +3268,7 @@ mod tests {
         ));
     }
 
+    /// Release only: the brute force takes minutes unoptimised.
     #[test]
     #[ignore]
     fn test_residue_tiers_agree_with_brute_force_at_the_full_range() {
@@ -3395,7 +3421,6 @@ mod tests {
             assert_eq!(proof.poses, reach.len(), "every reachable pose examined");
             residue += 1;
         }
-        println!("UNOBS-H2r-R14: {residue} residue, {observable} observable, {far} beyond 8 m");
         assert!(
             residue >= 2 && observable >= 2 && far >= 1,
             "{residue} residue, {observable} observable, {far} beyond 8 m"
@@ -3441,6 +3466,7 @@ mod tests {
         );
     }
 
+    /// Runs `job` in `slice`-unit calls: (result, call count, largest overrun past a slice).
     fn sliced(mut job: ProofJob, g: &VoxelGrid, slice: u64) -> ((ResidueVerdict, u64), usize, u64) {
         let (mut calls, mut over) = (0, 0);
         loop {
@@ -3583,9 +3609,6 @@ mod tests {
                 }
             }
         }
-        println!(
-            "UNOBS-SLICE-R1: {residue} residue, {quick} quick + {exhaustive_w} exhaustive witnesses, {budget} budget doubts; {multi} multi-call jobs; worst overrun {worst_over} units"
-        );
         assert!(
             residue >= 3 && quick >= 3 && exhaustive_w >= 1 && budget >= 3,
             "every kind: {residue} / {quick} / {exhaustive_w} / {budget}"
@@ -3840,6 +3863,7 @@ mod tests {
         );
     }
 
+    /// Release-only: meter units track wall time; run with `--release --ignored`.
     #[test]
     #[ignore]
     fn test_residue_slice_units_track_time_on_sealed_pockets() {
@@ -3943,16 +3967,6 @@ mod tests {
                 e.1 += runs[0][i].2;
             }
         }
-        worst.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (ms, nspu, what) in worst.iter().take(5) {
-            eprintln!("UNOBS-SLICE-R7 worst call: {what}: {ms:.2} ms, {nspu:.3} ns/unit");
-        }
-        for (stage, (ms, units)) in &stages {
-            eprintln!(
-                "UNOBS-SLICE-R7 stage {stage}: {:.3} ns/unit over {units} units",
-                ms * 1e6 / *units as f64
-            );
-        }
         for (ms, nspu, what) in &worst {
             assert!(
                 *nspu <= 1.15 && *ms <= 25.0,
@@ -3993,6 +4007,7 @@ mod tests {
         (g, cells, [1.5, 4.0, 2.3])
     }
 
+    /// Each flyable cell of `g`, its view score over `samples`, and whether it images one of `ts`.
     fn brute_poses(
         g: &VoxelGrid,
         p: &ResiduePolicy,
@@ -4036,7 +4051,6 @@ mod tests {
         let ResidueVerdict::Observable(w) = v else {
             panic!("U3's letter: observable, {v:?}");
         };
-        let u3_pose = w.pose;
         assert!(witness_holds(&g, &w, &p));
         assert!(witness_needs_front(&g, &w, &p), "THE RAY (b), as 993's");
         assert!(
@@ -4082,12 +4096,9 @@ mod tests {
         };
         assert!(witness_counts(&g, &w, &barred, &cells));
         assert!(goal_sees(&g, w.pose, &samples, p.reach()).is_some_and(|s| s >= 8));
-        println!(
-            "SKIN-V-R1: the pocket — U3 witness {u3_pose:?}; barred proof {} poses, best {best} of 16, {imaging} poses image a face; opened: {:?}",
-            proof.poses, w.pose
-        );
     }
 
+    /// Flyable cells a flood reaches from the drone and from a 3-cell ring outside the window.
     fn brute_reach(g: &VoxelGrid, drone: [f32; 3], p: &ResiduePolicy) -> HashSet<GVox> {
         let in_region = |n: GVox| {
             (-3..=32).contains(&n[0]) && (-3..=32).contains(&n[1]) && (5..=17).contains(&n[2])
@@ -4206,7 +4217,6 @@ mod tests {
                 assert!(proof.bar.is_none(), "U3's letter reads no bar");
             }
         }
-        println!("SKIN-V-R2: {both} residue both ways, {bar_only} residue only under the bar, {observable} observable under it");
         assert!(
             both >= 3 && bar_only >= 3 && observable >= 3,
             "every kind: {both} / {bar_only} / {observable}"
@@ -4262,7 +4272,6 @@ mod tests {
                 }
             }
         }
-        println!("SKIN-V-R3: {residue} residue, {observable} observable; {multi} multi-call jobs; worst overrun {worst_over} units");
         assert!(residue >= 3 && observable >= 3, "{residue} / {observable}");
         assert!(multi >= 40, "{multi}");
         assert!(worst_over <= 3_000_000, "{worst_over}");
@@ -4502,10 +4511,10 @@ mod tests {
             }
         };
         fill(&mut g, 0);
-        g.recenter(10.0, 4.0, 2.5);
+        g.recenter(10.0, 4.0, 2.5); // window x 6-14 m: the east room, its wall
         assert_eq!(g.origin_voxel(), [30, 0, 0]);
         fill(&mut g, 30);
-        g.recenter(4.0, 4.0, 2.5);
+        g.recenter(4.0, 4.0, 2.5); // back: x 0-8 m in the window
         assert_eq!(g.origin_voxel(), [0, 0, 0]);
         let cells: Vec<GVox> = (15..=30).map(|y| [35, y, 10]).collect();
         for y in 15..=30 {

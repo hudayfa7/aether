@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Verdict computations for the flight acceptance bar."""
 from __future__ import annotations
 
 import hashlib
 import os
 
-JUDGE_VERSION = "p3d-2026-11-30"
+# Bump on any edit under verdict/; a test pins it together with judge_fingerprint().
+JUDGE_VERSION = "p3e-2026-12-02"
 
 
 def judge_fingerprint() -> str:

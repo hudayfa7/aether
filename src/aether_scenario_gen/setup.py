@@ -16,8 +16,8 @@ setup(
     maintainer="Hudayfa Sarfaraz",
     maintainer_email="221856717+hudayfa7@users.noreply.github.com",
     description=(
-        "AETHER scenario generator: writes a seeded, PX4-loadable, fully "
-        "contained cluttered-room SDF world to disk for the launcher to load."
+        "Makes Gazebo test worlds for AETHER and scores map coverage "
+        "against them."
     ),
     license="Apache-2.0",
     tests_require=["pytest"],

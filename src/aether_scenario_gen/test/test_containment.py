@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests that the generated world is a closed box too tall to fly over."""
 import pytest
 
 from aether_scenario_gen.generator import render_sdf
@@ -34,6 +35,7 @@ def test_walls_and_roof_span_full_height():
     sdf = render_sdf(seed=42)
     expected_height = f"{model.ceiling_height + 0.0:.4f}"
     wall_line = next(ln for ln in sdf.splitlines() if "name='wall_north'" in ln)
+    # size is "<span> <thickness> <height>"
     assert f" {expected_height}</size>" in wall_line
 
 

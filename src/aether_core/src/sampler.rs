@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+// Candidate position sampling for next-best-view scoring, plus a seeded PCG32 RNG.
 
 use crate::voxel_grid::{VoxelGrid, FREE};
 
+/// Hand-rolled PCG32 (XSH-RR) so the crate needs no RNG dependency; deterministic per seed.
 pub struct Pcg32 {
     state: u64,
     inc: u64,
@@ -9,6 +11,7 @@ pub struct Pcg32 {
 
 impl Pcg32 {
     pub fn new(seed: u64) -> Self {
+        // Default stream constant from the PCG reference implementation.
         let inc = 0xda3e_39cb_94b9_5bdb_u64 | 1;
         let mut rng = Pcg32 { state: 0, inc };
         let _ = rng.next_u32();
@@ -27,6 +30,7 @@ impl Pcg32 {
         xorshifted.rotate_right(rot)
     }
 
+    /// Return a uniform float in [0, 1).
     pub fn next_f32(&mut self) -> f32 {
         (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32
     }
@@ -36,6 +40,7 @@ impl Pcg32 {
     }
 }
 
+/// Up to `num_candidates` FREE-voxel points within `radius`; `flight_band` (ENU z) clamps z.
 pub fn sample_candidates(
     grid: &VoxelGrid,
     drone_pos: [f32; 3],
@@ -53,6 +58,7 @@ pub fn sample_candidates(
             let z_lo = (lo - drone_pos[2]).max(-radius);
             let z_hi = (hi - drone_pos[2]).min(radius);
             if z_hi < z_lo {
+                // Band unreachable: return before any RNG draw so the caller's stream is untouched.
                 return out;
             }
             Some((z_lo, z_hi))
@@ -69,6 +75,7 @@ pub fn sample_candidates(
         let dy = rng.next_signed_f32() * radius;
         let dz = match dz_window {
             Some((z_lo, z_hi)) => z_lo + rng.next_f32() * (z_hi - z_lo),
+            // Keep this exact expression: the golden test pins the None path's f32 bits.
             None => rng.next_signed_f32() * radius,
         };
 
@@ -322,6 +329,7 @@ mod tests {
         }
     }
 
+    /// If this fails, the None path's output or RNG use changed; do not just update the constants.
     #[test]
     fn test_none_path_is_byte_identical_to_legacy_golden() {
         const GOLDEN_BITS_8: [u32; 24] = [

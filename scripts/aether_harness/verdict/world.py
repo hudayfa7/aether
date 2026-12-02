@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""World geometry from the flown SDF: solids, distances, rooms, doorways."""
 from __future__ import annotations
 
 import math
@@ -175,7 +176,7 @@ def wall_like(solids: Iterable[Solid]) -> List[Solid]:
 class Regions:
     c: float
     H: float
-    D: float
+    D: float  # doorway width
     interior_half: float
 
     def room_of(self, x: float, y: float, margin: float = 0.0) -> str:
@@ -203,6 +204,7 @@ class Regions:
         return out
 
     def doorways(self) -> Dict[str, Tuple[str, float, float, float]]:
+        """room -> (axis, plane, gap_lo, gap_hi); the gap lies on the other axis."""
         c, H, D = self.c, self.H, self.D
         return {
             "WEST": ("x", -c, H - D, H),
@@ -237,6 +239,7 @@ def doorway_crossings(
         b = y if axis == "x" else x
         s0 = a[:-1] - plane
         s1 = a[1:] - plane
+        # Half-open sign test so a sample exactly ON the plane counts once.
         cross = ((s0 >= 0) & (s1 < 0)) | ((s0 < 0) & (s1 >= 0))
         idx = np.nonzero(cross)[0]
         for i in idx:

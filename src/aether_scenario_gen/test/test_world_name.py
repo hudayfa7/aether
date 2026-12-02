@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 
 from aether_scenario_gen.generator import generate, render_sdf
 
+# Import the bridge's ROS-free launch helper without colcon.
 _BRIDGE_LAUNCH_DIR = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),

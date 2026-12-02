@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Tests for the pure-function safety checks in aether_pilot.safety."""
 import inspect
 import math
 import random
@@ -35,6 +36,7 @@ def test_world_to_voxel_cell_handles_negative_coordinates():
 
 
 def test_world_to_voxel_cell_at_boundary_lands_in_upper_cell():
+    """Cells are half-open [k*res, (k+1)*res), matching the core voxel grid."""
     assert world_to_voxel_cell((0.2, 0.0, 0.0), 0.2) == (1, 0, 0)
 
 
@@ -154,6 +156,7 @@ def _u3_segments():
     return _seeded_segments(seed=20260708, count=25)
 
 
+# Thin wall at x-index 4 with a one-cell hole; 0.5 m keeps corner arithmetic exact.
 _DOOR_RES = 0.5
 _DOOR_HOLE = (4, 2, 4)
 
@@ -221,6 +224,7 @@ def test_supercover_symmetric_as_set():
         assert segment_supercover_cells(start, end, 0.2) == (
             segment_supercover_cells(end, start, 0.2)
         )
+    # Lattice-corner endpoints at 0.25 m so every tie is exact in floating point.
     corner_pairs = [
         ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
         ((0.0, 0.0, 0.0), (1.0, 0.5, 0.25)),
@@ -500,7 +504,7 @@ def test_first_blocking_cell_corner_tie_deterministic():
 
 
 def test_first_blocking_cell_descent_names_upper_slab_first():
-    start = (0.25, 0.25, 4.25)
+    start = (0.25, 0.25, 4.25)   # cell (0, 0, 8) at res 0.5
     target = (0.25, 0.25, 0.25)
     occupied = {(0, 0, 5), (0, 0, 2)}
     result = first_blocking_cell(start, target, 0.5, occupied)
@@ -552,6 +556,7 @@ _OFFSETS_26 = [
     if (dx, dy, dz) != (0, 0, 0)
 ]
 
+# Not imported from safety, since testing the shell against its own table would be circular.
 _OFFSETS_CHEB2 = [
     (dx, dy, dz)
     for dx in (-2, -1, 0, 1, 2)
@@ -562,6 +567,7 @@ _OFFSETS_CHEB2 = [
 
 
 def _dilation_sponsors(start, end, res):
+    """Cells that sponsor dilation: walk past K, or a target cell not the start's."""
     a = (start[0] / res, start[1] / res, start[2] / res)
     d = (end[0] / res - a[0], end[1] / res - a[1], end[2] / res - a[2])
     norm = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
@@ -591,6 +597,7 @@ def _run3_wall_cells(include_gap_cell=False):
     }
 
 
+# Wall patch at ix=10: world face at x = 2.0 m at 0.2 m resolution.
 def _face_wall_cells():
     return {
         (10, iy, iz) for iy in range(-3, 4) for iz in range(-3, 4)
@@ -617,7 +624,7 @@ def test_dilation_shell_full_chebyshev2_and_no_wider():
     res = 0.2
     start = (0.1, 0.1, 0.1)
     target = (1.9, 0.1, 0.1)
-    probe = (7, 0, 0)
+    probe = (7, 0, 0)         # entered at walk ~6.5 cells > K
     assert probe in _dilation_sponsors(start, target, res)
     for off in _OFFSETS_CHEB2:
         occupied = {(probe[0] + off[0], probe[1] + off[1], probe[2] + off[2])}
@@ -668,6 +675,7 @@ def test_escape_from_wall_adjacency_one_and_two_cells():
         assert is_path_safe(
             start, target, res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC
         ) is True, f"escape {start} -> {target} deadlocked"
+    # Pinned veto: the 45-degree escape grazes (8,2,0) past K, Chebyshev 2 from the wall.
     assert is_path_safe(
         one_cell, (0.7, 1.3, 0.1), res, wall, True, 0.0,
         STALE_GRID_TIMEOUT_SEC,
@@ -676,6 +684,7 @@ def test_escape_from_wall_adjacency_one_and_two_cells():
 
 def test_doorway_15_cells_passes_jamb_adjacent_blocks():
     res = 0.2
+    # Wall plane ix=4 with a full-height doorway at iy 0..14 (world y 0 to 3.0 m).
     wall = {
         (4, iy, iz)
         for iy in range(-20, 21)
@@ -725,7 +734,7 @@ def test_dilation_strictly_monotone_never_unblocks():
             start, end, res, occupied, True, 0.0, STALE_GRID_TIMEOUT_SEC
         ) is False
         checked += 1
-    assert checked >= 20
+    assert checked >= 20  # the sweep is not vacuous
 
 
 def test_dilation_gating_parity_cold_start_and_stale():
@@ -772,6 +781,8 @@ def test_dilation_asymmetry_target_end_blocks_start_end_exempt():
     ) is True
 
 
+# Only the first sponsor cell is kept: a veto on a subset holds on the full frame.
+# Columns: tag, epoch, occupied count, start, target, sponsor cell, sponsor walk in cells.
 _RUN5_CONTACT_CHAIN = (
     ("t+455.28", 1785750358.620, 22524,
      (-3.008, -6.352, 2.867), (-8.3, -9.7, 2.3), (-37, -42, 10), 22.53),
@@ -828,6 +839,8 @@ def test_run5_contact_chain_accepts_vetoed_at_r2():
         )
 
 
+# Recorded safe accepts. kind "crop": every occupied cell within Chebyshev 5 of the path;
+# kind "witness": nothing lies that close, so the nearest occupied cells are embedded.
 _RUN5_GREEN_FIXTURES = (
     dict(
         tag="t+369.12",
@@ -1019,13 +1032,14 @@ def test_ground_start_climb_clears_r2_dilation():
     for c in traversed:
         if min(_chebyshev(c, s) for s in slab) <= 2:
             assert c not in sponsors, f"cell {c} near slab yet non-exempt"
+    # Control: a slab raised beside the column must block.
     beside = {
         (ix, iy, z0 + 1)
         for ix in range(-4, 5)
         for iy in range(-4, 5)
         if (ix, iy) != (0, 0)
     }
-    assert traversed.isdisjoint(beside)
+    assert traversed.isdisjoint(beside)  # nothing pierced -- dilation only
     assert is_path_safe(
         start, target, res, beside, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is False
@@ -1134,6 +1148,7 @@ def test_target_anchor_strictly_narrows_seeded():
             off = rng.choice([(0, 0, 0)] + _OFFSETS_26)
             occupied.add((c[0] + off[0], c[1] + off[1], c[2] + off[2]))
         tuples.append((start, end, occupied))
+    # Baits: a 0.25 m hop (1.25 cells, under K) with an occupied cell beside the target cell.
     for _ in range(10):
         sx = tuple(rng.uniform(-10.0, 10.0) for _ in range(3))
         axis = rng.randrange(3)
@@ -1173,7 +1188,7 @@ def test_first_blocking_cell_dilation_names_occupied_neighbor():
     start = (0.25, 1.25, 2.25)
     target = (4.25, 1.25, 2.25)
     path = segment_supercover_cells(start, target, _DOOR_RES)
-    assert path.isdisjoint(wall)
+    assert path.isdisjoint(wall)  # dilation-only geometry
     assert is_path_safe(
         start, target, _DOOR_RES, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is False
@@ -1210,6 +1225,7 @@ def test_first_blocking_cell_consistency_under_dilation():
                 rng.sample(eligible, min(rng.randint(1, 2), len(eligible)))
             )
         for _ in range(rng.randint(0, 2)):
+            # Far noise: outside any reachable shell (cells <= ~113).
             occupied.add(tuple(rng.randint(120, 200) for _ in range(3)))
         result = first_blocking_cell(start, end, res, occupied)
         safe = is_path_safe(
@@ -1252,6 +1268,7 @@ def test_first_blocking_cell_core_pierce_precedence():
 
 def test_held_target_revet_is_full_check_both_halves():
     res = 0.2
+    # Held cell occupied, start in the same cell: only the target half fires.
     start_a = (1.01, 1.05, 1.05)
     held_a = (1.15, 1.09, 1.11)
     assert world_to_voxel_cell(start_a, res) == world_to_voxel_cell(
@@ -1264,6 +1281,7 @@ def test_held_target_revet_is_full_check_both_halves():
     assert is_held_target_valid(
         held_a, start_a, res, occ_a, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is False
+    # Wall between, held cell free: only the path half fires.
     start_b = (0.1, 0.1, 0.1)
     held_b = (1.9, 0.1, 0.1)
     occ_b = {(5, 0, 0)}
@@ -1314,13 +1332,14 @@ def test_held_target_fail_open_parity():
 
 def test_held_target_degenerate_self_target_stable():
     res = 0.2
-    pose = (1.05, 1.05, 1.05)
+    pose = (1.05, 1.05, 1.05)  # cell (5, 5, 5), strictly interior
     assert is_held_target_valid(
         pose, pose, res, set(), True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is True
     assert is_held_target_valid(
         pose, pose, res, {(9, 9, 9)}, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is True
+    # Own cell occupied: the path check skips the start cell, so only the target check fires.
     assert is_path_safe(
         pose, pose, res, {(5, 5, 5)}, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) is True
@@ -1360,6 +1379,7 @@ def test_held_target_delegation_identity():
     assert invalid_count >= 5
 
 
+# Cylinder obstacle sampled on its surface only, since a LiDAR never sees the interior.
 _OB3_RES = 0.2
 _OB3_AXIS_XY = (-7.40, 3.16)
 _OB3_RADIUS = 0.40
@@ -1367,6 +1387,7 @@ _OB3_POSE = (-7.13, 1.91, 2.32)
 _OB3_HELD = (-12.96, 4.77, 2.26)
 _OB3_A_MAX = 2.0
 _OB3_STANDOFF_M = 0.88
+# Synthetic held target moved south so the parent guard accepts its path.
 _OB3_HELD_DISPLACED = (-12.96, 3.2, 2.26)
 
 
@@ -1661,6 +1682,7 @@ def test_probe_cap_exact_and_blind_beyond_cap():
         start, fast, 2.0, res, _slab_ahead_of(start, 1.9, res),
         True, 0.0, STALE_GRID_TIMEOUT_SEC,
     ) is False
+    # Degenerate a_max means unbounded braking distance, so the probe falls back to the CAP.
     for degenerate in (0.0, -1.0, float("nan"), float("inf")):
         end = braking_probe_end(start, (1.0, 0.0, 0.0), degenerate)
         assert end is not None
@@ -1690,6 +1712,7 @@ def test_probe_fail_open_parity_no_grid_and_stale_boundary():
 
 
 def _probe_corpus(seed=20260727, count=25):
+    """Seeded probe cases with occupancy on and around each probe so both verdicts occur."""
     rng = random.Random(seed)
     res = 0.2
     corpus = []
@@ -1757,6 +1780,7 @@ def test_probe_deterministic_across_repeated_calls():
 
 def test_doorway_transit_at_speed_probe_does_not_fire():
     res = 0.2
+    # Wall at x in [0.8, 1.0) with a full-height doorway cut at y in [0.0, 3.0).
     wall = {
         (4, iy, iz)
         for iy in range(-25, 26)
@@ -1764,7 +1788,7 @@ def test_doorway_transit_at_speed_probe_does_not_fire():
         if not (0 <= iy <= 14)
     }
     velocity = (2.0, 0.0, 0.0)
-    centred = (-0.2, 1.5, 1.1)
+    centred = (-0.2, 1.5, 1.1)  # 1.0 m before the door plane, mid-gap
     end = braking_probe_end(centred, velocity, 2.0)
     assert abs(math.dist(centred, end) - 1.95) < 1e-12
     assert end[0] > 1.0
@@ -1784,6 +1808,7 @@ def test_doorway_transit_at_speed_probe_does_not_fire():
         ) is False
 
 
+# Odometry samples (time offset s, pose m) from a real tumble next to a wall.
 _TUMBLE_ROWS = (
     (0.0000, (-2.27, -3.90, 3.01)),
     (0.4015, (-2.04, -3.80, 2.97)),
@@ -1823,6 +1848,7 @@ def _part_v_n_run3_wall():
 
 
 def _revet_step(held, pose, velocity, occupied, res=0.2, a_max=2.0):
+    """One node re-vet tick: combined verdict; on failure the pose replaces the held target."""
     verdict = is_held_target_valid(
         held, pose, res, occupied, True, 0.0, STALE_GRID_TIMEOUT_SEC
     ) and is_braking_path_safe(
@@ -1876,6 +1902,8 @@ def test_run3_tumble_replay_probe_hold_converges_no_resurrection():
     assert held != accepted_target
 
 
+# Constructed fixture: actual momentum toward the wall while the command reverses away.
+
 _FREV_RES = 0.2
 _FREV_A_MAX = 2.0
 _FREV_START = (0.09, 0.05, 2.05)
@@ -1885,6 +1913,7 @@ _FREV_HELD = (0.09, 3.05, 2.05)
 
 
 def _frev_wall():
+    """Wall whose near face is 1.31 m ahead of the start, too wide and tall to go around."""
     return {
         (ix, iy, iz)
         for ix in (7, 8)
@@ -1965,6 +1994,7 @@ def test_run5_brake_reversal_fires_with_room_in_hand():
     assert (
         traversed - {world_to_voxel_cell(_FREV_START, _FREV_RES)}
     ).isdisjoint(wall)
+    # Vetoed anyway by the R=2 clearance shell.
     assert is_path_safe(
         _FREV_START, end, _FREV_RES, wall,
         True, 0.0, STALE_GRID_TIMEOUT_SEC,
@@ -2146,6 +2176,7 @@ def test_braking_arms_pair_delegation_identity_and_determinism():
 
 
 def test_run3_tumble_dual_arm_fold_matches_single_arm_no_double_fire():
+    """Mirrors the node's fold, one velocity for both arms; node wiring is not tested."""
     wall = _part_v_n_run3_wall()
     samples = _tumble_samples()
     assert len(samples) == 12
@@ -2240,6 +2271,7 @@ def test_corridor_params_forward_through_every_delegate():
     common = (res, wall, True, 0.0, STALE_GRID_TIMEOUT_SEC)
     assert is_held_target_valid(held, start, *common) is False
     assert is_held_target_valid(held, start, *common, r_cells=0) is True
+    # The 1.0 m/s probe is 0.90 m long and ends in the doorway: only the R=2 dilation blocks it.
     velocity = (1.0, 0.0, 0.0)
     assert is_braking_path_safe(start, velocity, 2.0, *common) is False
     assert is_braking_path_safe(start, velocity, 2.0, *common, r_cells=0) is True
@@ -2275,6 +2307,7 @@ def test_validate_corridor_params_bounds_mirror_the_core():
 
 
 def test_pilot_node_forwards_corridor_params_at_every_guard_call_site():
+    """Parses pilot_node.py instead of importing it, because it needs rclpy and px4_msgs."""
     import ast
     import os
 

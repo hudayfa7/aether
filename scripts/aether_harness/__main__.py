@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Command-line entry point: fly one headless acceptance run."""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +21,7 @@ def build_parser(ws: str) -> argparse.ArgumentParser:
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--radius", type=float, default=2.5)
     ap.add_argument("--spawn-angle", dest="spawn_angle_deg", type=float, default=0.0,
-                    help="rigid rotation of the spawn ring about the origin, degrees (P3 initial-condition variant; 0 = the default spawn)")
+                    help="rigid rotation of the spawn ring about the origin, degrees (0 = the default spawn)")
     ap.add_argument("--swarm-penalty", type=float, default=None)
     ap.add_argument("--px4-dir", default=os.path.expanduser("~/PX4-Autopilot"))
     ap.add_argument("--skip-verdict", action="store_true")

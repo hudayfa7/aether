@@ -64,6 +64,7 @@ def test_ascent_gate_active_below_takeoff_is_true():
 
 def test_ascent_gate_releases_at_takeoff_within_epsilon():
     assert ascent_gate_active(2.0, 2.0, already_released=False) is False
+    # Guard the test's own premise: 1.999 must be inside the epsilon band.
     assert 2.0 - 1.999 < ASCENT_RELEASE_EPSILON_M
     assert ascent_gate_active(1.999, 2.0, already_released=False) is False
 
@@ -73,6 +74,7 @@ def test_ascent_gate_latch_dominates_altitude_dip():
 
 
 def test_clamp_before_smooth_reference_stays_in_band_and_converges():
+    """Checks the low_pass reference; the accel-clamped position output may briefly overshoot."""
     min_alt, max_alt = 1.0, 3.0
     aether_z = 8.0
     raw_target_z = clamp_altitude(aether_z, min_alt, max_alt)

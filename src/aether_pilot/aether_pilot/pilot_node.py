@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""ROS 2 node that flies PX4 in OFFBOARD mode toward /aether/target."""
 import math
 import sys
 
@@ -116,6 +117,7 @@ from aether_pilot.state import (
 
 STREAM_HZ = 20.0
 OFFBOARD_ARM_DELAY_S = 2.0
+# PX4 flies at ~0.95 x the setpoint lead, so a cap * LEAD_TIME_S lead holds the cap.
 LEAD_TIME_S = 1.05
 
 
@@ -141,6 +143,7 @@ class AetherPilot(Node):
         super().__init__(node_name)
 
         validate_altitude_band(MIN_ALT_M_ENU, max_alt)
+        # R / K must equal the planner's corridor params; checked with the Rust core's bounds.
         validate_corridor_params(corridor_clearance_cells, corridor_start_exempt_cells)
         self.corridor_r_cells = corridor_clearance_cells
         self.corridor_k_cells = corridor_start_exempt_cells
@@ -174,6 +177,7 @@ class AetherPilot(Node):
         self.pub_target_refused = self.create_publisher(
             PoseStamped, f"{prefix}/aether/target_refused", 10
         )
+        # Depth 1: on_target keeps only the latest pose, so a queue only adds latency.
         self.sub_target = self.create_subscription(
             PoseStamped, f"{prefix}/aether/target", self.on_target, 1
         )
@@ -287,6 +291,7 @@ class AetherPilot(Node):
             )
 
     def on_odom(self, msg: VehicleOdometry):
+        # msg.position is already NED, same frame PX4 wants for setpoints.
         self.current_ned = (
             float(msg.position[0]),
             float(msg.position[1]),
@@ -310,6 +315,7 @@ class AetherPilot(Node):
             else None
         )
 
+        # Node clock, not time.time(): it follows sim time, so sim pauses don't inflate dt.
         guard_now_sec = self.get_clock().now().nanoseconds * 1e-9
         pos = self.current_ned
         pos_finite = (
@@ -318,6 +324,7 @@ class AetherPilot(Node):
             and math.isfinite(pos[2])
         )
 
+        # VehicleOdometry.q is w-first ([w, x, y, z]), unlike the xyzw target quaternions.
         tilt = tilt_angle_rad(
             float(msg.q[0]), float(msg.q[1]), float(msg.q[2]), float(msg.q[3])
         )
@@ -353,6 +360,7 @@ class AetherPilot(Node):
                         f"{self.max_velocity:.2f} m/s)"
                     )
 
+        # Update prev after the check, armed or not, so a jump across arming is still caught.
         if pos_finite:
             self.guard_prev_odom_pos = pos
             self.guard_prev_odom_time = guard_now_sec
@@ -431,6 +439,7 @@ class AetherPilot(Node):
         self.current_nav_state = int(msg.nav_state)
 
     def tick(self):
+        # Once latched, publish nothing: PX4's offboard-loss failsafe takes the vehicle.
         if self.crash_latched:
             return
 
@@ -447,6 +456,7 @@ class AetherPilot(Node):
                 )
                 return
 
+        # Measured dt: a fixed 1/STREAM_HZ shrinks the real speed cap when ticks run late.
         now_sec = self.get_clock().now().nanoseconds * 1e-9
         nominal_dt = 1.0 / STREAM_HZ
         raw_tick_dt = (
@@ -481,7 +491,8 @@ class AetherPilot(Node):
             raw_pos = (0.0, 0.0, 0.0)
             raw_yaw = 0.0
 
-        raw_enu = enu_to_ned_position(*raw_pos)
+        raw_enu = enu_to_ned_position(*raw_pos)  # NED -> ENU (involution)
+        # Only planner targets are refusable; refusals name the target exactly as received.
         planner_enu = raw_enu if self.target_ned is not None else None
 
         if self.current_ned is not None:
@@ -502,8 +513,10 @@ class AetherPilot(Node):
                 )
                 planner_enu = None
             elif not self.ascent_released and math.isfinite(current_alt_enu):
+                # Needs a finite altitude: NaN compares False and would release on the ground.
                 self.ascent_released = True
 
+        # Clamp the raw target so the smoothed reference never chases an out-of-band altitude.
         raw_enu = (
             raw_enu[0],
             raw_enu[1],
@@ -512,6 +525,7 @@ class AetherPilot(Node):
 
         raw_pos = enu_to_ned_position(*raw_enu)
 
+        # Vet the raw target before smoothing, or smoothing drifts toward an obstacle first.
         raw_pos_enu = enu_to_ned_position(*raw_pos)
         grid_age = now_sec - self.last_voxel_grid_time
 
@@ -544,6 +558,7 @@ class AetherPilot(Node):
                 and math.isfinite(revet_start_enu[2])
             )
             if start_finite:
+                # The NED/ENU swap is linear, so the position helper converts velocities too.
                 vel_enu = enu_to_ned_position(*self.last_velocity)
                 actual_vel_enu = (
                     None
@@ -739,6 +754,7 @@ class AetherPilot(Node):
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             elif not brake_ok:
+                # A deferral, not a refusal; the re-vet above already warned and hover-held.
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             elif (
@@ -763,6 +779,7 @@ class AetherPilot(Node):
                 raw_pos = self.last_safe_target_pos
                 raw_yaw = self.last_safe_target_yaw
             else:
+                # should_log_accept must read last_safe_target_* before they are overwritten below.
                 if (
                     should_log_accept(
                         raw_pos,
@@ -802,6 +819,8 @@ class AetherPilot(Node):
                 raw_pos = self.current_ned
                 raw_yaw = self.smoothed_yaw
 
+        # Order must hold: low-pass, velocity clamp, speed caps, accel clamp, proximity pull-in.
+        # Reversed, the clamps fight the planner; caps after the accel clamp would exceed max_accel.
         self.smoothed_pos = low_pass(
             self.smoothed_pos, raw_pos, self.smoothing_tau, dt
         )
@@ -834,6 +853,7 @@ class AetherPilot(Node):
                     r_cells=self.corridor_r_cells,
                     k_cells=self.corridor_k_cells,
                 )
+        # Reads the published yaw, so it must run before the yaw update below.
         v_heading = None
         if self.current_ned is not None:
             v_heading = heading_gate_cap(
@@ -905,6 +925,7 @@ class AetherPilot(Node):
             self.last_published_pos[1] + final_velocity[1] * dt,
             self.last_published_pos[2] + final_velocity[2] * dt,
         )
+        # Pull the setpoint toward the vehicle so the vehicle itself obeys the proximity cap.
         if v_prox is not None and self.odom_velocity_ned is not None:
             ahead = sum(
                 (final_pos[i] - self.current_ned[i]) * self.odom_velocity_ned[i]
@@ -976,6 +997,7 @@ class AetherPilot(Node):
         msg.pose.position.y = key[1]
         msg.pose.position.z = key[2]
         if final:
+            # Orientation encodes the class: 180-degree roll = FINAL, identity = TRANSIENT.
             msg.pose.orientation.x = 1.0
             msg.pose.orientation.y = 0.0
             msg.pose.orientation.z = 0.0
@@ -1044,7 +1066,7 @@ class AetherPilot(Node):
         cmd.timestamp = self._now_us()
         cmd.command = VehicleCommand.VEHICLE_CMD_DO_SET_MODE
         cmd.param1 = 1.0
-        cmd.param2 = 6.0
+        cmd.param2 = 6.0  # PX4_CUSTOM_MAIN_MODE_OFFBOARD
         cmd.param3 = 0.0
         cmd.target_system = int(self.target_sys_id)
         cmd.target_component = 1

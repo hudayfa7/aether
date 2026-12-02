@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Converts PX4 odometry (NED, body FRD) to nav_msgs/Odometry and TF (ENU, body FLU).
+# --namespace drone_K prefixes topics and frame ids; all TF goes to the root /tf.
 
 import argparse
 import math
@@ -13,6 +15,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from tf2_ros import TransformBroadcaster
 
+# Soft import keeps the module importable without px4_msgs; main() exits if missing.
 try:
     from px4_msgs.msg import VehicleOdometry
 except ImportError:
@@ -42,11 +45,13 @@ def base_frame_for(namespace: str) -> str:
     return f"{namespace}/base_link" if namespace else "base_link"
 
 
+# Larger latencies are agent timesync jumps, not transport, so they are not corrected.
 LATENCY_MAX_NS = 250_000_000
 SKEW_REPORT_PERIOD_NS = 30_000_000_000
 
 
 def stamp_from_sample(timestamp_sample_us: int, sim_now_ns: int, wall_now_ns: int):
+    """Node time minus wall-clock transport latency; ints only, latency None on fallback."""
     if sim_now_ns <= 0 or timestamp_sample_us <= 0 or wall_now_ns <= 0:
         return sim_now_ns, None
     latency_ns = wall_now_ns - timestamp_sample_us * 1000
@@ -136,6 +141,7 @@ class PX4OdomShim(Node):
         q_mid = quat_mul(NED_TO_ENU_Q, q_ned_frd)
         qw, qx, qy, qz = quat_mul(q_mid, FRD_TO_FLU_Q)
 
+        # time.time_ns() is the agent's clock; int() keeps the stamp maths off float64.
         out = Odometry()
         wall_now_ns = time.time_ns()
         sim_now_ns = self.get_clock().now().nanoseconds
@@ -185,7 +191,7 @@ def main():
     parser.add_argument(
         "--namespace",
         default="",
-        help="Drone namespace (e.g. 'drone_1' for WS2). Empty = single-drone root paths.",
+        help="Drone namespace (e.g. 'drone_1'). Empty = single-drone root paths.",
     )
     args, ros_argv = parser.parse_known_args()
 

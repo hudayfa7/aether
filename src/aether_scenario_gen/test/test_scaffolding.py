@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Checks the generated SDF carries the gz scaffolding PX4 needs to load the world."""
 from aether_scenario_gen.generator import render_sdf
 
 _REQUIRED_PLUGINS = (
@@ -20,6 +21,7 @@ def test_all_seven_gz_plugins_present():
 
 
 def test_sensors_plugin_uses_ogre2_render_engine():
+    """Without ogre2 the depth camera renders nothing."""
     sdf = render_sdf(seed=42)
     assert "<render_engine>ogre2</render_engine>" in sdf
 

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""World, contact and room-census tests on synthetic 50 Hz Gazebo-frame tracks over the demo SDF."""
 import math
 
 import numpy as np
@@ -84,6 +85,7 @@ def test_D2_doorway_pass_without_response_is_a_near_miss(sol):
     e = rep.episodes[0]
     assert e.dmin == pytest.approx(0.31, abs=0.02) and not e.corroborated and not e.certain
     assert len(rep.contacts) == 0 and len(rep.near_misses) == 1
+    # At 0.20 m the body box is inside the wall: a certain contact even without a response.
     rep2 = contacts.find_contacts(_graze_track(10.0), sol)
     assert len(rep2.contacts) == 1 and rep2.contacts[0].certain and "certain" in rep2.contacts[0].reason
 
@@ -105,8 +107,8 @@ def test_D4_clean_tour_has_no_episodes(sol):
 
 def test_D5_episode_grouping_by_gap(sol):
     b = TrackBuilder(start=(-2.5, -8.0, 2.0))
-    b.move_to(-4.80, -8.0).hold(0.2).move_to(-4.3, -8.0).hold(3.0)
-    b.move_to(-4.80, -8.0).hold(0.2).move_to(-4.3, -8.0).hold(0.2)
+    b.move_to(-4.80, -8.0).hold(0.2).move_to(-4.3, -8.0).hold(3.0)  # out of the 0.45 m zone for > 2 s
+    b.move_to(-4.80, -8.0).hold(0.2).move_to(-4.3, -8.0).hold(0.2)  # out for ~1 s only
     b.move_to(-4.80, -8.0).hold(0.2).move_to(-2.5, -8.0).hold(6.0)
     rep = contacts.find_contacts(b.build(), sol)
     assert len(rep.episodes) == 2

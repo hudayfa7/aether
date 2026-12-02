@@ -10,6 +10,7 @@ def yaw_from_quat_xyzw(qx: float, qy: float, qz: float, qw: float) -> float:
 
 
 def enu_yaw_to_ned_yaw(enu_yaw: float) -> float:
+    """ENU yaw (CCW from East) to NED yaw (CW from North), wrapped to [-pi, pi]."""
     ned = math.pi / 2.0 - enu_yaw
     while ned > math.pi:
         ned -= 2.0 * math.pi

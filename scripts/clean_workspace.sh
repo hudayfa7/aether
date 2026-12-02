@@ -1,36 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Keeps logs_local/ (local-only run data, gitignored) from growing without
-# bound. Lossless: it deletes only compiler output and compresses recordings.
-# DRY-RUN unless --apply is given. Run it by hand after flights or review
-# rounds; nothing calls it automatically.
+# Keeps logs_local/ from growing without bound, losslessly. Dry run unless --apply.
 #
 #   scripts/clean_workspace.sh [--apply] [--days N]        (default: 7)
 #
-# Only things nothing has touched for N days are affected ("touched" is the
-# inode change time, so a file that was just copied or restored with its old
-# date still counts as touched now):
-#   1. cargo build-output folders left in scratch copies under logs_local/ are
-#      deleted: a real directory named target* that holds cargo's
-#      .rustc_info.json and nothing at its top level that cargo did not put
-#      there. cargo rebuilds it on next use.
-#   2. rosbag .db3 files under logs_local/ are zstd-compressed in place and
-#      verified byte-for-byte before the original is removed.
-#        restore one:  zstd -d --rm logs_local/runs/<id>/bag/bag_0.db3.zst
-#      A restored bag stays as it is until nothing has touched it for N days.
+# Acts only on what nothing has touched (inode change time) for N days:
+#   1. deletes cargo target* folders in scratch copies under logs_local/;
+#   2. zstd-compresses rosbag .db3 files in place, verified byte for byte first.
+#      Restore one with: zstd -d --rm logs_local/runs/<id>/bag/bag_0.db3.zst
 #      A bag below a directory named in logs_local/keep_uncompressed.txt (one
-#      name per line, e.g. a run id) is never compressed.
+#      name per line) is never compressed.
+# Restore a bag before re-scoring its run: the judge scores without a missing bag.
+# Never touches sources, run results, logs, src/aether_core/target, build/ or install/.
 #
-# A compressed bag must be restored before anything reads it (re-scoring a
-# run, the AETHER_SLOW_TESTS suite, fixture extraction). The judge does not
-# fail on a missing .db3: it scores without the bag.
-#
-# Never touches: sources, fixtures, verdict / summary / manifest files, launch
-# and gz logs, snapshots, .ulg logs, src/aether_core/target, build/, install/.
-#
-# Exit code: 0 done, 1 something could not be cleaned (everything it left is
-# intact), 2 nothing was attempted (bad arguments, no zstd, lock held, ...).
+# Exit code: 0 done, 1 something could not be cleaned (what it left is intact),
+# 2 nothing was attempted.
 set -euo pipefail
 
 WS="${AETHER_WS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -49,9 +34,7 @@ command -v zstd > /dev/null || { echo "clean_workspace: zstd is not installed --
 cd "$WS"
 [ -d logs_local ] || exit 0 # a fresh clone has nothing to clean
 
-# A container that mounts only logs_local/runs (docker/docker-compose.yaml,
-# scripts/sim_parallel.sh) sees neither the keep file nor the lock the host
-# and its sibling containers take: never act on a partial view.
+# A container that mounts only logs_local/runs sees neither the keep file nor the lock.
 if mountpoint -q logs_local/runs; then
   echo "clean_workspace: logs_local/runs is a separate mount (partial view of logs_local) -- nothing done" >&2
   exit 2
@@ -70,9 +53,7 @@ find logs_local -maxdepth 0 -newerct "$CUTOFF" > /dev/null 2>&1 || {
 }
 bad=0
 
-# --- 1. scratch build folders -------------------------------------------------
-# find (without -L) never follows a symlink and -type d never matches one, so
-# the symlinks under logs_local that point back at the workspace are not walked.
+# find without -L never walks the symlinks under logs_local that point back into the workspace.
 is_cargo_out() {
   [ -f "$1/.rustc_info.json" ] || return 1
   local e
@@ -112,7 +93,6 @@ for d in "${dirs[@]}"; do
   fi
 done
 
-# --- 2. rosbags: compress, verify byte-for-byte, flush to disk, then remove the original
 keep_names=""
 if [ -f "$KEEP" ]; then
   keep_names="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^#/d; /^$/d' "$KEEP")"

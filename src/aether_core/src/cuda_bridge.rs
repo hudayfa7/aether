@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-
-#![allow(dead_code)]
+// Rust FFI to the CUDA raycast kernel.
+// Stages the voxel grid and candidates in unified memory and returns per-candidate gains.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -14,6 +14,8 @@ extern "C" {
     fn cudaMallocManaged(dev_ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
     fn cudaFree(dev_ptr: *mut c_void) -> i32;
 }
+
+// Signature must match the C declaration exactly.
 
 extern "C" {
     fn aether_launch_raycast(
@@ -44,7 +46,7 @@ impl<T> CudaBuffer<T> {
     pub fn new(len: usize) -> Result<Self, i32> {
         let mut raw: *mut c_void = ptr::null_mut();
         let bytes = len * std::mem::size_of::<T>();
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: raw is a valid out-pointer and the flag is the documented default.
         let err = unsafe { cudaMallocManaged(&mut raw, bytes, CUDA_MEM_ATTACH_GLOBAL) };
         if err != 0 {
             return Err(err);
@@ -56,17 +58,13 @@ impl<T> CudaBuffer<T> {
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: ptr holds `len` Ts from cudaMallocManaged; unified memory is host-accessible.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: upheld by the caller's contract.
+        // SAFETY: same as as_slice; &mut self proves exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
@@ -82,7 +80,7 @@ impl<T> CudaBuffer<T> {
 impl<T> Drop for CudaBuffer<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: upheld by the caller's contract.
+            // SAFETY: ptr came from cudaMallocManaged and has not been freed yet.
             unsafe {
                 let _ = cudaFree(self.ptr as *mut c_void);
             }
@@ -91,6 +89,8 @@ impl<T> Drop for CudaBuffer<T> {
     }
 }
 
+/// World-z band to inclusive grid-z index band, using the kernel's floor convention.
+/// None maps to (i32::MIN, i32::MAX), which disables the band.
 pub(crate) fn band_world_to_z_idx(
     band: Option<(f32, f32)>,
     origin_z: f32,
@@ -105,6 +105,7 @@ pub(crate) fn band_world_to_z_idx(
     }
 }
 
+/// True when the band's index range misses [0, dim_z - 1]; never true for a disabled band.
 pub(crate) fn band_window_intersection_is_empty(
     band: Option<(f32, f32)>,
     origin_z: f32,
@@ -115,6 +116,8 @@ pub(crate) fn band_window_intersection_is_empty(
     lo_iz.max(0) > hi_iz.min(dim_z as i32 - 1)
 }
 
+/// UNKNOWN voxels seen by 64 GPU rays from each candidate, one count per candidate.
+/// `band` limits counting to a world-z slab; voxels outside it are passed, not counted.
 pub fn compute_gains(
     grid: &VoxelGrid,
     candidates: &[[f32; 3]],
@@ -131,6 +134,7 @@ pub fn compute_gains(
     let resolution = grid.resolution();
     let grid_data = grid.data();
 
+    // Per launch, so the band tracks the current origin after a recenter.
     let (band_lo_iz, band_hi_iz) = band_world_to_z_idx(band, origin_z, resolution);
 
     let mut grid_buf = CudaBuffer::<u8>::new(grid_data.len())?;
@@ -148,7 +152,7 @@ pub fn compute_gains(
         }
     }
 
-    // SAFETY: upheld by the caller's contract.
+    // SAFETY: buffer sizes match what the kernel expects and it bounds-checks every read.
     let err = unsafe {
         aether_launch_raycast(
             grid_buf.as_ptr(),
@@ -508,6 +512,7 @@ mod tests {
         let band_on = compute_gains(&grid, &candidates, 40, Some((0.1, 4.5)))
             .expect("CUDA launch failed (band on)");
 
+        // 50 is the planner's default gain threshold.
         assert!(
             band_off[0] >= 50,
             "band-off gain {} fell below G_min=50 — the L1 fixture no longer \
@@ -671,6 +676,7 @@ mod tests {
 
         let (grid_g, candidates) = build_golden_fixture();
 
+        // Band (0.1, 4.5) m is iz 0..=22, so iz 23 and up is out of band.
         let (mut grid_masked, _) = build_golden_fixture();
         let (dim_x, dim_y, dim_z) = grid_masked.dims();
         for iz in 23..dim_z {
@@ -698,6 +704,7 @@ mod tests {
         );
     }
 
+    /// No ray may reach a face of either grid, or the gains would legitimately differ.
     #[test]
     #[ignore]
     fn test_band_gains_invariant_across_recenter_straddle() {
@@ -717,6 +724,7 @@ mod tests {
             grid_b.recenter(10.0, 10.0, cz);
         }
         assert_eq!(k_cum, 5, "chain net shift drifted from the documented S");
+        // A's z-window: [0, 10) m. B's z-window: [1, 11) m.
 
         {
             let mut set_both = |kx: usize, ky: usize, kz: usize, state: u8| {
@@ -785,6 +793,7 @@ mod tests {
         let b_unbanded =
             compute_gains(&grid_b, &candidates, 10, None).expect("CUDA launch failed (B None)");
 
+        // Liveness guard: without a band effect the equalities below would pass vacuously.
         assert_ne!(
             a_banded, a_unbanded,
             "straddle fixture lost its band liveness — the out-of-band slab \
@@ -806,6 +815,7 @@ mod tests {
 
     #[test]
     fn test_band_world_to_z_idx_floor_convention_matches_kernel() {
+        // 0.25 is exact in f32, so the boundary cases below carry no rounding error.
         assert_eq!(band_world_to_z_idx(Some((0.5, 1.0)), 0.0, 0.25), (2, 4));
         assert_eq!(band_world_to_z_idx(Some((0.625, 1.125)), 0.0, 0.25), (2, 4));
         assert_eq!(band_world_to_z_idx(Some((0.5, 1.0)), -1.25, 0.25), (7, 9));
@@ -828,6 +838,7 @@ mod tests {
             band_world_to_z_idx(Some((-1e12, 1e12)), 0.0, 0.2),
             (i32::MIN, i32::MAX)
         );
+        // The saturating cast maps NaN to 0; init validation rejects non-finite bands first.
         assert_eq!(
             band_world_to_z_idx(Some((f32::NAN, f32::NAN)), 0.0, 0.2),
             (0, 0)
@@ -921,6 +932,7 @@ mod tests {
         );
     }
 
+    /// Intended: rays may cross unregistered wall cells above the band and count on entry.
     #[test]
     #[ignore]
     fn test_kernel_down_going_band_entry_counts_far_side_unknown() {

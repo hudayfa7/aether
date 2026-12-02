@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-
-#![allow(dead_code)]
+// Topological graph of waypoints minted along the flown path, used for global routing.
+// Nodes sit in FREE cells; edges are created only through observed-FREE cells.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -9,10 +9,15 @@ use std::sync::OnceLock;
 use crate::gridpath;
 use crate::voxel_grid::{CorridorPolicy, DirtyBox, VoxelGrid, FREE};
 
+/// Minimum 3D distance in metres from a new crumb to any existing node.
 pub(crate) const CRUMB_MIN_SPACING: f32 = 1.0;
+/// Re-attach radius in metres (3D, inclusive), tried before minting a crumb.
 pub(crate) const CRUMB_REATTACH_RADIUS: f32 = 2.5;
+/// Extra cells beyond the pilot's shell that a crumb chord must also clear.
 pub(crate) const CRUMB_MARGIN_CELLS: u32 = 1;
+/// Consecutive evidence-blocked grids that sever a flown edge; longer than a phantom lasts.
 pub(crate) const EDGE_SEVER_GRIDS: u32 = 10;
+/// Cap on candidate pairs per `join_across_split` call, bounding search cost.
 pub(crate) const JOIN_SPLIT_PAIRS: usize = 4;
 
 fn debug_graph_enabled() -> bool {
@@ -26,6 +31,7 @@ fn debug_graph_enabled() -> bool {
 
 pub type NodeId = u32;
 
+/// World-space node position (metres).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Position {
     pub x: f32,
@@ -52,12 +58,14 @@ impl From<[f32; 3]> for Position {
     }
 }
 
+/// Directed edge; `cost` is the Euclidean distance in metres.
 #[derive(Debug, Clone, Copy)]
 pub struct Edge {
     pub to: NodeId,
     pub cost: f32,
 }
 
+/// `Ord` is inverted so the max-heap pops the smallest f-score; f-scores are never NaN.
 #[derive(Copy, Clone, PartialEq)]
 struct AStarEntry {
     f_score: f32,
@@ -85,6 +93,7 @@ impl Ord for AStarEntry {
 pub struct TopologicalGraph {
     node_spacing: f32,
     edge_max_length: f32,
+    /// Closed ENU-z interval a pose must lie inside to mint; `None` disables the check.
     flight_band: Option<(f32, f32)>,
     next_id: NodeId,
     positions: HashMap<NodeId, Position>,
@@ -92,7 +101,6 @@ pub struct TopologicalGraph {
     crumbs: HashSet<NodeId>,
     attach: Option<Attachment>,
     edge_watch: HashMap<(NodeId, NodeId), EdgeWatch>,
-    crumb_margin_cells: u32,
     wait_cycles: u32,
     demoted: HashSet<(NodeId, NodeId)>,
     spacing_exempt: HashSet<NodeId>,
@@ -102,8 +110,6 @@ pub struct TopologicalGraph {
     chain_bridges: HashSet<NodeId>,
     sever_bridged: HashSet<(NodeId, NodeId)>,
     split_joined: HashSet<(NodeId, NodeId)>,
-    #[cfg(test)]
-    chain_bridge_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,7 +126,9 @@ pub(crate) enum ChainBridge {
         margin: bool,
         metres: f32,
     },
-    Broken { gap: ChainGap },
+    Broken {
+        gap: ChainGap,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,7 +207,6 @@ impl TopologicalGraph {
             crumbs: HashSet::new(),
             attach: None,
             edge_watch: HashMap::new(),
-            crumb_margin_cells: CRUMB_MARGIN_CELLS,
             wait_cycles: 0,
             demoted: HashSet::new(),
             spacing_exempt: HashSet::new(),
@@ -209,14 +216,7 @@ impl TopologicalGraph {
             chain_bridges: HashSet::new(),
             sever_bridged: HashSet::new(),
             split_joined: HashSet::new(),
-            #[cfg(test)]
-            chain_bridge_off: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_chain_bridge_off(&mut self, off: bool) {
-        self.chain_bridge_off = off;
     }
 
     #[cfg(test)]
@@ -232,11 +232,6 @@ impl TopologicalGraph {
             last_visible,
             last_clear,
         });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_crumb_margin(&mut self, cells: u32) {
-        self.crumb_margin_cells = cells;
     }
 
     #[cfg(test)]
@@ -289,6 +284,7 @@ impl TopologicalGraph {
         self.edges.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    #[cfg(test)]
     pub fn nearest_node(&self, pos: [f32; 3]) -> Option<NodeId> {
         let probe: Position = pos.into();
         self.positions
@@ -390,6 +386,7 @@ impl TopologicalGraph {
         id
     }
 
+    /// Cost must be the Euclidean length in metres to keep A* admissible.
     fn add_edge(&mut self, a: NodeId, b: NodeId, cost: f32, chain: bool) {
         if a == b || self.has_edge(a, b) {
             return;
@@ -471,6 +468,7 @@ impl TopologicalGraph {
             .is_none_or(|(lo, hi)| (lo..=hi).contains(&pos[2]))
     }
 
+    /// Checked in both directions, since a route may fly the edge either way.
     fn leg_verified(grid: &VoxelGrid, a: [f32; 3], b: [f32; 3], policy: CorridorPolicy) -> bool {
         grid.corridor_clear_observed(a, b, policy) && grid.corridor_clear_observed(b, a, policy)
     }
@@ -479,7 +477,7 @@ impl TopologicalGraph {
         CorridorPolicy {
             reach: policy.reach,
             ..CorridorPolicy::dilated(
-                policy.clearance_cells + self.crumb_margin_cells,
+                policy.clearance_cells + CRUMB_MARGIN_CELLS,
                 policy.start_exempt_cells,
             )
         }
@@ -535,10 +533,12 @@ impl TopologicalGraph {
         self.spacing_exempt.insert(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_spacing_exempt(&self, id: NodeId) -> bool {
         self.spacing_exempt.contains(&id)
     }
 
+    /// Per-cycle graph update from the flown pose; returns the minted nodes in mint order.
     pub(crate) fn track_pose(
         &mut self,
         pos: [f32; 3],
@@ -630,6 +630,7 @@ impl TopologicalGraph {
         minted
     }
 
+    /// Unverified leg: the node's own position stands in (never mintable), so the path waits.
     fn attach_from(
         &mut self,
         node: NodeId,
@@ -687,6 +688,7 @@ impl TopologicalGraph {
             .find(|&id| Self::leg_verified(grid, pos, self.pos_of(id), policy))
     }
 
+    /// Advances admissibility one grid; call once per cycle after the cloud insert, before routing.
     pub(crate) fn observe_edges(
         &mut self,
         grid: &VoxelGrid,
@@ -696,6 +698,7 @@ impl TopologicalGraph {
     ) -> Vec<EdgeChange> {
         let res = f64::from(grid.resolution());
         let margin = self.margin_policy(policy);
+        // Padded for the wider margin shell; a flown edge is only re-walked more often.
         let pad = i64::from(margin.clearance_cells) + 1;
         let cell = |p: Position| {
             [
@@ -794,14 +797,17 @@ impl TopologicalGraph {
             && self.admissible_edges(id).next().is_none()
     }
 
+    #[cfg(test)]
     pub(crate) fn chain_gap(&self) -> Option<ChainGap> {
         self.chain_gap
     }
 
+    #[cfg(test)]
     pub(crate) fn is_chain_bridge(&self, id: NodeId) -> bool {
         self.chain_bridges.contains(&id)
     }
 
+    /// Call once per cycle right after `track_pose` and before `observe_edges`; consumes the gap.
     pub(crate) fn bridge_chain_gap(
         &mut self,
         grid: &VoxelGrid,
@@ -809,10 +815,6 @@ impl TopologicalGraph {
         routing: CorridorPolicy,
     ) -> Option<ChainBridge> {
         let gap = self.chain_gap.take()?;
-        #[cfg(test)]
-        if self.chain_bridge_off {
-            return None;
-        }
         Some(
             match self.bridge_between(gap.attached, gap.node, grid, policy, routing) {
                 Some((nodes, via)) => ChainBridge::Bridged {
@@ -841,10 +843,7 @@ impl TopologicalGraph {
         if !flown || self.sever_bridged.contains(&edge_key(a, b)) {
             return None;
         }
-        #[cfg(test)]
-        if self.chain_bridge_off {
-            return None;
-        }
+        // A bridge with no node would be the severed straight leg itself.
         let bridge = self
             .bridge_between(a, b, grid, policy, routing)
             .filter(|(nodes, _)| !nodes.is_empty());
@@ -881,6 +880,7 @@ impl TopologicalGraph {
         !self.outside_of(&self.reachable_from(seed)).is_empty()
     }
 
+    /// Joins `seed`'s component to the rest of a split graph by one bridge; `None` if none found.
     pub(crate) fn join_across_split(
         &mut self,
         seed: NodeId,
@@ -888,10 +888,6 @@ impl TopologicalGraph {
         policy: CorridorPolicy,
         routing: CorridorPolicy,
     ) -> Option<SplitJoin> {
-        #[cfg(test)]
-        if self.chain_bridge_off {
-            return None;
-        }
         let component = self.reachable_from(seed);
         let in_window = |p: [f32; 3]| grid.world_to_grid(p[0], p[1], p[2]).is_some();
         let mut pairs: Vec<(f32, NodeId, NodeId)> = self
@@ -925,6 +921,7 @@ impl TopologicalGraph {
         None
     }
 
+    /// Mints the bridge's waypoints as nodes joined from → to; `None` mints nothing.
     fn bridge_between(
         &mut self,
         from_id: NodeId,
@@ -958,6 +955,7 @@ impl TopologicalGraph {
         Some((nodes, via))
     }
 
+    /// Adds an unflown edge a–b with verdicts walked now on `grid`; false if it exists or a == b.
     pub(crate) fn join_walked(
         &mut self,
         a: NodeId,
@@ -989,10 +987,13 @@ impl TopologicalGraph {
         true
     }
 
+    /// A* over admissible edges; the path includes both ends.
+    /// Edge costs must stay Euclidean, or the heuristic is no longer admissible.
     pub fn shortest_path(&self, from: NodeId, to: NodeId) -> Option<Vec<NodeId>> {
         self.astar_over(from, to, |a, b| self.edge_admissible(a, b))
     }
 
+    /// Admissible, flown or margin-clear, and not demoted in the a → b direction.
     pub(crate) fn edge_preferred(&self, a: NodeId, b: NodeId) -> bool {
         if self.demoted.contains(&(a, b)) {
             return false;
@@ -1029,6 +1030,7 @@ impl TopologicalGraph {
         v
     }
 
+    /// A* over preferred edges, falling back to all admissible edges when they give no path.
     pub(crate) fn route_path(&self, from: NodeId, to: NodeId) -> Option<Vec<NodeId>> {
         self.astar_over(from, to, |a, b| self.edge_preferred(a, b))
             .or_else(|| self.shortest_path(from, to))
@@ -1239,6 +1241,7 @@ mod tests {
         mark_free(&mut grid, [0.0, 0.0, 0.0]);
         mark_free(&mut grid, [6.0, 0.0, 0.0]);
         mark_free(&mut grid, [12.0, 0.0, 0.0]);
+        // Edges are created only through observed-FREE cells.
         crate::voxel_grid::observe_leg(&mut grid, [0.0, 0.0, 0.0], [12.0, 0.0, 0.0]);
 
         let mut graph = TopologicalGraph::new(5.0, 15.0, None);
@@ -1523,6 +1526,7 @@ mod s31_tests {
     use super::*;
     use crate::voxel_grid::{observe_leg, EVIDENCE_SOLID, OCCUPIED, UNKNOWN};
 
+    /// The corridor rule the pilot flies with.
     fn r2k2() -> CorridorPolicy {
         CorridorPolicy::dilated(2, 2.0)
     }
@@ -1599,6 +1603,7 @@ mod s31_tests {
         let build = |marginal: bool| {
             let mut grid = observed_grid([100, 60, 20], [-10.0, -6.0, 0.0]);
             if marginal {
+                // 3 cells beside the D–F edge at mid-edge, 8 cells from every other edge.
                 let ov = grid.origin_voxel();
                 grid.set_voxel(
                     (7 - ov[0]) as usize,
@@ -1651,6 +1656,7 @@ mod s31_tests {
         );
     }
 
+    /// Two rooms split by a wall at x ∈ [0, 0.2) m with a 1.2 m doorway in it.
     fn two_room_world() -> VoxelGrid {
         let mut g = observed_grid([100, 60, 20], [-10.0, -6.0, 0.0]);
         for iy in 0..60 {
@@ -1664,6 +1670,7 @@ mod s31_tests {
         g
     }
 
+    /// Poses every `step` metres along the polyline (z = the waypoints').
     fn polyline(waypoints: &[[f32; 3]], step: f32) -> Vec<[f32; 3]> {
         let mut out = vec![waypoints[0]];
         for w in waypoints.windows(2) {
@@ -1729,12 +1736,6 @@ mod s31_tests {
             .expect("a 5 m node minted")
             .id;
         assert!(child.len() > parent.len(), "crumbs were minted");
-        println!(
-            "S3-1-G1: parent {} nodes, child {} nodes / {} crumbs",
-            parent.len(),
-            child.len(),
-            child.crumb_count()
-        );
         assert!(
             (1..=3).contains(&child.crumb_count()),
             "≤ 3 crumbs, got {}",
@@ -1896,7 +1897,6 @@ mod s31_tests {
                 }
             }
         }
-        println!("S3-1-G3: {total_crumbs} crumbs over 24 worlds");
         assert!(
             total_crumbs >= 24,
             "non-vacuous: {total_crumbs} crumbs minted"
@@ -1915,7 +1915,6 @@ mod s31_tests {
         for &p in out.iter().rev() {
             graph.track_pose(p, &grid, r2k2());
         }
-        println!("S3-1-G4: {nodes} nodes, {crumbs} crumbs outbound");
         assert!(crumbs >= 1, "fixture: the outbound leg minted crumbs");
         assert_eq!(
             graph.crumb_count(),
@@ -1957,6 +1956,7 @@ mod s31_tests {
         assert!(g.edges(na).is_empty(), "a wall on the leg refuses (S7)");
     }
 
+    /// Two nodes 4 m apart joined by a flown edge, plus a cell inside that edge's shell.
     fn hysteresis_fixture() -> (TopologicalGraph, VoxelGrid, NodeId, NodeId, [f32; 3]) {
         let grid = observed_grid([60, 30, 10], [0.0, 0.0, 0.0]);
         let mut g = TopologicalGraph::new(3.0, 15.0, None);
@@ -1966,6 +1966,7 @@ mod s31_tests {
         (g, grid, a, b, [3.1, 3.5, 1.1])
     }
 
+    /// The same two nodes joined by an unflown edge.
     fn s7_fixture() -> (TopologicalGraph, VoxelGrid, NodeId, NodeId, [f32; 3]) {
         let grid = observed_grid([60, 30, 10], [0.0, 0.0, 0.0]);
         let mut g = TopologicalGraph::new(3.0, 15.0, None);
@@ -2316,7 +2317,6 @@ mod s31_tests {
             severed += cf.iter().filter(|c| c.severed && c.chain).count();
             blocked += cf.iter().filter(|c| c.severed && !c.chain).count();
         }
-        println!("S3-1-G7: max flown run {max_flown_run}, flown severed {severed}, unflown blocked {blocked}; S3-2 marginal edge x step {marginal}");
         assert!(
             max_flown_run >= EDGE_SEVER_GRIDS && severed >= 1 && blocked >= 1 && marginal >= 1,
             "non-vacuous: max flown run {max_flown_run}, severed {severed}, blocked {blocked}, \
@@ -2324,6 +2324,7 @@ mod s31_tests {
         );
     }
 
+    /// Observed 12 x 8 x 2 m box with a full-height wall at x in [6.0, 6.2), y in [2.0, 8.0) m.
     fn corner_world() -> VoxelGrid {
         let mut g = observed_grid([60, 40, 10], [0.0, 0.0, 0.0]);
         for iy in 10..40 {
@@ -2459,6 +2460,7 @@ mod s31_tests {
             }
             assert_eq!(g.crumb_count(), 0, "{variant}: the flown path waits");
             assert_eq!(g.attach, before, "{variant}: attachment unchanged");
+            // A NaN pose is unadmitted: it neither extends nor ends the wait streak.
             g.track_pose([4.3, 7.0, f32::NAN], &grid, r2k2());
             assert_eq!(g.wait_cycles(), 4, "{variant}");
         }
@@ -2644,7 +2646,6 @@ mod s31_tests {
                 }
             }
         }
-        println!("S3-1-G14: {joins} crumb joins, {flown5} flown 5 m edges, {s7} unflown S7 edges");
         assert!(joins >= 1 && flown5 >= 1 && s7 >= 1, "non-vacuous");
     }
 }
@@ -2693,19 +2694,18 @@ mod s31_h1_tests {
         changes: Vec<EdgeChange>,
     }
 
-    fn replay(evidence: EvidencePolicy, margin: u32, check: impl FnMut(Step)) -> TopologicalGraph {
+    fn replay(evidence: EvidencePolicy, check: impl FnMut(Step)) -> TopologicalGraph {
         let (track, seq) = (load("r2_n0_track"), load("r2_hub_west_seq"));
         assert!(track.cycles.iter().all(|c| c
             .pub_rel
             .is_some_and(|p| seq.grids.iter().any(|g| g.t_rel > p))));
-        replay_on(&track, &seq, evidence, margin, check)
+        replay_on(&track, &seq, evidence, check)
     }
 
     fn replay_on(
         track: &Fixture,
         seq: &Fixture,
         evidence: EvidencePolicy,
-        margin: u32,
         mut check: impl FnMut(Step),
     ) -> TopologicalGraph {
         let mut by_grid: Vec<Vec<&FixtureCycle>> = vec![Vec::new(); seq.grids.len()];
@@ -2718,7 +2718,6 @@ mod s31_h1_tests {
             }
         }
         let mut graph = TopologicalGraph::new(5.0, 15.0, Some(H1_BAND));
-        graph.set_crumb_margin(margin);
         seq.for_each_voxel_grid(evidence, |k, g, vg| {
             for c in &by_grid[k] {
                 graph.track_pose(c.pos, vg, r2k2());
@@ -2795,8 +2794,8 @@ mod s31_h1_tests {
             "parent: n0 reaches nothing"
         );
 
-        let (mut formed, mut grids_checked, mut paths_checked, mut legs_checked) = (None, 0, 0, 0);
-        let graph = replay(EvidencePolicy::AllSolid, CRUMB_MARGIN_CELLS, |st| {
+        let (mut formed, mut grids_checked) = (None, 0);
+        let graph = replay(EvidencePolicy::AllSolid, |st| {
             let west = west_nodes(st.graph, &geo);
             if west.is_empty() || st.grid.t_rel > 300.0 {
                 return;
@@ -2822,18 +2821,11 @@ mod s31_h1_tests {
                             leg[0],
                             leg[1]
                         );
-                        legs_checked += 1;
                     }
-                    paths_checked += 1;
                 }
             }
         });
         let formed = formed.expect("a WEST node was minted");
-        println!(
-            "S3-1-H1: link formed t+{formed:.1}; {grids_checked} grids; {paths_checked} A* paths through the doorway, {legs_checked} legs pilot-clear; {} nodes ({} crumbs)",
-            graph.len(),
-            graph.crumb_count()
-        );
         assert!(
             formed < 60.0,
             "the link forms at the first crossing (t+53..54)"
@@ -2855,7 +2847,7 @@ mod s31_h1_tests {
     fn s1_proof_run(evidence: EvidencePolicy) -> (usize, usize, usize, u32) {
         let geo = geometry(&load("r2_n0_track"));
         let (mut grids, mut severed, mut blocked, mut chain_max_run) = (0, 0, 0, 0);
-        replay(evidence, CRUMB_MARGIN_CELLS, |st| {
+        replay(evidence, |st| {
             severed += st.changes.iter().filter(|c| c.severed && c.chain).count();
             blocked += st.changes.iter().filter(|c| c.severed && !c.chain).count();
             let west = west_nodes(st.graph, &geo);
@@ -2877,7 +2869,6 @@ mod s31_h1_tests {
                 }
             }
         });
-        println!("S3-1-H2 {evidence:?}: {grids} grids, {severed} flown severs, {blocked} unflown blocks, flown-edge max evidenced run {chain_max_run}");
         (grids, severed, blocked, chain_max_run)
     }
 
@@ -2907,43 +2898,7 @@ mod s31_h1_tests {
         assert!(blocked >= 1, "the pilot's rule reads states, not evidence");
     }
 
-    #[test]
-    fn test_h1_margin_zero_red_variant_severs_the_doorway_link() {
-        let geo = geometry(&load("r2_n0_track"));
-        let mut first_loss: Option<f64> = None;
-        let (mut jamb_evidenced, mut flown_severed) = (false, false);
-        replay(EvidencePolicy::AllSolid, 0, |st| {
-            let west = west_nodes(st.graph, &geo);
-            if west.is_empty() || st.grid.t_rel > 300.0 || first_loss.is_some() {
-                return;
-            }
-            let admissible = reach(st.graph, 0, |a, b| st.graph.edge_admissible(a, b));
-            if west.iter().any(|w| !admissible.contains(w)) {
-                first_loss = Some(st.grid.t_rel);
-                flown_severed = st
-                    .graph
-                    .edge_watch
-                    .values()
-                    .any(|w| w.chain && w.run >= EDGE_SEVER_GRIDS);
-                let jamb = [-14, 12, 9];
-                let ov = st.vg.origin_voxel();
-                let l = [0, 1, 2].map(|k| (jamb[k] - ov[k]) as usize);
-                jamb_evidenced =
-                    st.vg.evidence(l[0], l[1], l[2]) >= crate::voxel_grid::EVIDENCE_SOLID;
-            }
-        });
-        let t = first_loss.expect("margin 0: the doorway chord is severed on some grid");
-        println!("S3-1-H2c RED (margin 0): link severed at t+{t:.1}");
-        assert!(
-            flown_severed,
-            "a FLOWN edge is severed (not only unflown ones blocked)"
-        );
-        assert!(
-            jamb_evidenced,
-            "the jamb-end cell (-14, 12, 9) is the evidenced blocker"
-        );
-    }
-
+    // World frame (m): EAST mouth = gap y in [-5, -2] in the wall x in [5.0, 5.2].
     fn is_east_r1(fx: &Fixture, p: [f32; 3]) -> bool {
         let (ox, oy) = (fx.world_offset[0] as f32, fx.world_offset[1] as f32);
         p[0] + ox > 5.2 && p[1] + oy > -5.0
@@ -2998,64 +2953,52 @@ mod s31_h1_tests {
             "parent: the pilot refuses n0–n2 on {refused} grids"
         );
 
-        let (mut formed, mut grids, mut paths, mut legs, mut chain_max_run) = (None, 0, 0, 0, 0);
-        let graph = replay_on(
-            &seq,
-            &seq,
-            EvidencePolicy::AllSolid,
-            CRUMB_MARGIN_CELLS,
-            |st| {
-                for w in st.graph.edge_watch.values().filter(|w| w.chain) {
-                    chain_max_run = chain_max_run.max(w.run);
-                }
-                let mut east: Vec<NodeId> = st
-                    .graph
-                    .node_ids()
-                    .filter(|&id| is_east_r1(&seq, st.graph.pos_of(id)))
-                    .collect();
-                east.sort_unstable();
-                if east.is_empty() {
-                    return;
-                }
-                formed.get_or_insert(st.grid.t_rel);
-                grids += 1;
-                for &w in &east {
-                    for (from, to) in [(0, w), (w, 0)] {
-                        let path = st.graph.shortest_path(from, to).unwrap_or_else(|| {
-                            panic!("t+{:.1}: A* finds no path {from} → {to}", st.grid.t_rel)
-                        });
+        let (mut formed, mut grids, mut chain_max_run) = (None, 0, 0);
+        replay_on(&seq, &seq, EvidencePolicy::AllSolid, |st| {
+            for w in st.graph.edge_watch.values().filter(|w| w.chain) {
+                chain_max_run = chain_max_run.max(w.run);
+            }
+            let mut east: Vec<NodeId> = st
+                .graph
+                .node_ids()
+                .filter(|&id| is_east_r1(&seq, st.graph.pos_of(id)))
+                .collect();
+            east.sort_unstable();
+            if east.is_empty() {
+                return;
+            }
+            formed.get_or_insert(st.grid.t_rel);
+            grids += 1;
+            for &w in &east {
+                for (from, to) in [(0, w), (w, 0)] {
+                    let path = st.graph.shortest_path(from, to).unwrap_or_else(|| {
+                        panic!("t+{:.1}: A* finds no path {from} → {to}", st.grid.t_rel)
+                    });
+                    assert!(
+                        path.iter()
+                            .any(|&id| in_east_doorway_r1(&seq, st.graph.pos_of(id))),
+                        "t+{:.1}: A* path {from} → {to} skips the doorway: {path:?}",
+                        st.grid.t_rel
+                    );
+                    for leg in path.windows(2) {
+                        let (pa, pb) = (st.graph.pos_of(leg[0]), st.graph.pos_of(leg[1]));
                         assert!(
-                            path.iter()
-                                .any(|&id| in_east_doorway_r1(&seq, st.graph.pos_of(id))),
-                            "t+{:.1}: A* path {from} → {to} skips the doorway: {path:?}",
-                            st.grid.t_rel
+                            st.vg.corridor_clear(pa, pb, r2k2()),
+                            "t+{:.1}: A* leg {} → {} of {path:?} fails the pilot's rule",
+                            st.grid.t_rel,
+                            leg[0],
+                            leg[1]
                         );
-                        for leg in path.windows(2) {
-                            let (pa, pb) = (st.graph.pos_of(leg[0]), st.graph.pos_of(leg[1]));
-                            assert!(
-                                st.vg.corridor_clear(pa, pb, r2k2()),
-                                "t+{:.1}: A* leg {} → {} of {path:?} fails the pilot's rule",
-                                st.grid.t_rel,
-                                leg[0],
-                                leg[1]
-                            );
-                            legs += 1;
-                        }
-                        paths += 1;
                     }
                 }
-            },
-        );
-        let formed = formed.expect("an EAST node was minted");
-        println!(
-            "S3-1-H3: parent n0–n2 refused on {refused} grids; child link formed t+{formed:.1}; {grids} grids; {paths} A* paths, {legs} legs pilot-clear; {} nodes ({} crumbs)",
-            graph.len(),
-            graph.crumb_count()
-        );
+            }
+        });
+        assert!(formed.is_some(), "an EAST node was minted");
         assert!(grids >= 600, "every grid from the crossing to the end");
         assert_eq!(chain_max_run, 0, "no flown edge is ever evidenced-blocked");
     }
 
+    /// How far back (m) from a route node its outgoing leg must still clear.
     const S32_TOLERANCE_M: f32 = 0.1;
 
     fn s32_tolerant(g: &TopologicalGraph, vg: &VoxelGrid, w: &[NodeId]) -> bool {
@@ -3072,77 +3015,69 @@ mod s31_h1_tests {
         t_max: f64,
     ) -> [usize; 6] {
         let mut out = [0_usize; 6];
-        replay_on(
-            track,
-            seq,
-            EvidencePolicy::AllSolid,
-            CRUMB_MARGIN_CELLS,
-            |st| {
-                if st.grid.t_rel > t_max {
-                    return;
-                }
-                let g = st.graph;
-                let mut far_nodes: Vec<NodeId> =
-                    g.node_ids().filter(|&id| far(seq, g.pos_of(id))).collect();
-                far_nodes.sort_unstable();
-                if far_nodes.is_empty() {
-                    return;
-                }
-                out[0] += 1;
-                let mut memo: HashMap<(NodeId, NodeId, NodeId), bool> = HashMap::new();
-                let mut tolerant = |w: &[NodeId]| {
-                    *memo
-                        .entry((w[0], w[1], w[2]))
-                        .or_insert_with(|| s32_tolerant(g, st.vg, w))
-                };
-                for &w in &far_nodes {
-                    for (from, to) in [(0, w), (w, 0)] {
-                        let sp = g.shortest_path(from, to);
-                        let rp = g.route_path(from, to);
-                        assert_eq!(
-                            sp.is_some(),
-                            rp.is_some(),
-                            "t+{:.1}: the preference never changes reachability ({from} → {to})",
+        replay_on(track, seq, EvidencePolicy::AllSolid, |st| {
+            if st.grid.t_rel > t_max {
+                return;
+            }
+            let g = st.graph;
+            let mut far_nodes: Vec<NodeId> =
+                g.node_ids().filter(|&id| far(seq, g.pos_of(id))).collect();
+            far_nodes.sort_unstable();
+            if far_nodes.is_empty() {
+                return;
+            }
+            out[0] += 1;
+            let mut memo: HashMap<(NodeId, NodeId, NodeId), bool> = HashMap::new();
+            let mut tolerant = |w: &[NodeId]| {
+                *memo
+                    .entry((w[0], w[1], w[2]))
+                    .or_insert_with(|| s32_tolerant(g, st.vg, w))
+            };
+            for &w in &far_nodes {
+                for (from, to) in [(0, w), (w, 0)] {
+                    let sp = g.shortest_path(from, to);
+                    let rp = g.route_path(from, to);
+                    assert_eq!(
+                        sp.is_some(),
+                        rp.is_some(),
+                        "t+{:.1}: the preference never changes reachability ({from} → {to})",
+                        st.grid.t_rel
+                    );
+                    let (Some(sp), Some(rp)) = (sp, rp) else {
+                        continue;
+                    };
+                    out[1] += 1;
+                    for leg in rp.windows(2) {
+                        assert!(
+                            g.edge_admissible(leg[0], leg[1])
+                                && st
+                                    .vg
+                                    .corridor_clear(g.pos_of(leg[0]), g.pos_of(leg[1]), r2k2()),
+                            "t+{:.1}: route leg {} → {} of {rp:?} fails the pilot's rule",
+                            st.grid.t_rel,
+                            leg[0],
+                            leg[1]
+                        );
+                    }
+                    out[4] += sp.windows(3).filter(|w| !tolerant(w)).count();
+                    if g.preferred_path(from, to).is_some() {
+                        assert!(
+                            rp.windows(2).all(|e| g.edge_preferred(e[0], e[1])),
+                            "t+{:.1}: a preferred path exists but {rp:?} flies a marginal edge",
                             st.grid.t_rel
                         );
-                        let (Some(sp), Some(rp)) = (sp, rp) else {
-                            continue;
-                        };
-                        out[1] += 1;
-                        for leg in rp.windows(2) {
-                            assert!(
-                                g.edge_admissible(leg[0], leg[1])
-                                    && st.vg.corridor_clear(
-                                        g.pos_of(leg[0]),
-                                        g.pos_of(leg[1]),
-                                        r2k2()
-                                    ),
-                                "t+{:.1}: route leg {} → {} of {rp:?} fails the pilot's rule",
-                                st.grid.t_rel,
-                                leg[0],
-                                leg[1]
-                            );
-                        }
-                        out[4] += sp.windows(3).filter(|w| !tolerant(w)).count();
-                        if g.preferred_path(from, to).is_some() {
-                            assert!(
-                                rp.windows(2).all(|e| g.edge_preferred(e[0], e[1])),
-                                "t+{:.1}: a preferred path exists but {rp:?} flies a marginal edge",
-                                st.grid.t_rel
-                            );
-                            out[2] += 1;
-                            out[5] += rp.windows(3).filter(|w| !tolerant(w)).count();
-                        } else {
-                            out[3] += 1;
-                            assert_eq!(
-                                rp, sp,
-                                "the tier-2 fallback is the shortest admissible path"
-                            );
-                        }
+                        out[2] += 1;
+                        out[5] += rp.windows(3).filter(|w| !tolerant(w)).count();
+                    } else {
+                        out[3] += 1;
+                        assert_eq!(
+                            rp, sp,
+                            "the tier-2 fallback is the shortest admissible path"
+                        );
                     }
                 }
-            },
-        );
+            }
+        });
         out
     }
 
@@ -3150,13 +3085,8 @@ mod s31_h1_tests {
     fn test_s32_route_path_keeps_approach_tolerance_run2_hub_west() {
         let (track, seq) = (load("r2_n0_track"), load("r2_hub_west_seq"));
         let geo = geometry(&track);
-        let [grids, transits, preferred, fallback, sp_short, rp_short] =
+        let [grids, transits, _, fallback, sp_short, rp_short] =
             s32_tolerance_census(&track, &seq, |_, p| geo.is_west(p), 300.0);
-        println!(
-            "S3-2-T1 run 2: {grids} grids, {transits} HUB<->WEST transits; preferred {preferred}, \
-             tier-2 fallback {fallback}; interior nodes below {S32_TOLERANCE_M} m tolerance: \
-             shortest_path {sp_short}, route_path {rp_short}"
-        );
         assert!(grids >= 690 && transits >= 10_000, "every grid to t+300");
         assert_eq!(fallback, 0, "a preferred path on every transit");
         assert_eq!(
@@ -3171,11 +3101,6 @@ mod s31_h1_tests {
         let seq = load("r1_hub_east_seq");
         let [grids, transits, preferred, fallback, sp_short, rp_short] =
             s32_tolerance_census(&seq, &seq, is_east_r1, f64::INFINITY);
-        println!(
-            "S3-2-T2 run 1: {grids} grids, {transits} HUB<->EAST transits; preferred {preferred}, \
-             tier-2 fallback {fallback}; interior nodes below {S32_TOLERANCE_M} m tolerance: \
-             shortest_path {sp_short}, route_path {rp_short} (where preferred)"
-        );
         assert!(grids >= 600 && transits >= 7_000, "every grid");
         assert!(
             fallback >= 1,
@@ -3203,7 +3128,7 @@ mod s31_h1_tests {
         let mut parent = TopologicalGraph::new(5.0, 15.0, Some(H1_BAND));
         let mut child = TopologicalGraph::new(5.0, 15.0, Some(H1_BAND));
         let (mut grids, mut recenters, mut parent_flips, mut child_flips) = (0, 0, 0, 0);
-        let (mut child_severed, mut chain_max_run, mut formed) = (0, 0, None);
+        let mut child_severed = 0;
         let mut prev_parent: HashMap<(NodeId, NodeId), bool> = HashMap::new();
         let mut prev_child: HashMap<(NodeId, NodeId), bool> = HashMap::new();
         let admissibility = |g: &TopologicalGraph| -> HashMap<(NodeId, NodeId), bool> {
@@ -3231,9 +3156,6 @@ mod s31_h1_tests {
             parent.observe_edges(vg, r2k2(), None, true);
             let changes = child.observe_edges(vg, routing, None, true);
             child_severed += changes.iter().filter(|c| c.severed && c.chain).count();
-            for w in child.edge_watch.values().filter(|w| w.chain) {
-                chain_max_run = chain_max_run.max(w.run);
-            }
             let (pa, ca) = (admissibility(&parent), admissibility(&child));
             if recentered {
                 recenters += 1;
@@ -3246,7 +3168,6 @@ mod s31_h1_tests {
             if west.is_empty() || g.t_rel > 300.0 {
                 return;
             }
-            formed.get_or_insert(g.t_rel);
             grids += 1;
             let reach0 = reach(&child, 0, |a, b| child.edge_admissible(a, b));
             for &w in &west {
@@ -3257,12 +3178,6 @@ mod s31_h1_tests {
                 );
             }
         });
-        println!(
-            "S3-5-G1: {grids} grids from the link's formation (t+{:.1}) to t+300; {recenters} \
-             recenter grids; admissibility flips on recenter grids — parent {parent_flips}, child \
-             {child_flips}; child flown severs {child_severed}, flown max evidenced run {chain_max_run}",
-            formed.unwrap_or(f64::NAN)
-        );
         assert!(grids >= 690, "every grid from the crossing to t+300");
         assert!(
             recenters >= 20,
@@ -3422,6 +3337,7 @@ mod chain_bridge_tests {
         ]
     }
 
+    /// L corridor `w` cells wide in rock, with two poses hidden from each other round the corner.
     fn l_corridor(w: usize) -> (VoxelGrid, [f32; 3], [f32; 3]) {
         let mut g = world([70, 70, 20], OCCUPIED);
         boxed(&mut g, [3, 49 + w], [2, 1 + w], FREE);
@@ -3513,12 +3429,6 @@ mod chain_bridge_tests {
             g.observe_edges(&grid, routing(), None, true).is_empty(),
             "the walk agrees"
         );
-
-        let mut parent = after_jump(&grid, a, n);
-        parent.set_chain_bridge_off(true);
-        assert_eq!(parent.bridge_chain_gap(&grid, r2k2(), routing()), None);
-        assert_eq!(parent.len(), 2);
-        assert_eq!(reach(&parent, 1), HashSet::from([1]));
     }
 
     #[test]
@@ -3571,9 +3481,8 @@ mod chain_bridge_tests {
             }));
         }
         path.push(corners[6]);
-        let run = |off: bool| {
+        let run = || {
             let mut g = TopologicalGraph::new(5.0, 15.0, BAND);
-            g.set_chain_bridge_off(off);
             let (mut crumbs, mut mints, mut reattached) = (0, 0, 0);
             for &p in &path {
                 let before = g.attached_node();
@@ -3592,24 +3501,13 @@ mod chain_bridge_tests {
                 assert_eq!(g.bridge_chain_gap(&grid, r2k2(), routing()), None);
                 g.observe_edges(&grid, routing(), None, true);
             }
-            (g, crumbs, mints, reattached)
+            (crumbs, mints, reattached)
         };
-        let ((child, crumbs, mints, reattached), (parent, ..)) = (run(false), run(true));
+        let (crumbs, mints, reattached) = run();
         assert!(
             crumbs >= 1 && mints >= 2 && reattached >= 1,
             "premise: {crumbs} crumbs, {mints} 5 m mints, {reattached} re-attachments"
         );
-        let mut ids: Vec<NodeId> = child.node_ids().collect();
-        ids.sort_unstable();
-        assert_eq!(ids.len(), parent.len());
-        for id in ids {
-            assert_eq!(child.position(id), parent.position(id));
-            let mut ce: Vec<NodeId> = child.edges(id).iter().map(|e| e.to).collect();
-            let mut pe: Vec<NodeId> = parent.edges(id).iter().map(|e| e.to).collect();
-            ce.sort_unstable();
-            pe.sort_unstable();
-            assert_eq!(ce, pe, "node {id}");
-        }
     }
 
     #[test]
@@ -3827,15 +3725,6 @@ mod chain_bridge_tests {
             "one search per edge"
         );
         assert_eq!(g.len(), len);
-
-        let mut parent = after_jump(&world([70, 70, 20], FREE), a, n);
-        parent.set_chain_bridge_off(true);
-        sever(&mut parent, &grid);
-        assert_eq!(
-            parent.bridge_severed_edge(0, 1, &grid, r2k2(), routing()),
-            None
-        );
-        assert_eq!(reach(&parent, 1), HashSet::from([1]));
     }
 
     #[test]

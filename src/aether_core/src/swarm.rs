@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-
-#![allow(dead_code)]
+// Swarm coordination: last-writer-wins pheromone map, peer graph-node store,
+// versioned little-endian wire messages and the Zenoh pub/sub state.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -9,8 +9,10 @@ pub type CellId = (i32, i32, i32);
 
 pub type DroneId = u32;
 
+/// Nanoseconds from the planner's clock: ROS time under use_sim_time, else wall clock.
 pub type Timestamp = u64;
 
+/// Field order matters: the derived Ord compares timestamp, then drone_id as tie-break.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PheromoneEntry {
     pub timestamp: Timestamp,
@@ -43,6 +45,7 @@ impl PheromoneMap {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -76,6 +79,7 @@ pub struct PeerGraphRecord {
     pub timestamp: Timestamp,
 }
 
+/// Peer graph nodes keyed by (drone_id, node id), for coverage only; never decays.
 #[derive(Debug, Default)]
 pub struct PeerGraphNodes {
     entries: HashMap<(DroneId, u32), PeerGraphRecord>,
@@ -90,6 +94,7 @@ impl PeerGraphNodes {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -109,19 +114,19 @@ impl PeerGraphNodes {
         true
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: (DroneId, u32)) -> Option<&PeerGraphRecord> {
         self.entries.get(&key)
     }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&(DroneId, u32), &PeerGraphRecord)> {
-        self.entries.iter()
-    }
 }
 
+/// Version tag at byte 0 of every swarm payload; decoders drop any other tag. Never 0.
+/// pub(crate) so cbindgen keeps it out of the C header.
 pub(crate) const WIRE_VERSION: u8 = 1;
 
 const WIRE_HEADER_LEN: usize = 1;
 
+/// Must never panic: callers run on Zenoh callback threads over untrusted network bytes.
 fn versioned_body(bytes: &[u8], wire_len: usize) -> Option<&[u8]> {
     if bytes.len() != wire_len {
         return None;
@@ -171,6 +176,7 @@ impl IntentMessage {
 
 pub type IntentInbox = Arc<Mutex<VecDeque<IntentMessage>>>;
 
+/// Must stay flat and shared by all drones; a per-drone key would stop coordination.
 pub const INTENT_KEY_EXPR: &str = "swarm/intentions";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,7 +231,6 @@ pub fn filter_incoming_graph(payload: &[u8], self_drone_id: DroneId) -> Option<G
 }
 
 pub struct SwarmState {
-    pub drone_id: DroneId,
     _session: Option<zenoh::Session>,
     intent_publisher: Option<zenoh::pubsub::Publisher<'static>>,
     _intent_subscriber: Option<zenoh::pubsub::Subscriber<()>>,
@@ -239,6 +244,7 @@ pub struct SwarmState {
     published_intent_log: Arc<Mutex<Vec<IntentMessage>>>,
 }
 
+/// Drops bad payloads and our own looped-back intents, which would push us off our target.
 pub fn filter_incoming(payload: &[u8], self_drone_id: DroneId) -> Option<IntentMessage> {
     let msg = IntentMessage::decode(payload)?;
     if msg.drone_id == self_drone_id {
@@ -294,7 +300,6 @@ impl SwarmState {
             .wait()?;
 
         Ok(Self {
-            drone_id,
             _session: Some(session),
             intent_publisher: Some(intent_publisher),
             _intent_subscriber: Some(intent_subscriber),
@@ -318,9 +323,8 @@ impl SwarmState {
     }
 
     #[cfg(test)]
-    pub fn new_for_test(drone_id: DroneId) -> Self {
+    pub fn new_for_test(_drone_id: DroneId) -> Self {
         Self {
-            drone_id,
             _session: None,
             intent_publisher: None,
             _intent_subscriber: None,
@@ -384,13 +388,6 @@ impl SwarmState {
     }
 
     #[cfg(test)]
-    pub fn inject_for_test(&self, msg: IntentMessage) {
-        if let Ok(mut queue) = self.intent_inbox.lock() {
-            queue.push_back(msg);
-        }
-    }
-
-    #[cfg(test)]
     pub fn inject_graph_node_for_test(&self, msg: GraphNodeMessage) {
         if let Ok(mut queue) = self.graph_inbox.lock() {
             queue.push_back(msg);
@@ -427,6 +424,7 @@ const ISOLATED_GROUP_OCTET_SPAN: u32 = 26;
 
 #[cfg(test)]
 const _: () = {
+    // Stay below Linux's default ephemeral port floor (32768).
     assert!(
         ISOLATED_PORT_BASE
             + (ISOLATED_PID_SLOTS - 1) * ISOLATED_MAX_CLAIMS
@@ -434,10 +432,13 @@ const _: () = {
             < 32_768
     );
     assert!(ISOLATED_PORT_BASE > 7_447);
+    // Avoid the Zenoh default group (224.0.0.224) and mDNS (224.0.0.251).
     assert!(ISOLATED_GROUP_OCTET_BASE >= 225);
     assert!(ISOLATED_GROUP_OCTET_BASE + ISOLATED_GROUP_OCTET_SPAN - 1 <= 250);
 };
 
+/// Test-only isolated Zenoh net: each test claims one unique multicast scouting port.
+/// The port, not the group, isolates: Linux can deliver other groups on a shared port.
 #[cfg(test)]
 #[derive(Clone)]
 pub struct IsolatedTestNet {
@@ -465,6 +466,7 @@ impl IsolatedTestNet {
 
     pub fn config(&self) -> zenoh::Config {
         let mut config = zenoh::Config::default();
+        // The JSON5 value must be a quoted string.
         config
             .insert_json5(
                 "scouting/multicast/address",
@@ -614,6 +616,7 @@ mod tests {
         };
         assert_eq!(intent.encode()[0], 1);
         assert_eq!(node.encode()[0], 1);
+        // Tag 0 is never a version, so an all-zeros payload cannot decode.
         assert_ne!(WIRE_VERSION, 0);
     }
 
@@ -839,6 +842,7 @@ mod tests {
         );
     }
 
+    /// Seeded PRNG keeps the fuzz test deterministic without a rand dependency.
     struct SplitMix64(u64);
 
     impl SplitMix64 {
@@ -934,6 +938,7 @@ mod tests {
                     "filter/decode disagreement"
                 );
                 if expect_pass {
+                    // Compare bytes, not structs: random bodies can hold NaN, and NaN != NaN.
                     let passed = filtered.as_ref().expect("filter passed");
                     assert_eq!(
                         passed.encode_vec(),
@@ -1185,6 +1190,7 @@ mod tests {
         let drone_b =
             SwarmState::new_isolated_for_test(2, &net).expect("drone B session must open");
 
+        // Give the sessions time to discover each other before publishing.
         std::thread::sleep(Duration::from_millis(500));
 
         let msg_a_to_b = IntentMessage {
@@ -1331,6 +1337,7 @@ mod tests {
         assert!(peers_b.get((1, 10)).is_some());
     }
 
+    /// Tagged all-zeros frame; it must decode to drone_id 0 for the isolation asserts to count.
     fn versioned_zero_graph_payload() -> Vec<u8> {
         let mut p = vec![0u8; GRAPH_NODE_WIRE_LEN];
         p[0] = WIRE_VERSION;
@@ -1467,7 +1474,9 @@ mod tests {
         const REAL_PEERS: usize = 6;
         const GARBAGE_PEERS: usize = 4;
         const ITERATIONS: usize = 25;
+        /// drone_id the same-length garbage frame (tag, then bytes 1..=28) decodes to.
         const GARBAGE_PATTERN_DRONE_ID: DroneId = 0x0403_0201;
+        /// drone_id a future-version frame would carry if the version tag check were removed.
         const FUTURE_VERSION_DRONE_ID: DroneId = 0x4433_2211;
 
         let net = IsolatedTestNet::claim();
@@ -1500,13 +1509,14 @@ mod tests {
                     if peer.publish_graph_node(&node).is_ok() {
                         contention_puts.fetch_add(1, Ordering::Relaxed);
                     }
-                    let _ = peer.drain_graph_nodes();
+                    let _ = peer.drain_graph_nodes(); // keep its inbox bounded
                     ctr = ctr.wrapping_add(1);
                     std::thread::sleep(Duration::from_micros(300));
                 }
             }));
         }
 
+        // In-network garbage only: an all-zeros frame decodes to drone_id 0, which is not filtered.
         for k in 0..GARBAGE_PEERS {
             let stop = stop.clone();
             let contention_puts = contention_puts.clone();
@@ -1527,7 +1537,7 @@ mod tests {
                             f.extend(1..=(GRAPH_NODE_WIRE_LEN - 1) as u8);
                             f
                         }
-                        1 => vec![0xABu8; 16],
+                        1 => vec![0xABu8; 16], // wrong length -> dropped at decode
                         _ => {
                             let mut f = vec![WIRE_VERSION + 1, 0x11, 0x22, 0x33, 0x44];
                             f.resize(GRAPH_NODE_WIRE_LEN, 0x55);
@@ -1645,11 +1655,9 @@ mod tests {
             }
             if !got_a {
                 a_drops += 1;
-                eprintln!("[ISO] iter {i}: drone A DID NOT receive B's node (DROP)");
             }
             if !got_b {
                 b_drops += 1;
-                eprintln!("[ISO] iter {i}: drone B DID NOT receive A's node (DROP)");
             }
         }
 
@@ -1667,14 +1675,6 @@ mod tests {
             "foreign all-zeros flood never transmitted — the zero-node isolation assertion would be vacuous"
         );
 
-        eprintln!(
-            "[ISO] survives_contention: {ITERATIONS} iters, {REAL_PEERS} real peers, \
-             {GARBAGE_PEERS} garbage peers, A_drops={a_drops}, B_drops={b_drops}, \
-             zero_nodes_at_A={zero_nodes_at_a}, zero_nodes_at_B={zero_nodes_at_b}, \
-             garbage_pattern_arrivals={garbage_pattern_arrivals}, \
-             peer_node_arrivals={peer_node_arrivals}, \
-             future_version_arrivals={future_version_arrivals}"
-        );
         assert_eq!(
             a_drops + b_drops,
             0,
@@ -1689,6 +1689,7 @@ mod tests {
              drone_id==0 nodes out of A and B entirely (see the [SA-1] reconciliation on \
              this fn for why all-zeros is foreign, not in-network)"
         );
+        // Both sources send thousands of messages per run, so one arrival is a safe bar.
         assert!(
             garbage_pattern_arrivals > 0,
             "no garbage-pattern node (drone_id == {GARBAGE_PATTERN_DRONE_ID:#010x}) ever \

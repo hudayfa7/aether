@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Observed-coverage snapshots: text format, lattice-keyed union and PointCloud2 decoding."""
 import math
 import struct
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ _STATES = (STATE_FREE, STATE_OCCUPIED)
 SNAPSHOT_HEADER_V1 = "# aether-coverage-snapshot v1"
 _RESOLUTION_PREFIX = "# resolution:"
 
+# Exact packed rgb of the C++ viz publisher; any other value raises, never misclassifies.
 _RGB_OCCUPIED = 0x00FF0000
 _RGB_FREE = 0x0000C800
 
@@ -105,6 +107,8 @@ def lattice_center(index: LatticeIndex, resolution: float) -> Tuple[float, float
 
 
 class LatticeUnion:
+    """Union keyed on lattice bin so float twins collapse; add frames in time order."""
+
     def __init__(self, resolution: float) -> None:
         if not (math.isfinite(resolution) and resolution > 0.0):
             raise ValueError(f"resolution must be a finite value > 0, got {resolution!r}")
@@ -203,8 +207,7 @@ def decode_cloud(
             raise ValueError(
                 f"unknown rgb value 0x{rgb:08X} at index {n}: not the "
                 "OCCUPIED (0x00FF0000) / FREE (0x0000C800) palette of "
-                "exploration_node.cpp:386-390 -- refusing to guess "
-                "(palette drift tripwire)"
+                "exploration_node.cpp -- refusing to guess"
             )
         out.append((x, y, z, state))
     return out

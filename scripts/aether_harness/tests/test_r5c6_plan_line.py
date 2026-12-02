@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The Plan line's committed suffix and new log lines must fit the launch-log parser."""
 from aether_harness.verdict import launchlog
 
 _PARENT = (
@@ -61,6 +62,7 @@ def test_the_analyzer_reads_suffixed_plan_lines_exactly_like_the_parent_lines():
 
 
 def test_no_frozen_pattern_claims_a_new_r5c6_line():
+    # Private patterns parse line structure and match every line by design.
     frozen = {
         name: getattr(launchlog, name)
         for name in dir(launchlog)

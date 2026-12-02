@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Tests that only the exact (1, 0, 0, 0) orientation marker decodes as a FINAL refusal.
 
 #include <gtest/gtest.h>
 
@@ -24,6 +25,7 @@ TEST(RefusalClass, C1_ExactMarkerIsFinal) {
     EXPECT_EQ(AETHER_REFUSAL_FINAL, 1u);
     EXPECT_EQ(AETHER_REFUSAL_TRANSIENT, 0u);
     EXPECT_EQ(aether_refusal::refusal_class(quat(1.0, 0.0, 0.0, 0.0)), AETHER_REFUSAL_FINAL);
+    // -0.0 compares equal to 0.0: the same marker.
     EXPECT_EQ(aether_refusal::refusal_class(quat(1.0, -0.0, -0.0, -0.0)), AETHER_REFUSAL_FINAL);
 }
 

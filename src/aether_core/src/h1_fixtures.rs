@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Test-only loader for the recorded flight-replay fixtures; it verifies their checksums.
+// Fixture coordinates are in the map (odom) frame.
 
 use serde_json::Value;
 
@@ -86,10 +88,12 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// How OCCUPIED fixture cells get evidence: a published grid carries none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EvidencePolicy {
     None,
     AllSolid,
+    /// Solid only if OCCUPIED on this grid and on the n-1 grids before it.
     ConsecutiveOcc(u16),
 }
 
@@ -101,6 +105,7 @@ pub(crate) struct FixtureGrid {
     pub(crate) origin_voxel: [i32; 3],
     pub(crate) roi_lo: [i32; 3],
     pub(crate) roi_hi: [i32; 3],
+    /// ROI states (UNKNOWN / FREE / OCCUPIED), z outer, y, x inner.
     pub(crate) states: Vec<u8>,
     pub(crate) checksum: u64,
 }
@@ -214,6 +219,7 @@ pub(crate) fn grid_checksum(origin: [i32; 3], lo: [i32; 3], hi: [i32; 3], states
     fnv1a64(&buf)
 }
 
+/// Run-length decode ('U'/'F'/'O' + count; '.' = unchanged from `base`).
 pub(crate) fn decode_rle(s: &str, n: usize, base: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut out = match base {
         Some(b) if b.len() == n => b.to_vec(),
@@ -286,7 +292,9 @@ pub(crate) struct FixtureCycle {
     pub(crate) streak: u32,
     pub(crate) committed: Option<f64>,
     pub(crate) pub_rel: Option<f64>,
+    /// Target header stamp (sim s), set at publish: later than the cycle's cloud stamp.
     pub(crate) t_sim: Option<f64>,
+    /// Drone heading (rad, ENU) from the odom sample nearest the publish.
     pub(crate) odom_yaw: Option<f32>,
     pub(crate) odom_pos: Option<[f32; 3]>,
 }
@@ -322,6 +330,7 @@ pub(crate) struct Fixture {
     pub(crate) run: String,
     pub(crate) resolution: f32,
     pub(crate) window_dims: [usize; 3],
+    /// world = map + world_offset.
     pub(crate) world_offset: [f64; 3],
     pub(crate) t0: f64,
     pub(crate) liftoff_rel: f64,
@@ -331,6 +340,7 @@ pub(crate) struct Fixture {
     pub(crate) clusters: Vec<ClusterFact>,
     pub(crate) events: Vec<Value>,
     pub(crate) markers: Vec<Value>,
+    /// Odom at 20 Hz: [t_rel, t_sim, x, y, z, vx, vy, vz, yaw].
     pub(crate) odom: Vec<[f64; 9]>,
     pub(crate) facts: Value,
     pub(crate) checksum: u64,
@@ -365,6 +375,9 @@ fn hex_u64(v: &Value, what: &str) -> u64 {
     )
     .unwrap_or_else(|_| panic!("{what}: not hex"))
 }
+
+// Mirrors the fixture writer's checksum byte for byte.
+// Floats hash as round(v * 1e4) so a 1-ULP float parsing difference cannot change it.
 
 fn put_q4(buf: &mut Vec<u8>, v: f64) {
     buf.extend_from_slice(&((v * 1e4 + 0.5).floor() as i64).to_le_bytes());
@@ -528,6 +541,7 @@ impl Fixture {
                     g.label
                 );
             }
+            // Centre = origin + half the window, so the recenter lands on the lattice.
             let c = [0, 1, 2].map(|a| (g.origin_voxel[a] as f32 + d[a] as f32 / 2.0) * res);
             grid.recenter(c[0], c[1], c[2]);
             assert_eq!(
@@ -548,6 +562,7 @@ impl Fixture {
             if s == OCCUPIED {
                 let solid = match policy {
                     EvidencePolicy::AllSolid => true,
+                    // Published OCCUPIED is weak unless a fill-restored wall was already solid.
                     _ => was == OCCUPIED && grid.evidence(l[0], l[1], l[2]) >= EVIDENCE_SOLID,
                 };
                 grid.set_evidence(l[0], l[1], l[2], if solid { EVIDENCE_SOLID } else { 0 });
@@ -868,6 +883,7 @@ mod tests {
         f32x3(v, "fact point")
     }
 
+    /// Production corridor policy: 2-cell clearance, 2.0-cell start exemption, target-anchored.
     fn r2k2() -> CorridorPolicy {
         CorridorPolicy::dilated(2, 2.0)
     }
@@ -1026,6 +1042,7 @@ mod tests {
                     c.line
                 );
                 if let Some(o) = c.odom_pos {
+                    // Odom at publish lags the Plan pose by a cycle: under 1.5 m at ~3 m/s.
                     let d = ((o[0] - c.pos[0]).powi(2)
                         + (o[1] - c.pos[1]).powi(2)
                         + (o[2] - c.pos[2]).powi(2))
@@ -1167,6 +1184,7 @@ mod tests {
         assert!(g.corridor_clear(node_n, approach, r2k2()));
     }
 
+    /// Edge rule the fixtures were recorded under, without the production observed-FREE check.
     fn parent_rule_edges(fx: &Fixture) -> BTreeSet<(NodeId, NodeId)> {
         let gr = fx.graph.as_ref().expect("graph");
         let mut out = BTreeSet::new();
@@ -1917,6 +1935,7 @@ mod tests {
             assert_eq!(fx.content_checksum(), base, "{name}: tamper undone");
         }
     }
+    /// Fields: fixture, run, t0, frame offset, liftoff, plan line, grid index, nodes present.
     type UnobsCut = (
         &'static str,
         &'static str,
@@ -1991,6 +2010,8 @@ mod tests {
         }
     }
 
+    /// Fields: name, label line, release line, then label, release, retired s after liftoff,
+    /// then the last ranking line a test reads.
     type HoldCut = (&'static str, u64, u64, f64, f64, Option<f64>, u64);
 
     #[test]
@@ -3048,6 +3069,7 @@ mod tests {
 
     #[test]
     fn test_gexit_fixtures_load_and_round_trip_their_checksums() {
+        // (gate line, exit line, logged displacement, brakes (line, release line, cycles))
         type Episode = (u64, u64, f64, &'static [(u64, u64, u64)]);
         type Cut = (&'static str, f64, [f64; 3], f64, &'static [Episode]);
         for name in H2C_GEXIT_FIXTURES {
