@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install CUDA 13.0 nvcc and cudart
+        run: |
+          wget -qP "$RUNNER_TEMP" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring_1.1-1_all.deb"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends cuda-nvcc-13-0 cuda-cudart-dev-13-0
+          echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
+          echo LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64 >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.94.1
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.94.1
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/cbindgen
+            src/aether_core/target
+          key: rust-${{ runner.os }}-${{ hashFiles('src/aether_core/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - name: Install cbindgen 0.29.2
+        run: |
+          cargo install --locked cbindgen --version 0.29.2 --root ~/cbindgen
+          echo ~/cbindgen/bin >> "$GITHUB_PATH"
+
+      - run: cargo fmt --manifest-path src/aether_core/Cargo.toml --check
+
+      - run: cargo clippy --manifest-path src/aether_core/Cargo.toml --all-targets -- -D warnings
+
+      # The skipped tests assert a wall-clock bound that a shared runner cannot hold.
+      - run: >-
+          cargo test --manifest-path src/aether_core/Cargo.toml --release --
+          --skip test_ranking_cost_worst_cases_bounded_by_the_anchor_caps
+          --skip test_s35_select_route_and_edge_rewalk_cost_with_remembered_walks
+          --skip test_grefb_search_cost_worst_case
+          --skip test_corridor_500_dilated_walks_cost
+          --skip test_gridpath_cost_per_call
+          --skip test_gridpath_cost_per_call_on_the_flight_cuts
+
+      - name: FFI header matches the build
+        run: git diff --exit-code src/aether_ros_bridge/include/aether_ros_bridge/aether_core_ffi.h
+
+  python:
+    runs-on: ubuntu-22.04
+    env:
+      AETHER_WS: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 -m pip install pytest==6.2.5 numpy==2.2.6
+      - run: python3 -m pytest src/aether_pilot/test
+      - run: python3 -m pytest src/aether_scenario_gen/test
+      - run: python3 -m pytest src/aether_ros_bridge/test
+      - run: python3 -m pytest scripts/test_px4_odom_shim.py scripts/test_clean_workspace.py
+      - run: python3 -m pytest -q
+        working-directory: scripts/aether_harness/tests
