@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """px4_qos() must match the PX4 bridge: a QoS mismatch drops messages silently."""
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, ReliabilityPolicy
+import pytest
 
-from aether_pilot.qos import px4_qos
+pytest.importorskip("rclpy", reason="px4_qos needs rclpy")
+
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, ReliabilityPolicy  # noqa: E402
+
+from aether_pilot.qos import px4_qos  # noqa: E402
 
 
 def test_px4_qos_reliability_is_best_effort():
