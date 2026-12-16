@@ -32,7 +32,7 @@ endif()
 set(AETHER_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../aether_core")
 set(RUST_LIB_DIR "${AETHER_CORE_DIR}/target/release")
 set(RUST_LIB "${RUST_LIB_DIR}/libaether_core.a")
-file(GLOB AETHER_CORE_RS CONFIGURE_DEPENDS ${AETHER_CORE_DIR}/src/*.rs)
+file(GLOB_RECURSE AETHER_CORE_RS CONFIGURE_DEPENDS ${AETHER_CORE_DIR}/src/*.rs)
 
 add_custom_command(
     OUTPUT ${RUST_LIB}

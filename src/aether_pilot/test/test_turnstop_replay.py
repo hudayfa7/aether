@@ -37,6 +37,7 @@ _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _FIXTURE = os.path.join(_TEST_DIR, "fixtures", "h1b_turnstop.json")
 _SRC = os.path.normpath(os.path.join(_TEST_DIR, os.pardir, os.pardir))
 _PLANNER_RS = os.path.join(_SRC, "aether_core", "src", "planner.rs")
+_PLANNER_TESTS_RS = os.path.join(_SRC, "aether_core", "src", "planner", "tests.rs")
 _LAUNCH_DIR = os.path.join(_SRC, "aether_ros_bridge", "launch")
 
 DT = 0.05
@@ -662,7 +663,7 @@ def test_pilot_max_accel_is_the_stop_models_deceleration_single_sourced():
 
 
 def test_the_rust_trace_is_the_closed_loops():
-    src = open(_PLANNER_RS, "r", encoding="utf-8").read() if os.path.exists(_PLANNER_RS) else None
+    src = open(_PLANNER_TESTS_RS, "r", encoding="utf-8").read() if os.path.exists(_PLANNER_TESTS_RS) else None
     if src is None:
         pytest.skip("the aether_core source tree is not beside this package")
     body = src[src.index("const TS_NODE8_TRACE"):]

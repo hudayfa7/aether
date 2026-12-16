@@ -35,10 +35,12 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/planner.rs");
+    println!("cargo:rerun-if-changed=src/planner");
     println!("cargo:rerun-if-changed=src/voxel_grid.rs");
     println!("cargo:rerun-if-changed=src/sampler.rs");
     println!("cargo:rerun-if-changed=src/cuda_bridge.rs");
     println!("cargo:rerun-if-changed=src/graph.rs");
+    println!("cargo:rerun-if-changed=src/gridpath.rs");
     println!("cargo:rerun-if-changed=src/swarm.rs");
     println!("cargo:rerun-if-changed=src/world_memory.rs");
     println!("cargo:rerun-if-changed=src/frontier.rs");
